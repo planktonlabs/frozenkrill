@@ -1280,9 +1280,11 @@ pub struct WExtendedPrivKey(pub bitcoin::bip32::Xpriv);
 
 impl Zeroize for WExtendedPrivKey {
     fn zeroize(&mut self) {
-        // TODO: find a safe way to do it
-        // self.0.private_key.as_ref().zeroize();
-        // self.0.chain_code.as_bytes().zeroize();
+        // SecretKey can't hold zeros (not a valid key), so this overwrites it with ones
+        // instead, using a volatile write just like zeroize does
+        self.0.private_key.non_secure_erase();
+        let chain_code: &mut [u8] = self.0.chain_code.as_mut();
+        chain_code.zeroize();
     }
 }
 
@@ -1719,6 +1721,25 @@ mod tests {
     //     });
     //     Ok(())
     // }
+
+    #[test]
+    fn test_zeroize_extended_priv_key() -> anyhow::Result<()> {
+        use pretty_assertions::assert_eq;
+
+        let original = bitcoin::bip32::Xpriv::new_master(Network::Bitcoin, &[42u8; 64])?;
+        let mut key = Secret::from(Box::new(WExtendedPrivKey(original)));
+        let untouched = key.clone();
+
+        // this is what SecretBox calls on drop
+        key.zeroize();
+
+        let erased = &key.expose_secret().0;
+        assert_eq!(erased.private_key.secret_bytes(), [1u8; 32]);
+        assert_eq!(erased.chain_code.to_bytes(), [0u8; 32]);
+        // clones own their memory and must stay usable
+        assert!(untouched.expose_secret().0 == original);
+        Ok(())
+    }
 
     #[test]
     fn test_header_encoding_decoding() -> anyhow::Result<()> {
