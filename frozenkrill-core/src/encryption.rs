@@ -1,3 +1,4 @@
+use anyhow::Context;
 use secrecy::{ExposeSecret, SecretBox};
 
 use crate::wallet_description::{KEY_SIZE, NONCE_SIZE};
@@ -48,10 +49,15 @@ fn libsodium_decrypt_xchacha20poly1305(
     nonce: &[u8; NONCE_SIZE],
     ciphertext: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
+    let plaintext_length = ciphertext.len().checked_sub(MAC_LENGTH).with_context(|| {
+        format!(
+            "ciphertext is too small: only {} instead of at least {MAC_LENGTH} bytes",
+            ciphertext.len()
+        )
+    })?;
     let mut k = alkali::symmetric::aead::xchacha20poly1305_ietf::Key::new_empty()?;
     k.copy_from_slice(key);
-    let mut plaintext =
-        vec![0u8; ciphertext.len() - alkali::symmetric::aead::xchacha20poly1305_ietf::MAC_LENGTH];
+    let mut plaintext = vec![0u8; plaintext_length];
     alkali::symmetric::aead::xchacha20poly1305_ietf::decrypt(
         ciphertext,
         None,
@@ -157,6 +163,29 @@ mod tests {
             rust_encrypted_xchacha20poly1305,
             sodium_encrypted_xchacha20poly1305,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_decrypt_short_ciphertext() -> anyhow::Result<()> {
+        use pretty_assertions::assert_eq;
+        let key = SecretBox::from(Box::new([1u8; KEY_SIZE]));
+        let nonce = [2u8; NONCE_SIZE];
+
+        for length in [0, 1, MAC_LENGTH - 1] {
+            let error = default_decrypt(&key, &nonce, &vec![0u8; length]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("ciphertext is too small: only {length} instead of at least 16 bytes")
+            );
+        }
+
+        // the smallest valid ciphertext is the MAC of an empty message
+        let empty = SecretBox::from(Box::new(Vec::new()));
+        let ciphertext = default_encrypt(&key, &nonce, &empty)?;
+        assert_eq!(ciphertext.len(), MAC_LENGTH);
+        let decrypted = default_decrypt(&key, &nonce, &ciphertext)?;
+        assert!(decrypted.expose_secret().is_empty());
         Ok(())
     }
 }
