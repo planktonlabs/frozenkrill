@@ -9,7 +9,7 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{ensure_sighash_all, open_psbt_file, save_psbt_file},
+    psbt::{ensure_sighash_all, open_psbt_file, save_psbt_file, verified_fee},
     wallet_description::PsbtWallet,
 };
 
@@ -29,7 +29,9 @@ pub(super) fn validated_input_psbt_sign(psbt: &Psbt) -> anyhow::Result<()> {
         "The PSBT has no outputs, better avoid signing that"
     );
     // Checked here too, before the wallet is opened, so a bad PSBT fails fast
-    ensure_sighash_all(psbt)
+    ensure_sighash_all(psbt)?;
+    verified_fee(psbt)?;
+    Ok(())
 }
 
 pub(super) fn ask_sign_non_duress(theme: &dyn Theme, term: &Term) -> anyhow::Result<bool> {
@@ -75,7 +77,7 @@ pub(super) fn sign_core(
     }
     let new_sigs = partial_sigs_count_after - partial_sigs_count_before;
 
-    let fee = psbt.fee()?;
+    let fee = verified_fee(&psbt)?;
     let change_addresses = wallet.derive_change_addresses(0, 100, secp)?;
     for (output_index, (output, psbt_output)) in psbt
         .unsigned_tx
@@ -111,7 +113,7 @@ pub(super) fn sign_core(
             output.value.to_btc()
         )
     }
-    eprintln!("Fee: {fee} sats");
+    eprintln!("Fee: {:.8} BTC ({} sats)", fee.to_btc(), fee.to_sat());
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?

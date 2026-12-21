@@ -1,7 +1,8 @@
 use anyhow::Context;
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
-    EcdsaSighashType, FeeRate, PrivateKey, Psbt, PublicKey, TapSighashType, Transaction, ecdsa,
+    Amount, EcdsaSighashType, FeeRate, OutPoint, PrivateKey, Psbt, PublicKey, TapSighashType,
+    Transaction, TxOut, ecdsa,
     psbt::{
         Error, ExtractTxError, GetKey, GetKeyError, IndexOutOfBoundsError, Input, KeyRequest,
         OutputType, PsbtSighashType, SignError, SigningAlgorithm, SigningKeys, SigningKeysMap,
@@ -57,6 +58,74 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the fee, computed only from amounts proven by the full previous transactions.
+///
+/// A segwit v0 signature commits to the amount of its own input, but not to the amounts of the
+/// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
+/// signatures of two such sessions into a transaction with a huge one. So every input, ours or
+/// not, must include its full previous transaction, whose txid the signature does commit to.
+pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    let tx_inputs = &psbt.unsigned_tx.input;
+    anyhow::ensure!(
+        psbt.inputs.len() == tx_inputs.len(),
+        "The PSBT describes {} inputs but its transaction has {}, refusing to sign",
+        psbt.inputs.len(),
+        tx_inputs.len()
+    );
+    let mut spent = Amount::ZERO;
+    for (index, (tx_input, input)) in tx_inputs.iter().zip(&psbt.inputs).enumerate() {
+        let outpoint = tx_input.previous_output;
+        let output = verified_previous_output(input, outpoint).map_err(|problem| {
+            anyhow::anyhow!(
+                "Input {index} ({outpoint}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included"
+            )
+        })?;
+        spent = spent
+            .checked_add(output.value)
+            .context("The sum of the PSBT input amounts overflows, refusing to sign")?;
+    }
+    let sent = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
+        .context("The sum of the PSBT output amounts overflows, refusing to sign")?;
+    spent.checked_sub(sent).with_context(|| {
+        format!("The PSBT outputs ({sent}) are above its inputs ({spent}), refusing to sign")
+    })
+}
+
+/// The output being spent, or what is wrong with the information about it.
+fn verified_previous_output(input: &Input, outpoint: OutPoint) -> Result<&TxOut, String> {
+    let previous = input
+        .non_witness_utxo
+        .as_ref()
+        .ok_or("doesn't include its full previous transaction (non_witness_utxo)")?;
+    let txid = previous.compute_txid();
+    if txid != outpoint.txid {
+        return Err(format!("includes the wrong previous transaction ({txid})"));
+    }
+    let output = usize::try_from(outpoint.vout)
+        .ok()
+        .and_then(|vout| previous.output.get(vout))
+        .ok_or_else(|| {
+            format!(
+                "spends an output that doesn't exist, its previous transaction has only {}",
+                previous.output.len()
+            )
+        })?;
+    match &input.witness_utxo {
+        Some(claimed) if claimed.value != output.value => Err(format!(
+            "claims an amount of {} in witness_utxo, but its previous transaction says {}",
+            claimed.value, output.value
+        )),
+        Some(claimed) if claimed.script_pubkey != output.script_pubkey => Err(
+            "has a script in witness_utxo that differs from its previous transaction".to_string(),
+        ),
+        _ => Ok(output),
+    }
+}
+
 pub(super) fn sign_psbt(
     psbt: &mut Psbt,
     input_keys: &[&Secret<WExtendedPrivKey>],
@@ -64,6 +133,7 @@ pub(super) fn sign_psbt(
 ) -> anyhow::Result<usize> {
     anyhow::ensure!(!input_keys.is_empty(), "No keys given for sign psbt");
     ensure_sighash_all(psbt)?;
+    verified_fee(psbt)?;
     let keys = input_keys
         .iter()
         .map(|k| k.expose_secret().0.to_owned())
