@@ -105,7 +105,7 @@ jobs:
       - name: Build x86_64-unknown-linux-gnu
         run: cargo build --target "$GNU_TARGET" --release --frozen
       - name: Test x86_64-unknown-linux-gnu including CLI
-        run: cargo test --target "$GNU_TARGET" --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 4
+        run: cargo test --target "$GNU_TARGET" --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 1
 
   musl:
     if: github.event_name != 'merge_group'
@@ -124,7 +124,7 @@ jobs:
       - name: Build x86_64-unknown-linux-musl
         run: nix develop -c cargo build --target x86_64-unknown-linux-musl --release --frozen
       - name: Test x86_64-unknown-linux-musl including CLI
-        run: nix develop -c cargo test --target x86_64-unknown-linux-musl --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 4
+        run: nix develop -c cargo test --target x86_64-unknown-linux-musl --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 1
 
   arm:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
