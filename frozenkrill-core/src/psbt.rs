@@ -1,11 +1,11 @@
 use anyhow::Context;
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
-    Amount, EcdsaSighashType, FeeRate, OutPoint, PrivateKey, Psbt, PublicKey, TapSighashType,
-    Transaction, TxOut, ecdsa,
+    Amount, EcdsaSighashType, OutPoint, PrivateKey, Psbt, PublicKey, TapSighashType, Transaction,
+    TxOut, ecdsa,
     psbt::{
-        Error, ExtractTxError, GetKey, GetKeyError, IndexOutOfBoundsError, Input, KeyRequest,
-        OutputType, PsbtSighashType, SignError, SigningAlgorithm, SigningKeys, SigningKeysMap,
+        GetKey, GetKeyError, IndexOutOfBoundsError, Input, KeyRequest, OutputType, PsbtSighashType,
+        SignError, SigningAlgorithm, SigningKeys, SigningKeysMap,
     },
     sighash::SighashCache,
 };
@@ -185,7 +185,8 @@ impl GetKey for SignerProvider {
     }
 }
 
-pub trait PsbtExt {
+// Private: it signs without the checks in `sign_psbt`
+trait PsbtExt {
     fn sign_partial<C, K>(
         &mut self,
         k: &K,
@@ -210,80 +211,9 @@ pub trait PsbtExt {
         C: bitcoin::secp256k1::Signing,
         T: Borrow<Transaction>,
         K: GetKey;
-
-    #[allow(clippy::result_large_err)]
-    fn internal_extract_tx_with_fee_rate_limit(
-        self,
-        max_fee_rate: FeeRate,
-    ) -> Result<Transaction, ExtractTxError>;
-    fn internal_extract_tx(self) -> Transaction;
-    fn unsigned_tx_checks(&self) -> Result<(), Error>;
 }
 
 impl PsbtExt for Psbt {
-    /// Checks that unsigned transaction does not have scriptSig's or witness data.
-    fn unsigned_tx_checks(&self) -> Result<(), Error> {
-        for txin in &self.unsigned_tx.input {
-            if !txin.script_sig.is_empty() {
-                return Err(Error::UnsignedTxHasScriptSigs);
-            }
-
-            if !txin.witness.is_empty() {
-                return Err(Error::UnsignedTxHasScriptWitnesses);
-            }
-        }
-
-        Ok(())
-    }
-
-    #[inline]
-    fn internal_extract_tx(self) -> Transaction {
-        let mut tx: Transaction = self.unsigned_tx;
-
-        for (vin, psbtin) in tx.input.iter_mut().zip(self.inputs) {
-            vin.script_sig = psbtin.final_script_sig.unwrap_or_default();
-            vin.witness = psbtin.final_script_witness.unwrap_or_default();
-        }
-
-        tx
-    }
-
-    #[inline]
-    fn internal_extract_tx_with_fee_rate_limit(
-        self,
-        max_fee_rate: FeeRate,
-    ) -> Result<Transaction, ExtractTxError> {
-        let fee = match self.fee() {
-            Ok(fee) => fee,
-            Err(Error::MissingUtxo) => {
-                return Err(ExtractTxError::MissingInputValue {
-                    tx: self.internal_extract_tx(),
-                });
-            }
-            Err(Error::NegativeFee) => return Err(ExtractTxError::SendingTooMuch { psbt: self }),
-            Err(Error::FeeOverflow) => {
-                return Err(ExtractTxError::AbsurdFeeRate {
-                    fee_rate: FeeRate::MAX,
-                    tx: self.internal_extract_tx(),
-                });
-            }
-            _ => unreachable!(),
-        };
-
-        // Note: Move prevents usage of &self from now on.
-        let tx = self.internal_extract_tx();
-
-        // Now that the extracted Transaction is made, decide how to return it.
-        let fee_rate =
-            FeeRate::from_sat_per_kwu(fee.to_sat().saturating_mul(1000) / tx.weight().to_wu());
-        // Prefer to return an AbsurdFeeRate error when both trigger.
-        if fee_rate > max_fee_rate {
-            return Err(ExtractTxError::AbsurdFeeRate { fee_rate, tx });
-        }
-
-        Ok(tx)
-    }
-
     /// Attempts to create all signatures required by this PSBT's `bip32_derivation` field, adding
     /// them to `partial_sigs`.
     ///
