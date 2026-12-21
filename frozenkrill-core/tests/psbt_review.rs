@@ -120,15 +120,12 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
     // The second input belongs to somebody else
     honest.inputs[1].bip32_derivation.clear();
     type Lie = (&'static str, fn(&mut Input));
-    let lies: [Lie; 4] = [
+    let lies: [Lie; 3] = [
         ("doesn't include its full previous transaction", |i| {
             i.non_witness_utxo = None
         }),
         ("includes the wrong previous transaction", |i| {
             i.non_witness_utxo.as_mut().unwrap().output[0].value += Amount::ONE_SAT
-        }),
-        ("claims an amount of", |i| {
-            i.witness_utxo.as_mut().unwrap().value -= Amount::ONE_SAT
         }),
         ("has a script in witness_utxo that differs", |i| {
             i.witness_utxo.as_mut().unwrap().script_pubkey = foreign_script(9)
@@ -147,6 +144,16 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
         let problem = "spends an output that doesn't exist";
         assert_refused(&mut psbt, &wallet, &secp, &[&input, problem, advice]);
     }
+    let mut psbt = honest.clone();
+    psbt.unsigned_tx.input[1] = psbt.unsigned_tx.input[0].clone();
+    psbt.inputs[1] = psbt.inputs[0].clone();
+    let problem = "Input 1 (";
+    assert_refused(
+        &mut psbt,
+        &wallet,
+        &secp,
+        &[problem, "same output as input 0"],
+    );
 
     // The full previous transaction is enough by itself
     honest.inputs[0].witness_utxo = None;
@@ -164,20 +171,10 @@ fn test_refuses_both_sessions_of_the_fee_attack() -> anyhow::Result<()> {
     let wallet = wallet(SEEDS[0], &secp)?;
     let honest = two_coins(&wallet, &secp)?;
     for lied_about in [1, 0] {
-        for keep_previous in [true, false] {
-            let mut psbt = honest.clone();
-            let input = &mut psbt.inputs[lied_about];
-            input.witness_utxo.as_mut().unwrap().value = Amount::ZERO;
-            if !keep_previous {
-                input.non_witness_utxo = None;
-            }
-            assert_refused(
-                &mut psbt,
-                &wallet,
-                &secp,
-                &[&format!("Input {lied_about} (")],
-            );
-        }
+        let mut psbt = honest.clone();
+        psbt.inputs[lied_about].witness_utxo.as_mut().unwrap().value = Amount::ZERO;
+        let input = format!("Input {lied_about} (");
+        assert_refused(&mut psbt, &wallet, &secp, &[&input, "claims an amount of"]);
     }
     let mut psbt = honest;
     assert_eq!(verified_fee(&psbt)?, Amount::from_sat(110_000_000));

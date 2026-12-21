@@ -12,7 +12,7 @@ use bitcoin::{
 use log::{debug, warn};
 use secrecy::{ExposeSecret, SecretBox};
 type Secret<T> = SecretBox<T>;
-use std::{borrow::Borrow, fs::OpenOptions, io::Read, path::Path};
+use std::{borrow::Borrow, collections::HashMap, fs::OpenOptions, io::Read, path::Path};
 
 use crate::{utils::create_file, wallet_description::WExtendedPrivKey};
 
@@ -73,8 +73,14 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
         tx_inputs.len()
     );
     let mut spent = Amount::ZERO;
+    let mut first_spender = HashMap::new();
     for (index, (tx_input, input)) in tx_inputs.iter().zip(&psbt.inputs).enumerate() {
         let outpoint = tx_input.previous_output;
+        if let Some(earlier) = first_spender.insert(outpoint, index) {
+            anyhow::bail!(
+                "Input {index} ({outpoint}) spends the same output as input {earlier}, refusing to sign"
+            );
+        }
         let output = verified_previous_output(input, outpoint).map_err(|problem| {
             anyhow::anyhow!(
                 "Input {index} ({outpoint}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included"

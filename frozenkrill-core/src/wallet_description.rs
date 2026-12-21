@@ -1281,7 +1281,7 @@ pub trait PsbtWallet {
     /// wallet itself derives the same script, or `None` if that can't be shown.
     ///
     /// Beyond the first [`CHANGE_SCAN_QUANTITY`] indexes only those suggested by the key origins
-    /// of the output are tried. Anyone can write a key origin, so it is never proof by itself.
+    /// of the output are tried, at most [`MAX_TOTAL_SIGS_MULTISIG`] of them. Anyone can write a key origin, so it is never proof by itself.
     fn find_change_indexes(
         &self,
         psbt: &Psbt,
@@ -1306,7 +1306,8 @@ pub trait PsbtWallet {
                         _ => None,
                     })
                     .collect();
-                for index in suggested {
+                // A real output has one key origin per key, so more only cost time
+                for index in suggested.into_iter().take(MAX_TOTAL_SIGS_MULTISIG as usize) {
                     if self
                         .derive_change_addresses(index, 1, secp)?
                         .iter()
