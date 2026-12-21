@@ -103,6 +103,29 @@ fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> an
     Ok(psbt)
 }
 
+#[test]
+fn master_origins_sign_once_per_input_and_count_only_additions() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    let (_, origin) = psbt.inputs[0].bip32_derivation.first_key_value().unwrap();
+    assert_eq!(origin.0, wallet.master_fingerprint);
+    assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 2);
+    assert_eq!(signed_inputs(&psbt), [true, true]);
+    assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 0);
+
+    // A second map entry can name the same key origin. The CLI must still
+    // recognize a re-sign, counting each actual signing key once per input.
+    let (other, _) = psbt.inputs[1].bip32_derivation.first_key_value().unwrap();
+    let other = *other;
+    let origins = &mut psbt.inputs[0].bip32_derivation;
+    origins.insert(other, origins.values().next().unwrap().clone());
+    let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
+    assert_eq!(request.sign(&wallet, &secp)?, 2);
+    assert_eq!(request.serialize(), psbt.serialize());
+    Ok(())
+}
+
 // Convert the test's v0 PSBT while leaving its shared key-value records intact.
 fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
     let mut bytes = b"psbt\xff".to_vec();
