@@ -9,6 +9,7 @@ use std::{
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
     anyhow, log,
+    psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
     utils::create_file,
     wallet_export::{MultisigJsonWalletPublicExportV0, SinglesigJsonWalletPublicExportV0},
 };
@@ -645,5 +646,66 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
     assert!(multisig_pub_path3.exists());
     let info3 = MultisigJsonWalletPublicExportV0::from_path(&multisig_pub_path3)?;
     assert_eq!(info.to_string_pretty()?, info3.to_string_pretty()?);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let unproven_path = temp.path().join("unproven.psbt");
+    let mut unproven = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
+    unproven.inputs[0].non_witness_utxo = None;
+    save_psbt_file(&unproven, &unproven_path)?;
+    let signed_path = temp.path().join("signed.psbt");
+    let sign = |input: &str, output: &std::path::Path| {
+        run_cli(&[
+            "--disable-internet-check",
+            "--use-simple-theme",
+            "singlesig-open",
+            "--difficulty",
+            "easy",
+            "docs/examples/wallet.fk",
+            "sign-psbt",
+            input,
+            output.display().to_string().as_str(),
+        ])
+    };
+
+    // Refused without waiting for a password: nothing is typed here
+    let mut s = sign(&unproven_path.display().to_string(), &signed_path)?;
+    let refusal = s.expect("full previous transactions included")?;
+    let screen = String::from_utf8_lossy(refusal.before()).into_owned();
+    assert!(screen.contains("Input 0 ("), "{screen}");
+    assert!(!screen.contains("Password"), "{screen}");
+    s.expect(Eof)?;
+    assert!(!signed_path.exists());
+
+    let expected = fs::read("docs/examples/signed.psbt")?;
+    for (version, input) in [
+        (0, "docs/examples/unsigned.psbt"),
+        (2, "tests/fixtures/unsigned-v2.psbt"),
+    ] {
+        let output = temp.path().join(format!("signed-v{version}.psbt"));
+        let mut s = sign(input, &output)?;
+        s.expect("Password:")?;
+        send_password(&mut s, "Public-Frozenkrill-Example-42!")?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, "Public-Frozenkrill-Example-42!")?;
+        s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+        s.expect("The signed PSBT will be saved in binary format.")?;
+        s.expect("Sign the transaction with the above outputs?")?;
+        send(&mut s, "y")?;
+        s.expect(Eof)?;
+        let bytes = fs::read(output)?;
+        assert!(bytes.starts_with(b"psbt\xff"));
+        let signed = SigningPsbt::from_bytes(&bytes)?;
+        assert_eq!(signed.version(), version);
+        if version == 0 {
+            assert_eq!(bytes, expected);
+        } else {
+            assert_eq!(signed.as_psbt().serialize(), expected);
+        }
+    }
     Ok(())
 }

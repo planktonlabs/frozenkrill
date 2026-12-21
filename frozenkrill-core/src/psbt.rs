@@ -1,33 +1,123 @@
 use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
-    EcdsaSighashType, FeeRate, PrivateKey, Psbt, PublicKey, TapSighashType, Transaction, ecdsa,
+    Amount, EcdsaSighashType, OutPoint, PrivateKey, Psbt, PublicKey, TapSighashType, Transaction,
+    TxOut, ecdsa,
     psbt::{
-        Error, ExtractTxError, GetKey, GetKeyError, IndexOutOfBoundsError, Input, KeyRequest,
-        OutputType, PsbtSighashType, SignError, SigningAlgorithm, SigningKeys, SigningKeysMap,
+        GetKey, GetKeyError, IndexOutOfBoundsError, Input, KeyRequest, OutputType, PsbtSighashType,
+        SignError, SigningAlgorithm, SigningKeys, SigningKeysMap,
     },
     sighash::SighashCache,
 };
 use log::{debug, warn};
 use secrecy::{ExposeSecret, SecretBox};
 type Secret<T> = SecretBox<T>;
-use std::{borrow::Borrow, fs::OpenOptions, io::Read, path::Path};
+use std::{borrow::Borrow, collections::HashMap, fs::OpenOptions, io::Read, path::Path};
 
-use crate::{utils::create_file, wallet_description::WExtendedPrivKey};
+use crate::{
+    utils::create_file,
+    wallet_description::{
+        MultiSigWalletDescriptionV0, PsbtWallet, SingleSigWalletDescriptionV0, WExtendedPrivKey,
+    },
+};
+
+mod v2;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::SingleSigWalletDescriptionV0 {}
+    impl Sealed for super::MultiSigWalletDescriptionV0 {}
+}
+
+/// A built-in wallet whose signer only adds or updates partial signatures.
+pub trait SigningWallet: PsbtWallet + sealed::Sealed {}
+impl SigningWallet for SingleSigWalletDescriptionV0 {}
+impl SigningWallet for MultiSigWalletDescriptionV0 {}
 
 pub fn open_psbt_file(p: &Path) -> anyhow::Result<Psbt> {
-    let raw = {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .open(p)
-            .context("failure opening PSBT file")?;
-        let mut buffer = Vec::new();
-        f.read_to_end(&mut buffer)
-            .context("failure reading PSBT file")?;
-        buffer
-    };
-    let p = Psbt::deserialize(&raw).context("failure deserializing PSBT file")?;
-    Ok(p)
+    Psbt::deserialize(&read_file(p)?).context("failure deserializing PSBT file")
+}
+
+fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .context("failure opening PSBT file")?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .context("failure reading PSBT file")?;
+    Ok(bytes)
+}
+
+/// A PSBT for review and signing, with its original format retained for write-back.
+pub struct SigningPsbt {
+    psbt: Psbt,
+    v2: Option<v2::V2>,
+}
+
+impl SigningPsbt {
+    /// Parses a binary or base64 PSBT file.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::from_bytes(&read_file(path)?).context("failure deserializing PSBT file")
+    }
+
+    /// Parses either binary PSBT bytes or base64 text.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        if bytes.starts_with(v2::MAGIC) {
+            return Self::from_binary(bytes);
+        }
+        let text = std::str::from_utf8(bytes).context("invalid PSBT header or base64 text")?;
+        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let binary = STANDARD.decode(compact).context("invalid PSBT base64")?;
+        Self::from_binary(&binary)
+    }
+
+    fn from_binary(bytes: &[u8]) -> anyhow::Result<Self> {
+        match Psbt::deserialize(bytes) {
+            Ok(psbt) => Ok(Self { psbt, v2: None }),
+            Err(error) => {
+                let (psbt, v2) = v2::V2::decode(bytes, error)?;
+                Ok(Self { psbt, v2: Some(v2) })
+            }
+        }
+    }
+
+    /// A read-only view of the transaction and its signing data.
+    pub fn as_psbt(&self) -> &Psbt {
+        &self.psbt
+    }
+
+    pub fn version(&self) -> u32 {
+        if self.v2.is_some() { 2 } else { 0 }
+    }
+
+    /// Signs with a built-in wallet, which checks the inputs, fee and sighash.
+    pub fn sign(
+        &mut self,
+        wallet: &impl SigningWallet,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<usize> {
+        let signed = wallet.sign_psbt(&mut self.psbt, secp)?;
+        if let Some(v2) = &mut self.v2
+            && signed > 0
+        {
+            v2.record_signatures(&self.psbt);
+        }
+        Ok(signed)
+    }
+
+    /// Serializes the PSBT in binary, using the input PSBT version.
+    pub fn serialize(&self) -> Vec<u8> {
+        match &self.v2 {
+            Some(v2) => v2.serialize(),
+            None => self.psbt.serialize(),
+        }
+    }
+
+    pub fn save<'a>(&self, path: &'a Path) -> anyhow::Result<&'a Path> {
+        create_file(&self.serialize(), path)
+    }
 }
 
 pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Path> {
@@ -57,6 +147,105 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the fee after checking the transaction has outputs and the input scripts match
+/// commitments in the full previous transactions.
+///
+/// A segwit v0 signature commits to the amount of its own input, but not to the amounts of the
+/// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
+/// signatures of two such sessions into a transaction with a huge one. So every input, ours or
+/// not, must include its full previous transaction, whose txid the signature does commit to.
+pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    anyhow::ensure!(
+        !psbt.unsigned_tx.output.is_empty(),
+        "The PSBT has no outputs, better avoid signing that"
+    );
+    let tx_inputs = &psbt.unsigned_tx.input;
+    anyhow::ensure!(
+        psbt.inputs.len() == tx_inputs.len(),
+        "The PSBT describes {} inputs but its transaction has {}, refusing to sign",
+        psbt.inputs.len(),
+        tx_inputs.len()
+    );
+    let mut spent = Amount::ZERO;
+    let mut first_spender = HashMap::new();
+    for (index, (tx_input, input)) in tx_inputs.iter().zip(&psbt.inputs).enumerate() {
+        let outpoint = tx_input.previous_output;
+        if let Some(earlier) = first_spender.insert(outpoint, index) {
+            anyhow::bail!(
+                "Input {index} ({outpoint}) spends the same output as input {earlier}, refusing to sign"
+            );
+        }
+        let output = verified_previous_output(input, outpoint).map_err(|problem| {
+            anyhow::anyhow!(
+                "Input {index} ({outpoint}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included"
+            )
+        })?;
+        if let Some(redeem_script) = &input.redeem_script {
+            anyhow::ensure!(
+                output.script_pubkey == redeem_script.to_p2sh(),
+                "Input {index} ({outpoint}) has a redeem_script that doesn't match the previous output, refusing to sign"
+            );
+        }
+        if let Some(witness_script) = &input.witness_script {
+            let witness_program = witness_script.to_p2wsh();
+            let matches = match &input.redeem_script {
+                Some(redeem_script) => *redeem_script == witness_program,
+                None => {
+                    output.script_pubkey == witness_program
+                        || output.script_pubkey == witness_program.to_p2sh()
+                }
+            };
+            anyhow::ensure!(
+                matches,
+                "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
+            );
+        }
+        spent = spent
+            .checked_add(output.value)
+            .context("The sum of the PSBT input amounts overflows, refusing to sign")?;
+    }
+    let sent = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
+        .context("The sum of the PSBT output amounts overflows, refusing to sign")?;
+    spent.checked_sub(sent).with_context(|| {
+        format!("The PSBT outputs ({sent}) are above its inputs ({spent}), refusing to sign")
+    })
+}
+
+/// The output being spent, or what is wrong with the information about it.
+fn verified_previous_output(input: &Input, outpoint: OutPoint) -> Result<&TxOut, String> {
+    let previous = input
+        .non_witness_utxo
+        .as_ref()
+        .ok_or("doesn't include its full previous transaction (non_witness_utxo)")?;
+    let txid = previous.compute_txid();
+    if txid != outpoint.txid {
+        return Err(format!("includes the wrong previous transaction ({txid})"));
+    }
+    let output = usize::try_from(outpoint.vout)
+        .ok()
+        .and_then(|vout| previous.output.get(vout))
+        .ok_or_else(|| {
+            format!(
+                "spends an output that doesn't exist, its previous transaction has only {}",
+                previous.output.len()
+            )
+        })?;
+    match &input.witness_utxo {
+        Some(claimed) if claimed.value != output.value => Err(format!(
+            "claims an amount of {} in witness_utxo, but its previous transaction says {}",
+            claimed.value, output.value
+        )),
+        Some(claimed) if claimed.script_pubkey != output.script_pubkey => Err(
+            "has a script in witness_utxo that differs from its previous transaction".to_string(),
+        ),
+        _ => Ok(output),
+    }
+}
+
 pub(super) fn sign_psbt(
     psbt: &mut Psbt,
     input_keys: &[&Secret<WExtendedPrivKey>],
@@ -64,6 +253,7 @@ pub(super) fn sign_psbt(
 ) -> anyhow::Result<usize> {
     anyhow::ensure!(!input_keys.is_empty(), "No keys given for sign psbt");
     ensure_sighash_all(psbt)?;
+    verified_fee(psbt)?;
     let keys = input_keys
         .iter()
         .map(|k| k.expose_secret().0.to_owned())
@@ -115,7 +305,8 @@ impl GetKey for SignerProvider {
     }
 }
 
-pub trait PsbtExt {
+// Private: it signs without the checks in `sign_psbt`
+trait PsbtExt {
     fn sign_partial<C, K>(
         &mut self,
         k: &K,
@@ -140,80 +331,9 @@ pub trait PsbtExt {
         C: bitcoin::secp256k1::Signing,
         T: Borrow<Transaction>,
         K: GetKey;
-
-    #[allow(clippy::result_large_err)]
-    fn internal_extract_tx_with_fee_rate_limit(
-        self,
-        max_fee_rate: FeeRate,
-    ) -> Result<Transaction, ExtractTxError>;
-    fn internal_extract_tx(self) -> Transaction;
-    fn unsigned_tx_checks(&self) -> Result<(), Error>;
 }
 
 impl PsbtExt for Psbt {
-    /// Checks that unsigned transaction does not have scriptSig's or witness data.
-    fn unsigned_tx_checks(&self) -> Result<(), Error> {
-        for txin in &self.unsigned_tx.input {
-            if !txin.script_sig.is_empty() {
-                return Err(Error::UnsignedTxHasScriptSigs);
-            }
-
-            if !txin.witness.is_empty() {
-                return Err(Error::UnsignedTxHasScriptWitnesses);
-            }
-        }
-
-        Ok(())
-    }
-
-    #[inline]
-    fn internal_extract_tx(self) -> Transaction {
-        let mut tx: Transaction = self.unsigned_tx;
-
-        for (vin, psbtin) in tx.input.iter_mut().zip(self.inputs) {
-            vin.script_sig = psbtin.final_script_sig.unwrap_or_default();
-            vin.witness = psbtin.final_script_witness.unwrap_or_default();
-        }
-
-        tx
-    }
-
-    #[inline]
-    fn internal_extract_tx_with_fee_rate_limit(
-        self,
-        max_fee_rate: FeeRate,
-    ) -> Result<Transaction, ExtractTxError> {
-        let fee = match self.fee() {
-            Ok(fee) => fee,
-            Err(Error::MissingUtxo) => {
-                return Err(ExtractTxError::MissingInputValue {
-                    tx: self.internal_extract_tx(),
-                });
-            }
-            Err(Error::NegativeFee) => return Err(ExtractTxError::SendingTooMuch { psbt: self }),
-            Err(Error::FeeOverflow) => {
-                return Err(ExtractTxError::AbsurdFeeRate {
-                    fee_rate: FeeRate::MAX,
-                    tx: self.internal_extract_tx(),
-                });
-            }
-            _ => unreachable!(),
-        };
-
-        // Note: Move prevents usage of &self from now on.
-        let tx = self.internal_extract_tx();
-
-        // Now that the extracted Transaction is made, decide how to return it.
-        let fee_rate =
-            FeeRate::from_sat_per_kwu(fee.to_sat().saturating_mul(1000) / tx.weight().to_wu());
-        // Prefer to return an AbsurdFeeRate error when both trigger.
-        if fee_rate > max_fee_rate {
-            return Err(ExtractTxError::AbsurdFeeRate { fee_rate, tx });
-        }
-
-        Ok(tx)
-    }
-
     /// Attempts to create all signatures required by this PSBT's `bip32_derivation` field, adding
     /// them to `partial_sigs`.
     ///

@@ -9,7 +9,7 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{ensure_sighash_all, open_psbt_file, save_psbt_file},
+    psbt::{SigningPsbt, SigningWallet, ensure_sighash_all, verified_fee},
     wallet_description::PsbtWallet,
 };
 
@@ -24,12 +24,56 @@ use crate::{
 use super::common::{double_check_non_duress_password, from_input_to_signed_psbt};
 
 pub(super) fn validated_input_psbt_sign(psbt: &Psbt) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !psbt.outputs.is_empty(),
-        "The PSBT has no outputs, better avoid signing that"
-    );
     // Checked here too, before the wallet is opened, so a bad PSBT fails fast
-    ensure_sighash_all(psbt)
+    ensure_sighash_all(psbt)?;
+    verified_fee(psbt)?;
+    Ok(())
+}
+
+/// What the user reads before confirming: every output, then the fee.
+fn review_lines(
+    psbt: &Psbt,
+    wallet: &impl PsbtWallet,
+    network: Network,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<Vec<String>> {
+    let fee = verified_fee(psbt)?;
+    let change_indexes = wallet.find_change_indexes(psbt, secp)?;
+    let mut lines = Vec::new();
+    for (output_index, (output, change_index)) in psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .zip(change_indexes)
+        .enumerate()
+    {
+        let label = match change_index {
+            Some(index) => format!("Change (index {index})"),
+            None => "Output".to_string(),
+        };
+        let address = Address::from_script(output.script_pubkey.as_script(), network);
+        let s = address
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
+        let address_type = match address.as_ref().map(|a| a.address_type()) {
+            Ok(Some(address_type)) => address_type.to_string(),
+            other => {
+                debug!("Got {other:?} while trying to figure address type");
+                "unknown".to_string()
+            }
+        };
+        lines.push(format!(
+            "- {output_index}: {label} {s} ({address_type}): {:.8} BTC",
+            output.value.to_btc()
+        ));
+    }
+    lines.push(format!(
+        "Fee: {:.8} BTC ({} sats)",
+        fee.to_btc(),
+        fee.to_sat()
+    ));
+    Ok(lines)
 }
 
 pub(super) fn ask_sign_non_duress(theme: &dyn Theme, term: &Term) -> anyhow::Result<bool> {
@@ -49,20 +93,25 @@ pub(super) fn sign_core(
     theme: &dyn Theme,
     term: &Term,
     secp: &Secp256k1<All>,
-    wallet: &impl PsbtWallet,
-    mut psbt: Psbt,
+    wallet: &impl SigningWallet,
+    mut psbt: SigningPsbt,
     signed_psbt_output_file_path: &PathBuf,
     network: Network,
 ) -> anyhow::Result<()> {
-    validated_input_psbt_sign(&psbt)?;
-    let partial_sigs_count_before: usize = psbt.inputs.iter().map(|i| i.partial_sigs.len()).sum();
-    if wallet.sign_psbt(&mut psbt, secp)? == 0 {
+    let signature_count = |psbt: &Psbt| {
+        psbt.inputs
+            .iter()
+            .map(|i| i.partial_sigs.len())
+            .sum::<usize>()
+    };
+    let partial_sigs_count_before = signature_count(psbt.as_psbt());
+    if psbt.sign(wallet, secp)? == 0 {
         bail!(
             "This PSBT file has not input matching our fingerprints {}",
             wallet.get_pub_fingerprints().iter().join(" ")
         )
     }
-    let partial_sigs_count_after: usize = psbt.inputs.iter().map(|i| i.partial_sigs.len()).sum();
+    let partial_sigs_count_after = signature_count(psbt.as_psbt());
     if partial_sigs_count_before == partial_sigs_count_after {
         log::warn!("The PSBT file has been already signed!");
         if !dialoguer::Confirm::with_theme(theme)
@@ -75,48 +124,15 @@ pub(super) fn sign_core(
     }
     let new_sigs = partial_sigs_count_after - partial_sigs_count_before;
 
-    let fee = psbt.fee()?;
-    let change_addresses = wallet.derive_change_addresses(0, 100, secp)?;
-    for (output_index, (output, psbt_output)) in psbt
-        .unsigned_tx
-        .output
-        .iter()
-        .zip(&psbt.outputs)
-        .enumerate()
-    {
-        let address = Address::from_script(output.script_pubkey.as_script(), network);
-        let s = address
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
-        let is_change = address.is_ok() && change_addresses.contains(address.as_ref().unwrap());
-        let maybe_change = address.is_ok()
-            && !(psbt_output.bip32_derivation.is_empty() && psbt_output.tap_key_origins.is_empty());
-        let output_string = if is_change {
-            "Change"
-        } else if maybe_change {
-            "Change?"
-        } else {
-            "Output"
-        };
-        let address_type = match address.as_ref().map(|a| a.address_type()) {
-            Ok(Some(address_type)) => address_type.to_string(),
-            other => {
-                debug!("Got {other:?} while trying to figure address type");
-                "unknown".to_string()
-            }
-        };
-        eprintln!(
-            "- {output_index}: {output_string} {s} ({address_type}): {:.8} BTC",
-            output.value.to_btc()
-        )
+    for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
+        eprintln!("{line}");
     }
-    eprintln!("Fee: {fee} sats");
+    eprintln!("The signed PSBT will be saved in binary format.");
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?
     {
-        save_psbt_file(&psbt, signed_psbt_output_file_path)?;
+        psbt.save(signed_psbt_output_file_path)?;
         log::info!("Saved signed PSBT to {signed_psbt_output_file_path:?}");
         log::info!("Added {new_sigs} new signatures");
         Ok(())
@@ -134,8 +150,8 @@ pub(crate) fn singlesig_sign_non_interactive(
     args: &SignPsbtArgs,
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
-    let psbt = open_psbt_file(&input_psbt_file_path)?;
-    validated_input_psbt_sign(&psbt)?;
+    let psbt = SigningPsbt::open(&input_psbt_file_path)?;
+    validated_input_psbt_sign(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
@@ -177,8 +193,8 @@ pub(crate) fn multisig_sign_non_interactive(
     args: &SignPsbtArgs,
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
-    let psbt = open_psbt_file(&input_psbt_file_path)?;
-    validated_input_psbt_sign(&psbt)?;
+    let psbt = SigningPsbt::open(&input_psbt_file_path)?;
+    validated_input_psbt_sign(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
@@ -197,4 +213,53 @@ pub(crate) fn multisig_sign_non_interactive(
         &signed_psbt_output_file_path,
         wallet.network,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, sync::Arc};
+
+    use frozenkrill_core::{
+        key_derivation::KeyDerivationDifficulty, psbt::open_psbt_file, rand,
+        random_generation_utils::get_secp, secrecy::SecretString,
+        wallet_description::read_decode_wallet,
+    };
+
+    use super::*;
+    use crate::{commands::common::singlesig::singlesig_core_open, get_term_theme};
+
+    #[test]
+    fn test_docs_example_review_and_signature() -> anyhow::Result<()> {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/examples");
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let (wallet, _) = singlesig_core_open(
+            theme.as_ref(),
+            &term,
+            &secp,
+            None::<crate::MockInternetChecker>,
+            &read_decode_wallet(&docs.join("wallet.fk"))?,
+            &[],
+            &KeyDerivationDifficulty::Easy,
+            false,
+            Some(Arc::new(SecretString::new(
+                "Public-Frozenkrill-Example-42!".into(),
+            ))),
+        )?;
+        let mut psbt = open_psbt_file(&docs.join("unsigned.psbt"))?;
+        let lines = review_lines(&psbt, &wallet, wallet.network, &secp)?;
+        assert_eq!(
+            lines,
+            [
+                "- 0: Output tb1qysjzgfpyysjzgfpyysjzgfpyysjzgfpynu3cgm (p2wpkh): 0.00060000 BTC",
+                "- 1: Change (index 0) tb1qr9jw8taqt4ytdgswj4z0m7elkp62zc8hkzzw88 (p2wpkh): 0.00039000 BTC",
+                "Fee: 0.00001000 BTC (1000 sats)",
+            ]
+        );
+        let readme = include_str!("../../README.md");
+        assert!(readme.contains(&lines.join("\n")), "README is out of date");
+        wallet.sign_psbt(&mut psbt, &secp)?;
+        assert!(psbt == open_psbt_file(&docs.join("signed.psbt"))?);
+        Ok(())
+    }
 }
