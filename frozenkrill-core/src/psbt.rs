@@ -187,12 +187,16 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
             );
         }
         if let Some(witness_script) = &input.witness_script {
-            let commitment = input
-                .redeem_script
-                .as_ref()
-                .unwrap_or(&output.script_pubkey);
+            let witness_program = witness_script.to_p2wsh();
+            let matches = match &input.redeem_script {
+                Some(redeem_script) => *redeem_script == witness_program,
+                None => {
+                    output.script_pubkey == witness_program
+                        || output.script_pubkey == witness_program.to_p2sh()
+                }
+            };
             anyhow::ensure!(
-                *commitment == witness_script.to_p2wsh(),
+                matches,
                 "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
             );
         }

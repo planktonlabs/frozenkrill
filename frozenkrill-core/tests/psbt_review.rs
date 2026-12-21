@@ -207,6 +207,27 @@ fn test_refuses_mismatched_input_scripts() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_signs_with_foreign_nested_p2wsh_without_redeem_script() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    let witness_script = ScriptBuf::builder().push_int(1).into_script();
+    let mut previous = psbt.inputs[1].non_witness_utxo.take().unwrap();
+    previous.output[0].script_pubkey = witness_script.to_p2wsh().to_p2sh();
+    psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+    psbt.inputs[1] = Input {
+        witness_utxo: Some(previous.output[0].clone()),
+        non_witness_utxo: Some(previous),
+        witness_script: Some(witness_script),
+        ..Default::default()
+    };
+
+    wallet.sign_psbt(&mut psbt, &secp)?;
+    assert_eq!(signed_inputs(&psbt), [true, false]);
+    Ok(())
+}
+
+#[test]
 fn test_refuses_no_outputs() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
     let wallet = wallet(SEEDS[0], &secp)?;
