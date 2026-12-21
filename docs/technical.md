@@ -6,7 +6,7 @@ The encrypted wallet file layout is:
 - encrypted_header: 80 bytes,
 - ciphertext: variable length,
 
-The header key is derived by `argon2id` according to the `difficulty` parameters using as input the `user password` concatenated with the `salt` field. If keyfiles are used, a set of hashes will be deterministically calculated and concatenated to the other inputs. For details see the [key_derivation.rs](./src/key_derivation.rs) file.
+The header key is derived by `argon2id` according to the `difficulty` parameters using as input the `user password` concatenated with the `salt` field. If keyfiles are used, a set of hashes will be deterministically calculated and concatenated to the other inputs. For details see the [key_derivation.rs](../frozenkrill-core/src/key_derivation.rs) file.
 
 Using [XChaCha20-Poly1305](https://en.wikipedia.org/wiki/ChaCha20-Poly1305#XChaCha20-Poly1305_%E2%80%93_extended_nonce_variant) and the `nonce` field the `encrypted_header` header is encrypted/decrypted using above derived header key.
 
