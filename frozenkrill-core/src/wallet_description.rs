@@ -1280,9 +1280,9 @@ pub trait PsbtWallet {
     /// For each output of the transaction, the index on the wallet's change branch at which the
     /// wallet itself derives the same script, or `None` if that can't be shown.
     ///
-    /// Beyond the first [`CHANGE_SCAN_QUANTITY`] indexes, only the lowest
-    /// [`MAX_TOTAL_SIGS_MULTISIG`] distinct non-hardened indexes suggested by the output's key
-    /// origins are tried. Anyone can write a key origin, so it is never proof by itself. Without a
+    /// If the first [`CHANGE_SCAN_QUANTITY`] indexes yield no match, up to
+    /// [`MAX_TOTAL_SIGS_MULTISIG`] distinct non-hardened indexes from the output's BIP32 key
+    /// origins are tried, lowest first. Anyone can write a key origin, so it is never proof by itself. Without a
     /// script match the output is `None`, even if it is real change.
     fn find_change_indexes(
         &self,

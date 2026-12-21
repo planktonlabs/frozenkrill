@@ -171,7 +171,7 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
-Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Everything else is an **Output**, including real change beyond the first 100 addresses when the PSBT doesn't say where to find it.
+Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Any output without a matching script on the wallet's change branch appears as **Output**, including unrecognised change.
 
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
