@@ -324,7 +324,7 @@ All testing and feedback is welcome, see below for contact information.
 
 If contributing with code, please take into account the above roadmap if it's a new feature. If in doubt, open an issue before.
 
-The required `test` check runs formatting, Clippy, and workspace unit and core tests on pull requests and in the merge queue.
+The required `test` check covers formatting, Clippy, application unit tests, and all core tests on pull requests and in the merge queue.
 The GNU and musl CLI suites and both ARM suites run as non-required checks on pull requests and pushes to `master`.
 
 If you want to make a donation, you can get a lightning invoice or bitcoin address at [https://ln.galtland.network/](https://ln.galtland.network/), you can also send to our lightning address `donations@galtland.network` using any [lnurl supporting wallet](https://github.com/lnurl/luds)
