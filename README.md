@@ -176,7 +176,7 @@ Before you confirm, frozenkrill shows every output and the fee. Only outputs who
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
 
-Electrum includes them, and so does the Bitcoin Core wallet for the transactions it knows. If frozenkrill refuses your PSBT, export it again from a wallet that has the full previous transactions. For Bitcoin Core, `utxoupdatepsbt` can add those found in the mempool or, when the node runs with `-txindex`, in the blockchain.
+Electrum and Sparrow include them when they save a PSBT to a file, but leave them out of most QR codes. The Bitcoin Core wallet includes those of its own transactions. If frozenkrill refuses your PSBT, save it to a file again from a wallet that has the full previous transactions. For Bitcoin Core, `utxoupdatepsbt` can add those found in the mempool or, when the node runs with `-txindex`, in the blockchain.
 
 ### Try it with the example files
 
