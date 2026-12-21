@@ -34,6 +34,52 @@ pub(super) fn validated_input_psbt_sign(psbt: &Psbt) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the user reads before confirming: every output, then the fee.
+fn review_lines(
+    psbt: &Psbt,
+    wallet: &impl PsbtWallet,
+    network: Network,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<Vec<String>> {
+    let fee = verified_fee(psbt)?;
+    let change_indexes = wallet.find_change_indexes(psbt, secp)?;
+    let mut lines = Vec::new();
+    for (output_index, (output, change_index)) in psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .zip(change_indexes)
+        .enumerate()
+    {
+        let label = match change_index {
+            Some(index) => format!("Change (index {index})"),
+            None => "Output".to_string(),
+        };
+        let address = Address::from_script(output.script_pubkey.as_script(), network);
+        let s = address
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
+        let address_type = match address.as_ref().map(|a| a.address_type()) {
+            Ok(Some(address_type)) => address_type.to_string(),
+            other => {
+                debug!("Got {other:?} while trying to figure address type");
+                "unknown".to_string()
+            }
+        };
+        lines.push(format!(
+            "- {output_index}: {label} {s} ({address_type}): {:.8} BTC",
+            output.value.to_btc()
+        ));
+    }
+    lines.push(format!(
+        "Fee: {:.8} BTC ({} sats)",
+        fee.to_btc(),
+        fee.to_sat()
+    ));
+    Ok(lines)
+}
+
 pub(super) fn ask_sign_non_duress(theme: &dyn Theme, term: &Term) -> anyhow::Result<bool> {
     let items = [
         "Sign using default duress (decoy) wallet",
@@ -77,43 +123,9 @@ pub(super) fn sign_core(
     }
     let new_sigs = partial_sigs_count_after - partial_sigs_count_before;
 
-    let fee = verified_fee(&psbt)?;
-    let change_addresses = wallet.derive_change_addresses(0, 100, secp)?;
-    for (output_index, (output, psbt_output)) in psbt
-        .unsigned_tx
-        .output
-        .iter()
-        .zip(&psbt.outputs)
-        .enumerate()
-    {
-        let address = Address::from_script(output.script_pubkey.as_script(), network);
-        let s = address
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
-        let is_change = address.is_ok() && change_addresses.contains(address.as_ref().unwrap());
-        let maybe_change = address.is_ok()
-            && !(psbt_output.bip32_derivation.is_empty() && psbt_output.tap_key_origins.is_empty());
-        let output_string = if is_change {
-            "Change"
-        } else if maybe_change {
-            "Change?"
-        } else {
-            "Output"
-        };
-        let address_type = match address.as_ref().map(|a| a.address_type()) {
-            Ok(Some(address_type)) => address_type.to_string(),
-            other => {
-                debug!("Got {other:?} while trying to figure address type");
-                "unknown".to_string()
-            }
-        };
-        eprintln!(
-            "- {output_index}: {output_string} {s} ({address_type}): {:.8} BTC",
-            output.value.to_btc()
-        )
+    for line in review_lines(&psbt, wallet, network, secp)? {
+        eprintln!("{line}");
     }
-    eprintln!("Fee: {:.8} BTC ({} sats)", fee.to_btc(), fee.to_sat());
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?

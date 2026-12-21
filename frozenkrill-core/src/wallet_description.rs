@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     io::{BufReader, BufWriter, Read, Write},
     mem::size_of,
     path::Path,
@@ -48,6 +48,9 @@ pub const COMPACT_ENCRYPTED_MAINNET_WALLET_VERSION: HeaderVersionType = 1;
 pub const COMPACT_ENCRYPTED_TESTNET_WALLET_VERSION: HeaderVersionType = 2;
 
 pub const MAX_TOTAL_SIGS_MULTISIG: u32 = 15;
+
+/// How many change addresses are checked against each PSBT output without needing a key origin.
+pub const CHANGE_SCAN_QUANTITY: u32 = 100;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct MultisigType {
@@ -1273,6 +1276,51 @@ pub trait PsbtWallet {
         quantity: u32,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Vec<Address>>;
+
+    /// For each output of the transaction, the index on the wallet's change branch at which the
+    /// wallet itself derives the same script, or `None` if that can't be shown.
+    ///
+    /// Beyond the first [`CHANGE_SCAN_QUANTITY`] indexes only those suggested by the key origins
+    /// of the output are tried. Anyone can write a key origin, so it is never proof by itself.
+    fn find_change_indexes(
+        &self,
+        psbt: &Psbt,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<Vec<Option<u32>>> {
+        let scanned = self.derive_change_addresses(0, CHANGE_SCAN_QUANTITY, secp)?;
+        let mut indexes = Vec::with_capacity(psbt.unsigned_tx.output.len());
+        for (position, output) in psbt.unsigned_tx.output.iter().enumerate() {
+            let is_ours = |address: &Address| address.script_pubkey() == output.script_pubkey;
+            let mut found = (0..)
+                .zip(&scanned)
+                .find(|(_, a)| is_ours(a))
+                .map(|(i, _)| i);
+            if found.is_none() {
+                let suggested: BTreeSet<u32> = psbt
+                    .outputs
+                    .get(position)
+                    .into_iter()
+                    .flat_map(|o| o.bip32_derivation.values())
+                    .filter_map(|(_, path)| match path.as_ref().last() {
+                        Some(ChildNumber::Normal { index }) => Some(*index),
+                        _ => None,
+                    })
+                    .collect();
+                for index in suggested {
+                    if self
+                        .derive_change_addresses(index, 1, secp)?
+                        .iter()
+                        .any(is_ours)
+                    {
+                        found = Some(index);
+                        break;
+                    }
+                }
+            }
+            indexes.push(found);
+        }
+        Ok(indexes)
+    }
 }
 
 #[derive(Clone)]

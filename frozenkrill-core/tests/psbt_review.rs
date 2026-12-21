@@ -1,21 +1,27 @@
-//! What a wallet may claim about a PSBT somebody else wrote.
+//! What a wallet may claim about a PSBT somebody else wrote: its fee and its change outputs.
 use std::{str::FromStr, sync::Arc};
 
 use bitcoin::{
     Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, absolute::LockTime,
-    psbt::Input, secp256k1::All, secp256k1::Secp256k1, transaction::Version,
+    bip32::DerivationPath, psbt::Input, secp256k1::All, secp256k1::Secp256k1, transaction::Version,
 };
 use frozenkrill_core::{
-    bip39,
+    MultisigInputs, bip39,
     psbt::verified_fee,
     random_generation_utils::get_secp,
-    wallet_description::{PsbtWallet, ScriptType, SingleSigWalletDescriptionV0},
+    wallet_description::{
+        MultiSigWalletDescriptionV0, MultisigType, PsbtWallet, ScriptType,
+        SingleSigWalletDescriptionV0,
+    },
 };
-use miniscript::psbt::PsbtExt;
+use miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt};
 use secrecy::SecretBox;
 
-const SEED: &str =
-    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const SEEDS: [&str; 3] = [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "fly often rather version bulk text affair super iron bunker whip shrug",
+    "father engine pizza shrimp suffer add outside inspire two visa neglect quote",
+];
 
 fn wallet(seed: &str, secp: &Secp256k1<All>) -> anyhow::Result<SingleSigWalletDescriptionV0> {
     let mnemonic = SecretBox::from(Box::new(bip39::Mnemonic::from_str(seed)?));
@@ -109,7 +115,7 @@ fn assert_refused(psbt: &mut Psbt, wallet: &impl PsbtWallet, secp: &Secp256k1<Al
 #[test]
 fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let wallet = wallet(SEED, &secp)?;
+    let wallet = wallet(SEEDS[0], &secp)?;
     let mut honest = two_coins(&wallet, &secp)?;
     // The second input belongs to somebody else
     honest.inputs[1].bip32_derivation.clear();
@@ -155,7 +161,7 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
 #[test]
 fn test_refuses_both_sessions_of_the_fee_attack() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let wallet = wallet(SEED, &secp)?;
+    let wallet = wallet(SEEDS[0], &secp)?;
     let honest = two_coins(&wallet, &secp)?;
     for lied_about in [1, 0] {
         for keep_previous in [true, false] {
@@ -201,5 +207,84 @@ fn test_refuses_impossible_amounts() -> anyhow::Result<()> {
     )?;
     psbt.inputs.clear();
     assert!(verified_fee(&psbt).is_err());
+    Ok(())
+}
+
+/// Outputs to: change 5; change 150 and 151, with key origins; change 152, without one; the
+/// receiving address 3 and a stranger, both with the key origins of real change addresses.
+fn change_candidates(
+    change: &Descriptor<DescriptorPublicKey>,
+    receiving: &Descriptor<DescriptorPublicKey>,
+) -> anyhow::Result<Psbt> {
+    let script = |d: &Descriptor<DescriptorPublicKey>, index| -> anyhow::Result<ScriptBuf> {
+        Ok(d.at_derivation_index(index)?.script_pubkey())
+    };
+    let scripts = [
+        script(change, 5)?,
+        script(change, 150)?,
+        script(change, 151)?,
+        script(change, 152)?,
+        script(receiving, 3)?,
+        foreign_script(1),
+    ];
+    let outputs = scripts.into_iter().map(|s| (s, 1000)).collect();
+    let mut psbt = spend(vec![(foreign_script(2), 10_000)], outputs)?;
+    for (output, index) in [(1, 150), (2, 151)] {
+        psbt.update_output_with_descriptor(output, &change.at_derivation_index(index)?)?;
+    }
+    psbt.outputs[4].bip32_derivation = psbt.outputs[1].bip32_derivation.clone();
+    psbt.outputs[5].bip32_derivation = psbt.outputs[2].bip32_derivation.clone();
+    Ok(psbt)
+}
+
+const PROVEN: [Option<u32>; 6] = [Some(5), Some(150), Some(151), None, None, None];
+
+#[test]
+fn test_singlesig_change_is_proven_by_derivation() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut psbt = change_candidates(
+        &wallet.change_singlesig_output_descriptor()?,
+        &wallet.receiving_singlesig_output_descriptor()?,
+    )?;
+    let account = wallet.get_singlesig_pub_fingerprint();
+    for (output, path) in [(2, "1/151"), (5, "1/151")] {
+        for origin in psbt.outputs[output].bip32_derivation.values_mut() {
+            assert_eq!(origin.0, wallet.master_fingerprint);
+            *origin = (account, DerivationPath::from_str(path)?);
+        }
+    }
+    assert_eq!(wallet.find_change_indexes(&psbt, &secp)?, PROVEN);
+    Ok(())
+}
+
+#[test]
+fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let signers = SEEDS
+        .iter()
+        .map(|seed| wallet(seed, &secp))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let inputs = MultisigInputs {
+        receiving_descriptors: signers
+            .iter()
+            .map(|s| s.receiving_multisig_public_descriptor())
+            .collect(),
+        change_descriptors: signers
+            .iter()
+            .map(|s| s.change_multisig_public_descriptor())
+            .collect(),
+        signers: vec![],
+    };
+    let multisig = MultiSigWalletDescriptionV0::generate_from_dpks(
+        inputs,
+        MultisigType::new(2, 3)?,
+        Network::Testnet,
+        ScriptType::SegwitNative,
+    )?;
+    let psbt = change_candidates(&multisig.change_descriptor, &multisig.receiving_descriptor)?;
+    assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
+    // A signer alone knows neither the other keys nor how many are required
+    assert_eq!(signers[0].find_change_indexes(&psbt, &secp)?, [None; 6]);
     Ok(())
 }
