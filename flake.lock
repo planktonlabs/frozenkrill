@@ -34,10 +34,27 @@
         "type": "github"
       }
     },
+    "nixpkgs-intel-macos": {
+      "locked": {
+        "lastModified": 1797719573,
+        "narHash": "sha256-8CTsmNZe+Oh+et/qGLELdyMpkzqGqx/Z5+itXBeQVwI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "b0d2254668e0c2a844b4fdfbcc1706d2f204f75f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-26.05-darwin",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-intel-macos": "nixpkgs-intel-macos",
         "rust-overlay": "rust-overlay"
       }
     },
