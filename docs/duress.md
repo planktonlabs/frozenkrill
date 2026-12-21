@@ -29,7 +29,7 @@ Also note that this concept isn't restricted to seed passwords, for instance a h
 
 If one's is afraid of physical coercion, then the common wisdom is to just use multisig and geographically distribute the keys to slow down the attack and make it completely fail.
 
-This is good and recommended but it's not a guarantee that everyone will be able to perfectly distribute and secure everything, specially given `frozenkrill`'s assumptions and uses cases. This wallet has been built [for people that have limited access to secure and stable physical locations](./hw.md#when-physical-security-and-stability-isn-t-a-given).
+This is good and recommended but it's not a guarantee that everyone will be able to perfectly distribute and secure everything, specially given `frozenkrill`'s assumptions and uses cases. This wallet has been built [for people that have limited access to secure and stable physical locations](./hw.md#when-physical-security-and-stability-isnt-a-given).
 
 For instance, even if there are friends or family holding on keys for a multisig and being oriented to never give up the key or signature if you are under coercion, the plan may completely fail when they actually see the violence taking action.
 

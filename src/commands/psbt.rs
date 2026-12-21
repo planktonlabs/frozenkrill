@@ -256,8 +256,11 @@ mod tests {
                 "Fee: 0.00001000 BTC (1000 sats)",
             ]
         );
-        let readme = include_str!("../../README.md");
-        assert!(readme.contains(&lines.join("\n")), "README is out of date");
+        let example_docs = include_str!("../../docs/examples/README.md");
+        assert!(
+            example_docs.contains(&format!("```\n{}\n```", lines.join("\n"))),
+            "docs/examples/README.md is out of date"
+        );
         wallet.sign_psbt(&mut psbt, &secp)?;
         assert!(psbt == open_psbt_file(&docs.join("signed.psbt"))?);
         Ok(())
