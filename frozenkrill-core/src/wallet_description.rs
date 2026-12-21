@@ -20,7 +20,7 @@ use log::debug;
 use miniscript::{Descriptor, DescriptorPublicKey};
 use rand_core::{CryptoRng, RngCore};
 use regex::Regex;
-use secrecy::{CloneableSecret, ExposeSecret, SecretBox, SecretString};
+use secrecy::{CloneableSecret, ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 type Secret<T> = SecretBox<T>;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -1280,9 +1280,11 @@ pub struct WExtendedPrivKey(pub bitcoin::bip32::Xpriv);
 
 impl Zeroize for WExtendedPrivKey {
     fn zeroize(&mut self) {
-        // TODO: find a safe way to do it
-        // self.0.private_key.as_ref().zeroize();
-        // self.0.chain_code.as_bytes().zeroize();
+        // SecretKey can't hold zeros (not a valid key), so this overwrites it with ones
+        // instead, using a volatile write just like zeroize does
+        self.0.private_key.non_secure_erase();
+        let chain_code: &mut [u8] = self.0.chain_code.as_mut();
+        chain_code.zeroize();
     }
 }
 
@@ -1426,7 +1428,7 @@ fn decrypt_header<'a>(
 ) -> anyhow::Result<(DecodedHeaderV0, &'a [u8])> {
     let header =
         default_decrypt(key, nonce, encrypted_header).context("failure decrypting header")?;
-    let header = DecodedHeaderV0::deserialize(BufReader::new(header.expose_secret().as_slice()))?;
+    let header = DecodedHeaderV0::deserialize(header.expose_secret())?;
     let ciphertext_length: usize = header.length.try_into()?;
     anyhow::ensure!(
         ciphertext_length <= ciphertext.len(),
@@ -1583,9 +1585,13 @@ impl DecodedHeaderV0 {
         }
     }
 
-    fn deserialize(mut reader: BufReader<impl Read>) -> anyhow::Result<Self> {
-        let mut key = [0u8; KEY_SIZE];
-        reader.read_exact(&mut key).context("failure reading key")?;
+    // Takes a slice instead of a generic reader so the key can't end up in an
+    // intermediate buffer (e.g. BufReader's) that is freed without being wiped
+    fn deserialize(mut reader: &[u8]) -> anyhow::Result<Self> {
+        let mut key = Secret::from(Box::new([0u8; KEY_SIZE]));
+        reader
+            .read_exact(key.expose_secret_mut())
+            .context("failure reading key")?;
         let mut nonce = [0u8; NONCE_SIZE];
         reader
             .read_exact(&mut nonce)
@@ -1604,21 +1610,23 @@ impl DecodedHeaderV0 {
         anyhow::ensure!(length > 0, "Got zero on header length");
         Ok(Self {
             nonce,
-            key: Secret::from(Box::new(key)),
+            key,
             version,
             length,
         })
     }
 
     pub(crate) fn serialize(&self) -> anyhow::Result<Secret<Vec<u8>>> {
-        let mut writer = BufWriter::new(Vec::with_capacity(HEADER_LENGTH));
+        // Write straight into the secret: the capacity is exact, so the vector never
+        // reallocates and no unwiped copy of the key is left behind
+        let mut secret = Secret::from(Box::new(Vec::with_capacity(HEADER_LENGTH)));
+        let writer = secret.expose_secret_mut();
         writer.write_all(self.key.expose_secret())?;
         writer.write_all(&self.nonce)?;
         writer.write_all(&self.version.to_bytes())?;
         writer.write_all(&self.length.to_le_bytes())?;
-        let secret = writer.into_inner()?;
-        assert_eq!(secret.len(), HEADER_LENGTH);
-        Ok(Secret::from(Box::new(secret)))
+        assert_eq!(writer.len(), HEADER_LENGTH);
+        Ok(secret)
     }
 }
 
@@ -1721,6 +1729,25 @@ mod tests {
     // }
 
     #[test]
+    fn test_zeroize_extended_priv_key() -> anyhow::Result<()> {
+        use pretty_assertions::assert_eq;
+
+        let original = bitcoin::bip32::Xpriv::new_master(Network::Bitcoin, &[42u8; 64])?;
+        let mut key = Secret::from(Box::new(WExtendedPrivKey(original)));
+        let untouched = key.clone();
+
+        // this is what SecretBox calls on drop
+        key.zeroize();
+
+        let erased = &key.expose_secret().0;
+        assert_eq!(erased.private_key.secret_bytes(), [1u8; 32]);
+        assert_eq!(erased.chain_code.to_bytes(), [0u8; 32]);
+        // clones own their memory and must stay usable
+        assert!(untouched.expose_secret().0 == original);
+        Ok(())
+    }
+
+    #[test]
     fn test_header_encoding_decoding() -> anyhow::Result<()> {
         use pretty_assertions::assert_eq;
 
@@ -1732,13 +1759,58 @@ mod tests {
 
         let original =
             DecodedHeaderV0::new(key, nonce, EncryptedWalletVersion::V0CompactMainnet, 123);
-        let decoded = DecodedHeaderV0::deserialize(BufReader::new(
-            original.serialize()?.expose_secret().as_slice(),
-        ))?;
+        let decoded = DecodedHeaderV0::deserialize(original.serialize()?.expose_secret())?;
         assert_eq!(original.key.expose_secret(), decoded.key.expose_secret());
         assert_eq!(original.nonce, decoded.nonce);
         assert_eq!(original.version, decoded.version);
         assert_eq!(original.length, decoded.length);
+        Ok(())
+    }
+
+    #[test]
+    fn test_header_wire_format() -> anyhow::Result<()> {
+        use pretty_assertions::assert_eq;
+
+        let key: [u8; KEY_SIZE] = std::array::from_fn(|i| i as u8);
+        let nonce: [u8; NONCE_SIZE] = std::array::from_fn(|i| 0x80 + i as u8);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&key);
+        expected.extend_from_slice(&nonce);
+        expected.extend_from_slice(&[2, 0, 0, 0]); // version, little endian
+        expected.extend_from_slice(&[4, 3, 2, 1]); // length, little endian
+
+        let header = DecodedHeaderV0::new(
+            Secret::from(Box::new(key)),
+            nonce,
+            EncryptedWalletVersion::V0CompactTestnet,
+            0x01020304,
+        );
+        assert_eq!(header.serialize()?.expose_secret(), &expected);
+
+        let decoded = DecodedHeaderV0::deserialize(&expected)?;
+        assert_eq!(decoded.key.expose_secret(), &key);
+        assert_eq!(decoded.nonce, nonce);
+        assert_eq!(decoded.version, EncryptedWalletVersion::V0CompactTestnet);
+        assert_eq!(decoded.length, 0x01020304);
+        assert_eq!(decoded.serialize()?.expose_secret(), &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_truncated_header_is_rejected() -> anyhow::Result<()> {
+        let header = DecodedHeaderV0::new(
+            Secret::from(Box::new([7u8; KEY_SIZE])),
+            [9u8; NONCE_SIZE],
+            EncryptedWalletVersion::V0Standard,
+            123,
+        );
+        let serialized = header.serialize()?;
+        for length in 0..HEADER_LENGTH {
+            assert!(
+                DecodedHeaderV0::deserialize(&serialized.expose_secret()[..length]).is_err(),
+                "header truncated to {length} bytes was accepted"
+            );
+        }
         Ok(())
     }
 
