@@ -4,7 +4,7 @@ use std::{str::FromStr, sync::Arc};
 use bitcoin::{
     Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut,
     absolute::LockTime,
-    bip32::DerivationPath,
+    bip32::{DerivationPath, Xpriv, Xpub},
     consensus::{Decodable, Encodable, serialize},
     psbt::{
         Input,
@@ -471,8 +471,8 @@ fn v2_round_trip_preserves_other_signer_and_metadata() -> anyhow::Result<()> {
 }
 
 #[test]
-fn v2_rejects_bad_map_framing() -> anyhow::Result<()> {
-    let base = spend(
+fn v2_rejects_malformed_maps() -> anyhow::Result<()> {
+    let mut base = spend(
         vec![(foreign_script(1), 1000)],
         vec![(foreign_script(2), 900)],
     )?;
@@ -492,5 +492,16 @@ fn v2_rejects_bad_map_framing() -> anyhow::Result<()> {
     let mut invalid = valid;
     invalid.pop();
     assert!(SigningPsbt::from_bytes(&invalid).is_err());
+    let secp = get_secp(&mut rand::rng());
+    let root = Xpriv::new_master(Network::Testnet, &[1; 32])?;
+    let xpub = Xpub::from_priv(&secp, &root);
+    base.xpub.insert(xpub, (xpub.fingerprint(), "1".parse()?));
+    let error = SigningPsbt::from_bytes(&v2_for(&base, 0)?)
+        .err()
+        .expect("mismatched key origin accepted");
+    assert!(
+        error.to_string().contains("depth does not match"),
+        "{error}"
+    );
     Ok(())
 }

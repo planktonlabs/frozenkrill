@@ -132,7 +132,14 @@ impl V2 {
                 t < PROPRIETARY && t != AMOUNT && t != SCRIPT
             });
         }
-        Psbt::deserialize(&bytes).context("invalid shared PSBT fields")
+        let psbt = Psbt::deserialize(&bytes).context("invalid shared PSBT fields")?;
+        ensure!(
+            psbt.xpub
+                .iter()
+                .all(|(xpub, (_, path))| path.len() == usize::from(xpub.depth)),
+            "global extended public key depth does not match its derivation path"
+        );
+        Ok(psbt)
     }
 
     pub(super) fn record_signatures(&mut self, psbt: &Psbt) {
