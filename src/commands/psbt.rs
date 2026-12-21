@@ -24,10 +24,6 @@ use crate::{
 use super::common::{double_check_non_duress_password, from_input_to_signed_psbt};
 
 pub(super) fn validated_input_psbt_sign(psbt: &Psbt) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !psbt.outputs.is_empty(),
-        "The PSBT has no outputs, better avoid signing that"
-    );
     // Checked here too, before the wallet is opened, so a bad PSBT fails fast
     ensure_sighash_all(psbt)?;
     verified_fee(psbt)?;

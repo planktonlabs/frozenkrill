@@ -147,13 +147,18 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns the fee, computed only from amounts proven by the full previous transactions.
+/// Returns the fee after checking the transaction has outputs and the input scripts match
+/// commitments in the full previous transactions.
 ///
 /// A segwit v0 signature commits to the amount of its own input, but not to the amounts of the
 /// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
 /// signatures of two such sessions into a transaction with a huge one. So every input, ours or
 /// not, must include its full previous transaction, whose txid the signature does commit to.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    anyhow::ensure!(
+        !psbt.unsigned_tx.output.is_empty(),
+        "The PSBT has no outputs, better avoid signing that"
+    );
     let tx_inputs = &psbt.unsigned_tx.input;
     anyhow::ensure!(
         psbt.inputs.len() == tx_inputs.len(),
@@ -175,6 +180,22 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
                 "Input {index} ({outpoint}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included"
             )
         })?;
+        if let Some(redeem_script) = &input.redeem_script {
+            anyhow::ensure!(
+                output.script_pubkey == redeem_script.to_p2sh(),
+                "Input {index} ({outpoint}) has a redeem_script that doesn't match the previous output, refusing to sign"
+            );
+        }
+        if let Some(witness_script) = &input.witness_script {
+            let commitment = input
+                .redeem_script
+                .as_ref()
+                .unwrap_or(&output.script_pubkey);
+            anyhow::ensure!(
+                *commitment == witness_script.to_p2wsh(),
+                "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
+            );
+        }
         spent = spent
             .checked_add(output.value)
             .context("The sum of the PSBT input amounts overflows, refusing to sign")?;

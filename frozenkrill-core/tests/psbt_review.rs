@@ -180,6 +180,44 @@ fn assert_refused(
 }
 
 #[test]
+fn test_refuses_mismatched_input_scripts() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    let witness_error = ["Input 1", "witness_script that doesn't match"];
+    psbt.inputs[1].witness_script = Some(foreign_script(2));
+    assert_refused(&mut psbt, &wallet, &secp, &witness_error);
+
+    let redeem_script = foreign_script(3).to_p2wsh();
+    psbt.inputs[1].redeem_script = Some(redeem_script.clone());
+    assert_refused(
+        &mut psbt,
+        &wallet,
+        &secp,
+        &["Input 1", "redeem_script that doesn't match"],
+    );
+
+    let input = &mut psbt.inputs[1];
+    let previous = input.non_witness_utxo.as_mut().unwrap();
+    previous.output[0].script_pubkey = redeem_script.to_p2sh();
+    psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+    input.witness_utxo = Some(previous.output[0].clone());
+    assert_refused(&mut psbt, &wallet, &secp, &witness_error);
+    Ok(())
+}
+
+#[test]
+fn test_refuses_no_outputs() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    psbt.outputs.clear();
+    psbt.unsigned_tx.output.clear();
+    assert_refused(&mut psbt, &wallet, &secp, &["The PSBT has no outputs"]);
+    Ok(())
+}
+
+#[test]
 fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
     let wallet = wallet(SEEDS[0], &secp)?;
