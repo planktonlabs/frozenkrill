@@ -1,5 +1,10 @@
 #[cfg(feature = "cli_tests")]
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
@@ -9,23 +14,20 @@ use frozenkrill_core::{
 };
 
 #[cfg(feature = "cli_tests")]
-use expectrl::{Eof, Session, spawn};
+use expectrl::{Eof, Session};
 
 #[cfg(feature = "cli_tests")]
 fn run_cli(args: &[&str]) -> anyhow::Result<Session> {
-    let mut cmd_args = vec![
-        "cargo",
-        "run",
-        "--release",
-        "--target",
-        current_platform::CURRENT_PLATFORM,
-        "--",
-    ];
-    cmd_args.extend(args);
-
-    let cmd_str = cmd_args.join(" ");
+    // Sessions start with echo off. Turn it on so send_password can see a prompt disable it.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "stty echo && exec \"$@\"", "sh"])
+        .args(["cargo", "run", "--release", "--target"])
+        .arg(current_platform::CURRENT_PLATFORM)
+        .arg("--")
+        .args(args);
     log::info!("Running with args: {args:?}");
-    let mut session = spawn(&cmd_str)?;
+    let mut session = Session::spawn(command)?;
     session.set_expect_timeout(Some(Duration::from_secs(600)));
     Ok(session)
 }
@@ -46,6 +48,21 @@ fn send(p: &mut Session, s: &str) -> anyhow::Result<()> {
 fn send_line(p: &mut Session, s: &str) -> anyhow::Result<()> {
     p.send_line(s)?;
     Ok(())
+}
+
+// A password prompt is printed before the terminal stops echoing, and that switch discards any
+// input already sent. Wait for it, otherwise the password can be lost and the test hangs.
+#[cfg(feature = "cli_tests")]
+fn send_password(p: &mut Session, password: &str) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while p.get_process().get_echo()? {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "password prompt didn't disable echo"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    send_line(p, password)
 }
 
 #[test]
@@ -78,16 +95,16 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
             public_info_path.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Enter a non duress seed password")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Wallet saved to")?;
         s.expect("Enter the non duress seed password again")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Exported public info to")?;
         s.expect("Exported non duress public info to")?;
         s.expect("Finished successfully!")?;
@@ -119,15 +136,15 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
             nonduress_public_info_path2.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Enter a non duress seed password")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Enter the non duress seed password again")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect(Eof)?;
         assert!(public_info_path2.exists());
         assert!(nonduress_public_info_path2.exists());
@@ -165,15 +182,15 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         ])?;
 
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
 
         s.expect("Enter a new password to encrypt the wallet")?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword_reencoded)?;
+        send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword_reencoded)?;
+        send_password(&mut s, mypassword_reencoded)?;
         s.expect("Wallet saved to")?;
         s.expect(Eof)?;
         assert!(wallet_reencoded_path.exists());
@@ -191,9 +208,9 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
             public_info_path_reencoded.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword_reencoded)?;
+        send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword_reencoded)?;
+        send_password(&mut s, mypassword_reencoded)?;
         s.expect(Eof)?;
         assert!(public_info_path_reencoded.exists());
         let public_info_reencoded =
@@ -236,15 +253,15 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
         s.expect("Continue without a keyfile?")?;
         send(&mut s, "y")?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Enter a non duress seed password")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect("Enter the non duress seed password again")?;
-        send_line(&mut s, mynonduresspassword)?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect(Eof)?;
         let wallets = fs::read_dir(temp.path())?
             .collect::<Result<Vec<_>, _>>()?
@@ -288,9 +305,9 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
         dialoguer_up_enter(&mut s)?;
         s.expect("Password:")?;
         let wrongpassword = "wrongpassword";
-        send_line(&mut s, wrongpassword)?;
+        send_password(&mut s, wrongpassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, wrongpassword)?;
+        send_password(&mut s, wrongpassword)?;
         s.expect("Enable duress feature for this wallet?")?;
         send(&mut s, "n")?;
         s.expect("Got an error, try to open another file?")?;
@@ -302,21 +319,21 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
             s.expect("Select one (leave the default if unsure)")?;
             dialoguer_up_enter(&mut s)?;
             s.expect("Password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Enable duress feature for this wallet?")?;
             send(&mut s, "y")?;
             s.expect("Enter a non duress seed password")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
         }
         let multisigpassword = "Super11Ultra!!!X";
         s.expect("Password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
         s.expect(Eof)?;
         assert!(multisig_path.exists());
         assert!(multisig_pub_path.exists());
@@ -348,20 +365,20 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
             s.expect("Select one (leave the default if unsure)")?;
             dialoguer_up_enter(&mut s)?;
             s.expect("Password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Enable duress feature for this wallet?")?;
             send(&mut s, "y")?;
             s.expect("Enter a non duress seed password")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
         }
         s.expect("Password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
         s.expect(Eof)?;
         assert!(multisig_pub_path2.exists());
         let multisig_pub_path3 = temp.path().join("multisigwalletpub3.json");
@@ -387,15 +404,15 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
             s.expect("Select one (leave the default if unsure)")?;
             dialoguer_up_enter(&mut s)?;
             s.expect("Password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mypassword)?;
+            send_password(&mut s, mypassword)?;
             s.expect("Enable duress feature for this wallet?")?;
             send(&mut s, "y")?;
             s.expect("Enter a non duress seed password")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
             s.expect("Confirm password:")?;
-            send_line(&mut s, mynonduresspassword)?;
+            send_password(&mut s, mynonduresspassword)?;
         }
         s.expect(Eof)?;
         assert!(multisig_pub_path3.exists());
@@ -424,15 +441,15 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
         ])?;
 
         s.expect("Password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, multisigpassword)?;
+        send_password(&mut s, multisigpassword)?;
 
         s.expect("Enter a new password to encrypt the wallet")?;
         s.expect("Password:")?;
-        send_line(&mut s, multisigpassword_reencoded)?;
+        send_password(&mut s, multisigpassword_reencoded)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, multisigpassword_reencoded)?;
+        send_password(&mut s, multisigpassword_reencoded)?;
         s.expect(Eof)?;
         assert!(multisig_path_reencoded.exists());
         let multisig_pub_path_reencoded = temp.path().join("multisigwalletpubreencoded.json");
@@ -448,9 +465,9 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
             multisig_pub_path_reencoded.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
-        send_line(&mut s, multisigpassword_reencoded)?;
+        send_password(&mut s, multisigpassword_reencoded)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, multisigpassword_reencoded)?;
+        send_password(&mut s, multisigpassword_reencoded)?;
         s.expect(Eof)?;
         assert!(multisig_pub_path_reencoded.exists());
         let info_reencoded =
@@ -487,15 +504,15 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
     s.expect("Continue without a keyfile?")?;
     send(&mut s, "y")?;
     s.expect("Password:")?;
-    send_line(&mut s, mypassword)?;
+    send_password(&mut s, mypassword)?;
     s.expect("Confirm password:")?;
-    send_line(&mut s, mypassword)?;
+    send_password(&mut s, mypassword)?;
     s.expect("Enter a non duress seed password")?;
-    send_line(&mut s, mynonduresspassword)?;
+    send_password(&mut s, mynonduresspassword)?;
     s.expect("Confirm password:")?;
-    send_line(&mut s, mynonduresspassword)?;
+    send_password(&mut s, mynonduresspassword)?;
     s.expect("Enter the non duress seed password again")?;
-    send_line(&mut s, mynonduresspassword)?;
+    send_password(&mut s, mynonduresspassword)?;
     s.expect(Eof)?;
     // In this test we use the singlesig public json as input for the multisig creation
     let pub_json_wallets = fs::read_dir(temp.path())?
@@ -532,9 +549,9 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
     ])?;
     let multisigpassword = "Super11Ultra!!!X";
     s.expect("Password:")?;
-    send_line(&mut s, multisigpassword)?;
+    send_password(&mut s, multisigpassword)?;
     s.expect("Confirm password:")?;
-    send_line(&mut s, multisigpassword)?;
+    send_password(&mut s, multisigpassword)?;
     s.expect(Eof)?;
     assert!(multisig_path.exists());
     assert!(multisig_pub_path.exists());
@@ -578,17 +595,17 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
         s.expect("Select one (leave the default if unsure)")?;
         dialoguer_up_enter(&mut s)?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         // As we are using the public json, they are for the non-duress wallet (the one with an empty password)
         s.expect("Enable duress feature for this wallet?")?;
         send(&mut s, "n")?;
     }
     s.expect("Password:")?;
-    send_line(&mut s, multisigpassword)?;
+    send_password(&mut s, multisigpassword)?;
     s.expect("Confirm password:")?;
-    send_line(&mut s, multisigpassword)?;
+    send_password(&mut s, multisigpassword)?;
     s.expect(Eof)?;
     assert!(multisig_pub_path2.exists());
     let info2 = MultisigJsonWalletPublicExportV0::from_path(&multisig_pub_path2)?;
@@ -617,9 +634,9 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
         s.expect("Select one (leave the default if unsure)")?;
         dialoguer_up_enter(&mut s)?;
         s.expect("Password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
-        send_line(&mut s, mypassword)?;
+        send_password(&mut s, mypassword)?;
         // As we are using the public json, they are for the non-duress wallet (the one with an empty password)
         s.expect("Enable duress feature for this wallet?")?;
         send(&mut s, "n")?;
