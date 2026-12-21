@@ -38,7 +38,7 @@ Being able to secure the keys of a wallet without losing it is the most challeng
 frozenkrill is a simple executable that:
 1) Generates a strongly encrypted file containing the standard [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seeds
 2) Generate the receiving addresses/xpub from these seeds (and other useful parameters like derivation paths)
-3) Can sign any PSBT using the encrypted wallet
+3) Signs supported PSBTs using the encrypted wallet
 
 If a [keyfile](./docs/keyfiles.md) and a strong password is used, coupled with the builtin brute force protections, it's possible to save the wallet file in relatively unsafe storage system (like cloud providers, email or with friends).
 
