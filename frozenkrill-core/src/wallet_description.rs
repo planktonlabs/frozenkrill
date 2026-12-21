@@ -31,7 +31,10 @@ use crate::{
     encoding::VarInt,
     encryption::{MAC_LENGTH, default_decrypt},
     ms_ddpk_to_dpks, ms_dpks_to_ddpk,
-    psbt::sign_psbt,
+    psbt::{
+        sealed::{Sealed, SignatureCounts},
+        sign_psbt,
+    },
     utils,
 };
 use once_cell::sync::Lazy;
@@ -320,8 +323,6 @@ pub struct AddressInfo {
     pub index: u32,
 }
 
-type PsbtKeyInfo<'a> = &'a Secret<WExtendedPrivKey>;
-
 #[derive(Clone)]
 pub struct SingleSigWalletDescriptionV0 {
     pub mnemonic: Arc<Secret<bip39::Mnemonic>>,
@@ -598,26 +599,22 @@ impl SingleSigWalletDescriptionV0 {
             }
         }
     }
+}
 
-    pub(super) fn get_psbt_singlesig_keys(&self) -> Vec<PsbtKeyInfo<'_>> {
-        vec![&self.root_key, &self.singlesig_xpriv]
-    }
-
-    pub(super) fn get_psbt_multisig_keys(&self) -> Vec<PsbtKeyInfo<'_>> {
-        vec![&self.root_key, &self.multisig_xpriv]
+impl Sealed for SingleSigWalletDescriptionV0 {
+    fn sign_with_counts(
+        &self,
+        psbt: &mut Psbt,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<SignatureCounts> {
+        let keys = [&self.root_key, &self.singlesig_xpriv, &self.multisig_xpriv];
+        sign_psbt(psbt, &keys, secp)
     }
 }
 
 impl PsbtWallet for SingleSigWalletDescriptionV0 {
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
-        let mut n = 0;
-        for keys in [
-            self.get_psbt_singlesig_keys(),
-            self.get_psbt_multisig_keys(),
-        ] {
-            n += sign_psbt(psbt, &keys, secp)?;
-        }
-        Ok(n)
+        Ok(self.sign_with_counts(psbt, secp)?.added)
     }
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint> {
@@ -1016,16 +1013,26 @@ impl MultiSigWalletDescriptionV0 {
     }
 }
 
-impl PsbtWallet for MultiSigWalletDescriptionV0 {
-    fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
+impl Sealed for MultiSigWalletDescriptionV0 {
+    fn sign_with_counts(
+        &self,
+        psbt: &mut Psbt,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<SignatureCounts> {
         let keys = self
             .inputs
             .signers
             .iter()
-            .flat_map(|s| s.get_psbt_multisig_keys())
+            .unique_by(|s| s.multisig_xpub)
+            .flat_map(|s| [&s.root_key, &s.multisig_xpriv])
             .collect_vec();
-        let n = sign_psbt(psbt, &keys, secp)?;
-        Ok(n)
+        sign_psbt(psbt, &keys, secp)
+    }
+}
+
+impl PsbtWallet for MultiSigWalletDescriptionV0 {
+    fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
+        Ok(self.sign_with_counts(psbt, secp)?.added)
     }
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint> {
@@ -1266,6 +1273,7 @@ impl MultisigJsonWalletDescriptionV0 {
 }
 
 pub trait PsbtWallet {
+    /// Returns the number of new (input, public key) pairs added to partial signatures.
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize>;
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint>;

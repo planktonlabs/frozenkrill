@@ -7,7 +7,6 @@ use bitcoin::{
     ecdsa,
     psbt::{
         IndexOutOfBoundsError, Input, OutputType, PsbtSighashType, SignError, SigningAlgorithm,
-        SigningKeys, SigningKeysMap,
     },
     sighash::SighashCache,
 };
@@ -15,7 +14,13 @@ use log::{debug, warn};
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::Zeroizing;
 type Secret<T> = SecretBox<T>;
-use std::{borrow::Borrow, collections::HashMap, fs::OpenOptions, io::Read, path::Path};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeSet, HashMap},
+    fs::OpenOptions,
+    io::Read,
+    path::Path,
+};
 
 use crate::{
     utils::create_file,
@@ -26,11 +31,25 @@ use crate::{
 
 mod v2;
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::SingleSigWalletDescriptionV0 {}
-    impl Sealed for super::MultiSigWalletDescriptionV0 {}
+pub(crate) mod sealed {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    pub struct SignatureCounts {
+        pub signed: usize,
+        pub added: usize,
+    }
+
+    pub trait Sealed {
+        fn sign_with_counts(
+            &self,
+            psbt: &mut Psbt,
+            secp: &Secp256k1<All>,
+        ) -> anyhow::Result<SignatureCounts>;
+    }
 }
+
+use sealed::SignatureCounts;
 
 /// A built-in wallet whose signer only adds or updates partial signatures.
 pub trait SigningWallet: PsbtWallet + sealed::Sealed {}
@@ -95,12 +114,14 @@ impl SigningPsbt {
     }
 
     /// Signs with a built-in wallet, which checks the inputs, fee and sighash.
+    /// Returns the number of distinct input/key pairs signed, including replacements
+    /// so the caller can distinguish re-signing from an unrelated wallet.
     pub fn sign(
         &mut self,
         wallet: &impl SigningWallet,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        let signed = wallet.sign_psbt(&mut self.psbt, secp)?;
+        let signed = wallet.sign_with_counts(&mut self.psbt, secp)?.signed;
         if let Some(v2) = &mut self.v2
             && signed > 0
         {
@@ -252,22 +273,12 @@ pub(super) fn sign_psbt(
     psbt: &mut Psbt,
     input_keys: &[&Secret<WExtendedPrivKey>],
     secp: &Secp256k1<All>,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<SignatureCounts> {
     anyhow::ensure!(!input_keys.is_empty(), "No keys given for sign psbt");
     ensure_sighash_all(psbt)?;
     verified_fee(psbt)?;
     let provider = SignerProvider { keys: input_keys };
-    let result = psbt.sign_partial(&provider, secp);
-    // FIXME: do we want the number of outputs signed or the number of keys used?
-    let inputs_signed = result
-        .into_values()
-        .map(|public_keys| match public_keys {
-            SigningKeys::Ecdsa(v) => v.len(),
-            SigningKeys::Schnorr(v) => v.len(),
-        })
-        .sum();
-
-    Ok(inputs_signed)
+    Ok(psbt.sign_partial(&provider, secp))
 }
 
 struct SignerProvider<'a> {
@@ -298,7 +309,7 @@ trait PsbtExt {
         &mut self,
         k: &SignerProvider<'_>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> SigningKeysMap
+    ) -> SignatureCounts
     where
         C: bitcoin::secp256k1::Signing;
     fn output_type(&self, input_index: usize) -> Result<OutputType, SignError>;
@@ -312,7 +323,7 @@ trait PsbtExt {
         input_index: usize,
         cache: &mut SighashCache<T>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> Result<Vec<PublicKey>, SignError>
+    ) -> Result<SignatureCounts, SignError>
     where
         C: bitcoin::secp256k1::Signing,
         T: Borrow<Transaction>;
@@ -324,7 +335,7 @@ impl PsbtExt for Psbt {
     ///
     /// # Returns
     ///
-    /// - Ok: A list of the public keys used in signing.
+    /// - Ok: Counts of signatures made and newly added.
     /// - Err: Error encountered trying to calculate the sighash AND we had the signing key.
     fn bip32_sign_ecdsa<C, T>(
         &mut self,
@@ -332,7 +343,7 @@ impl PsbtExt for Psbt {
         input_index: usize,
         cache: &mut SighashCache<T>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> Result<Vec<PublicKey>, SignError>
+    ) -> Result<SignatureCounts, SignError>
     where
         C: bitcoin::secp256k1::Signing,
         T: Borrow<Transaction>,
@@ -341,7 +352,8 @@ impl PsbtExt for Psbt {
 
         let input = &mut self.inputs[input_index]; // Index checked in call to `sighash_ecdsa`.
 
-        let mut used = vec![]; // List of pubkeys used to sign the input.
+        let before = input.partial_sigs.len();
+        let mut used = BTreeSet::new();
 
         for key_source in input.bip32_derivation.values() {
             let Some(derived) = k.derive(key_source, secp) else {
@@ -355,20 +367,24 @@ impl PsbtExt for Psbt {
                 Ok((msg, sighash_ty)) => (msg, sighash_ty),
             };
 
+            // Different origins can derive the same signing key.
+            let pk = PublicKey::new(sk.public_key(secp));
+            if !used.insert(pk) {
+                continue;
+            }
             let sig = ecdsa::Signature {
                 signature: secp.sign_ecdsa(&msg, sk),
                 sighash_type: sighash_ty,
             };
 
-            let pk = PublicKey::new(sk.public_key(secp));
-
             debug!("Signed input {input_index} with pubkey {pk}");
             input.partial_sigs.insert(pk, sig);
-            used.push(pk);
         }
 
-        debug!("Signed input {input_index} with {} keys", used.len());
-        Ok(used)
+        Ok(SignatureCounts {
+            signed: used.len(),
+            added: input.partial_sigs.len() - before,
+        })
     }
 
     /// Gets the input at `input_index` after checking that it is a valid index.
@@ -459,25 +475,22 @@ impl PsbtExt for Psbt {
         &mut self,
         k: &SignerProvider<'_>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> SigningKeysMap
+    ) -> SignatureCounts
     where
         C: bitcoin::secp256k1::Signing,
     {
         let tx = self.unsigned_tx.clone(); // clone because we need to mutably borrow when signing.
         let mut cache = SighashCache::new(&tx);
 
-        let mut used = SigningKeysMap::new();
+        let mut counts = SignatureCounts::default();
 
         for i in 0..self.inputs.len() {
             match self.signing_algorithm(i) {
                 Ok(SigningAlgorithm::Ecdsa) => {
                     match self.bip32_sign_ecdsa(k, i, &mut cache, secp) {
-                        Ok(v) if !v.is_empty() => {
-                            debug!("Signed input {i}");
-                            used.insert(i, SigningKeys::Ecdsa(v));
-                        }
-                        Ok(_) => {
-                            debug!("Can't sign input {i}: no key found");
+                        Ok(input) => {
+                            counts.signed += input.signed;
+                            counts.added += input.added;
                         }
                         Err(e) => {
                             debug!("Can't sign input {i}: {e}");
@@ -492,7 +505,7 @@ impl PsbtExt for Psbt {
                 }
             };
         }
-        used
+        counts
     }
 }
 
@@ -529,7 +542,7 @@ mod tests {
             assert!(i.partial_sigs.is_empty())
         }
         let n = sign_psbt(&mut p, &[&xpriv], &secp)?;
-        assert_eq!(n, 1);
+        assert_eq!(n.added, 1);
 
         for i in &p.inputs {
             println!("{:?}", i);
@@ -546,7 +559,7 @@ mod tests {
         // An absent sighash type means SIGHASH_ALL
         p.inputs[0].sighash_type = None;
         let xpriv = test_xpriv()?;
-        assert_eq!(sign_psbt(&mut p, &[&xpriv], &secp)?, 1);
+        assert_eq!(sign_psbt(&mut p, &[&xpriv], &secp)?.added, 1);
         let sig = p.inputs[0]
             .partial_sigs
             .values()
