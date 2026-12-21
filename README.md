@@ -95,7 +95,7 @@ $ frozenkrill singlesig-generate --keyfile cuteimage.jpg mywallet
 ```
 The [keyfile](./docs/keyfiles.md) is optional but recommended. The generated **encrypted wallet file** is `mywallet`. This file should be **backed up to multiple places**. **If you lose it, you lose any balance on your wallet**. `mywallet_pub.json` holds the receiving addresses (default: 100), the xpub and other public information: pick an address and send bitcoins to it.
 
-## Signing a PSBT
+## Signing a PSBT (Partially Signed Bitcoin Transaction)
 Using another wallet (like electrum) to generate a PSBT (`wallet_1-00aacc123.psbt` here), then we can load the encrypted wallet to sign it:
 
 ```shell
