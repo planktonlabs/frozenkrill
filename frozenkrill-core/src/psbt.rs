@@ -17,10 +17,23 @@ use std::{borrow::Borrow, collections::HashMap, fs::OpenOptions, io::Read, path:
 
 use crate::{
     utils::create_file,
-    wallet_description::{PsbtWallet, WExtendedPrivKey},
+    wallet_description::{
+        MultiSigWalletDescriptionV0, PsbtWallet, SingleSigWalletDescriptionV0, WExtendedPrivKey,
+    },
 };
 
 mod v2;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::SingleSigWalletDescriptionV0 {}
+    impl Sealed for super::MultiSigWalletDescriptionV0 {}
+}
+
+/// A built-in wallet whose signer only adds or updates partial signatures.
+pub trait SigningWallet: PsbtWallet + sealed::Sealed {}
+impl SigningWallet for SingleSigWalletDescriptionV0 {}
+impl SigningWallet for MultiSigWalletDescriptionV0 {}
 
 pub fn open_psbt_file(p: &Path) -> anyhow::Result<Psbt> {
     Psbt::deserialize(&read_file(p)?).context("failure deserializing PSBT file")
@@ -79,14 +92,12 @@ impl SigningPsbt {
         if self.v2.is_some() { 2 } else { 0 }
     }
 
-    /// Signs with the same input, fee and sighash checks as the wallet's v0 API.
+    /// Signs with a built-in wallet, which checks the inputs, fee and sighash.
     pub fn sign(
         &mut self,
-        wallet: &impl PsbtWallet,
+        wallet: &impl SigningWallet,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        ensure_sighash_all(&self.psbt)?;
-        verified_fee(&self.psbt)?;
         let signed = wallet.sign_psbt(&mut self.psbt, secp)?;
         if let Some(v2) = &mut self.v2
             && signed > 0

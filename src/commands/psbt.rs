@@ -9,7 +9,7 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{SigningPsbt, ensure_sighash_all, verified_fee},
+    psbt::{SigningPsbt, SigningWallet, ensure_sighash_all, verified_fee},
     wallet_description::PsbtWallet,
 };
 
@@ -97,7 +97,7 @@ pub(super) fn sign_core(
     theme: &dyn Theme,
     term: &Term,
     secp: &Secp256k1<All>,
-    wallet: &impl PsbtWallet,
+    wallet: &impl SigningWallet,
     mut psbt: SigningPsbt,
     signed_psbt_output_file_path: &PathBuf,
     network: Network,
@@ -136,6 +136,7 @@ pub(super) fn sign_core(
     for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
         eprintln!("{line}");
     }
+    eprintln!("The signed PSBT will be saved in binary format.");
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?

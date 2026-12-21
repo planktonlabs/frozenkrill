@@ -167,7 +167,12 @@ fn signed_inputs(psbt: &Psbt) -> Vec<bool> {
         .collect()
 }
 
-fn assert_refused(psbt: &mut Psbt, wallet: &impl PsbtWallet, secp: &Secp256k1<All>, says: &[&str]) {
+fn assert_refused(
+    psbt: &mut Psbt,
+    wallet: &SingleSigWalletDescriptionV0,
+    secp: &Secp256k1<All>,
+    says: &[&str],
+) {
     let mut v2 = SigningPsbt::from_bytes(&v2_for(psbt, 0).unwrap()).unwrap();
     let v2_error = v2
         .sign(wallet, secp)
