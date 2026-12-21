@@ -171,12 +171,12 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
-Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Everything else is an **Output**.
+Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Everything else is an **Output**, including real change beyond the first 100 addresses when the PSBT doesn't say where to find it.
 
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
 
-Electrum and Sparrow include them when they save a PSBT to a file, but leave them out of most QR codes. The Bitcoin Core wallet includes those of its own transactions. If frozenkrill refuses your PSBT, save it to a file again from a wallet that has the full previous transactions. For Bitcoin Core, `utxoupdatepsbt` can add those found in the mempool or, when the node runs with `-txindex`, in the blockchain.
+Export a version 0 PSBT file with full previous transactions. Electrum includes them for segwit v0 inputs when it has them. Sparrow's file export keeps them when present, but some of its hardware wallet profiles leave them out when creating the PSBT. QR code exports can leave them out. The Bitcoin Core wallet can add the previous transactions it knows, and from Core 26 `utxoupdatepsbt` can fetch them from the mempool or, when the node runs with `-txindex`, from the blockchain. Core 32 creates version 2 PSBTs by default, which frozenkrill can't read: pass `psbt_version=0`.
 
 ### Try it with the example files
 
