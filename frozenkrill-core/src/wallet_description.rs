@@ -607,8 +607,9 @@ impl Sealed for SingleSigWalletDescriptionV0 {
         psbt: &mut Psbt,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<SignatureCounts> {
-        let keys = [&self.root_key, &self.singlesig_xpriv, &self.multisig_xpriv];
-        sign_psbt(psbt, &keys, secp)
+        let singlesig = [&self.root_key, &self.singlesig_xpriv];
+        let multisig = [&self.root_key, &self.multisig_xpriv];
+        sign_psbt(psbt, &[&singlesig, &multisig], secp)
     }
 }
 
@@ -1023,10 +1024,9 @@ impl Sealed for MultiSigWalletDescriptionV0 {
             .inputs
             .signers
             .iter()
-            .unique_by(|s| s.multisig_xpub)
             .flat_map(|s| [&s.root_key, &s.multisig_xpriv])
             .collect_vec();
-        sign_psbt(psbt, &keys, secp)
+        sign_psbt(psbt, &[&keys], secp)
     }
 }
 
@@ -1693,6 +1693,41 @@ impl DecodedHeaderV0 {
 mod tests {
     use super::*;
     use crate::random_generation_utils::{get_random_key, get_random_nonce, get_secp};
+
+    #[test]
+    fn test_signing_with_shared_account_fingerprint() -> anyhow::Result<()> {
+        use bitcoin::bip32::Xpriv;
+
+        let secp = get_secp(&mut rand::rng());
+        let mnemonic = Mnemonic::from_entropy(&[0; 16])?;
+        let mut wallet = SingleSigWalletDescriptionV0::generate(
+            Arc::new(Secret::from(Box::new(mnemonic))),
+            &None,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+            &secp,
+        )?;
+        // Same fingerprint, distinct extended keys and child keys.
+        let single = Xpriv::new_master(Network::Bitcoin, &[1; 32])?;
+        let mut multi = Xpriv::new_master(Network::Bitcoin, &[2; 32])?;
+        multi.private_key = single.private_key;
+        wallet.singlesig_xpriv = Secret::from(Box::new(WExtendedPrivKey(single)));
+        wallet.multisig_xpriv = Secret::from(Box::new(WExtendedPrivKey(multi)));
+
+        let path: DerivationPath = "m/0/1".parse()?;
+        let mut psbt = Psbt::deserialize(include_bytes!("../../docs/examples/unsigned.psbt"))?;
+        let origin = (single.fingerprint(&secp), path.clone());
+        let single_child = single
+            .derive_priv(&secp, &path)?
+            .to_priv()
+            .public_key(&secp);
+        let multi_child = multi.derive_priv(&secp, &path)?.to_priv().public_key(&secp);
+        psbt.inputs[0].bip32_derivation = [(multi_child.inner, origin)].into();
+        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 2);
+        let sigs = &psbt.inputs[0].partial_sigs;
+        assert!(sigs.contains_key(&single_child) && sigs.contains_key(&multi_child));
+        Ok(())
+    }
 
     #[test]
     fn test_seed_address_generation() -> anyhow::Result<()> {

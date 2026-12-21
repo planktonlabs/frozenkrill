@@ -2,18 +2,18 @@ use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
-    Amount, EcdsaSighashType, OutPoint, Psbt, PublicKey, TapSighashType, Transaction, TxOut,
-    bip32::KeySource,
-    ecdsa,
+    Amount, EcdsaSighashType, OutPoint, Psbt, PublicKey, TapSighashType, Transaction, TxOut, ecdsa,
     psbt::{
         IndexOutOfBoundsError, Input, OutputType, PsbtSighashType, SignError, SigningAlgorithm,
     },
     sighash::SighashCache,
 };
+use itertools::Itertools;
 use log::{debug, warn};
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::Zeroizing;
 type Secret<T> = SecretBox<T>;
+type KeyGroup<'a> = &'a [&'a Secret<WExtendedPrivKey>];
 use std::{
     borrow::Borrow,
     collections::{BTreeSet, HashMap},
@@ -271,43 +271,23 @@ fn verified_previous_output(input: &Input, outpoint: OutPoint) -> Result<&TxOut,
 
 pub(super) fn sign_psbt(
     psbt: &mut Psbt,
-    input_keys: &[&Secret<WExtendedPrivKey>],
+    key_groups: &[KeyGroup<'_>],
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<SignatureCounts> {
-    anyhow::ensure!(!input_keys.is_empty(), "No keys given for sign psbt");
+    anyhow::ensure!(
+        key_groups.iter().any(|keys| !keys.is_empty()),
+        "No keys given for sign psbt"
+    );
     ensure_sighash_all(psbt)?;
     verified_fee(psbt)?;
-    let provider = SignerProvider { keys: input_keys };
-    Ok(psbt.sign_partial(&provider, secp))
-}
-
-struct SignerProvider<'a> {
-    keys: &'a [&'a Secret<WExtendedPrivKey>],
-}
-
-impl SignerProvider<'_> {
-    fn derive<C: bitcoin::secp256k1::Signing>(
-        &self,
-        (fingerprint, path): &KeySource,
-        secp: &Secp256k1<C>,
-    ) -> Option<Zeroizing<WExtendedPrivKey>> {
-        let key = self
-            .keys
-            .iter()
-            .find(|key| key.expose_secret().0.fingerprint(secp) == *fingerprint)?;
-        // Best effort: the compiler and allocator can leave copies. Borrow the wallet
-        // key and keep the derived key guarded even on early returns.
-        Some(Zeroizing::new(WExtendedPrivKey(
-            key.expose_secret().0.derive_priv(secp, path).ok()?,
-        )))
-    }
+    Ok(psbt.sign_partial(key_groups, secp))
 }
 
 // Private: it signs without the checks in `sign_psbt`
 trait PsbtExt {
     fn sign_partial<C>(
         &mut self,
-        k: &SignerProvider<'_>,
+        key_groups: &[KeyGroup<'_>],
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
@@ -319,7 +299,7 @@ trait PsbtExt {
     fn checked_input(&self, input_index: usize) -> Result<&Input, IndexOutOfBoundsError>;
     fn bip32_sign_ecdsa<C, T>(
         &mut self,
-        k: &SignerProvider<'_>,
+        key_groups: &[KeyGroup<'_>],
         input_index: usize,
         cache: &mut SighashCache<T>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
@@ -339,7 +319,7 @@ impl PsbtExt for Psbt {
     /// - Err: Error encountered trying to calculate the sighash AND we had the signing key.
     fn bip32_sign_ecdsa<C, T>(
         &mut self,
-        k: &SignerProvider<'_>,
+        key_groups: &[KeyGroup<'_>],
         input_index: usize,
         cache: &mut SighashCache<T>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
@@ -355,30 +335,40 @@ impl PsbtExt for Psbt {
         let before = input.partial_sigs.len();
         let mut used = BTreeSet::new();
 
-        for key_source in input.bip32_derivation.values() {
-            let Some(derived) = k.derive(key_source, secp) else {
-                continue;
-            };
-            let sk = &derived.0.private_key;
-
-            // Only return the error if we have a secret key to sign this input.
-            let (msg, sighash_ty) = match msg_sighash_ty_res {
-                Err(e) => return Err(e),
-                Ok((msg, sighash_ty)) => (msg, sighash_ty),
-            };
-
-            // Different origins can derive the same signing key.
-            let pk = PublicKey::new(sk.public_key(secp));
-            if !used.insert(pk) {
-                continue;
+        for (fingerprint, path) in input.bip32_derivation.values() {
+            // Preserve the first match in each legacy pass when fingerprints collide.
+            let keys = key_groups
+                .iter()
+                .filter_map(|group| {
+                    group
+                        .iter()
+                        .map(|key| &key.expose_secret().0)
+                        .find(|key| key.fingerprint(secp) == *fingerprint)
+                })
+                .dedup();
+            for key in keys {
+                if path.len() > usize::from(u8::MAX - key.depth) {
+                    continue;
+                }
+                let (msg, sighash_type) = msg_sighash_ty_res.clone()?;
+                // Best effort: dependencies, the compiler and allocator can leave copies.
+                let Ok(derived) = key
+                    .derive_priv(secp, path)
+                    .map(|key| Zeroizing::new(WExtendedPrivKey(key)))
+                else {
+                    continue;
+                };
+                let sk = &derived.0.private_key;
+                let pk = PublicKey::new(sk.public_key(secp));
+                if used.insert(pk) {
+                    let sig = ecdsa::Signature {
+                        signature: secp.sign_ecdsa(&msg, sk),
+                        sighash_type,
+                    };
+                    debug!("Signed input {input_index} with pubkey {pk}");
+                    input.partial_sigs.insert(pk, sig);
+                }
             }
-            let sig = ecdsa::Signature {
-                signature: secp.sign_ecdsa(&msg, sk),
-                sighash_type: sighash_ty,
-            };
-
-            debug!("Signed input {input_index} with pubkey {pk}");
-            input.partial_sigs.insert(pk, sig);
         }
 
         Ok(SignatureCounts {
@@ -473,7 +463,7 @@ impl PsbtExt for Psbt {
     // like sign, but won't generate an error if some input can't be signed
     fn sign_partial<C>(
         &mut self,
-        k: &SignerProvider<'_>,
+        key_groups: &[KeyGroup<'_>],
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
@@ -487,7 +477,7 @@ impl PsbtExt for Psbt {
         for i in 0..self.inputs.len() {
             match self.signing_algorithm(i) {
                 Ok(SigningAlgorithm::Ecdsa) => {
-                    match self.bip32_sign_ecdsa(k, i, &mut cache, secp) {
+                    match self.bip32_sign_ecdsa(key_groups, i, &mut cache, secp) {
                         Ok(input) => {
                             counts.signed += input.signed;
                             counts.added += input.added;
@@ -541,7 +531,7 @@ mod tests {
         for i in &p.inputs {
             assert!(i.partial_sigs.is_empty())
         }
-        let n = sign_psbt(&mut p, &[&xpriv], &secp)?;
+        let n = sign_psbt(&mut p, &[&[&xpriv]], &secp)?;
         assert_eq!(n.added, 1);
 
         for i in &p.inputs {
@@ -559,7 +549,7 @@ mod tests {
         // An absent sighash type means SIGHASH_ALL
         p.inputs[0].sighash_type = None;
         let xpriv = test_xpriv()?;
-        assert_eq!(sign_psbt(&mut p, &[&xpriv], &secp)?.added, 1);
+        assert_eq!(sign_psbt(&mut p, &[&[&xpriv]], &secp)?.added, 1);
         let sig = p.inputs[0]
             .partial_sigs
             .values()
@@ -584,7 +574,7 @@ mod tests {
             let mut p = Psbt::deserialize(&hex::decode(TEST_PSBT_HEX)?)?;
             p.inputs[0].sighash_type = Some(sighash_type);
             assert!(ensure_sighash_all(&p).is_err(), "{sighash_type} accepted");
-            let error = sign_psbt(&mut p, &[&xpriv], &secp)
+            let error = sign_psbt(&mut p, &[&[&xpriv]], &secp)
                 .expect_err("signing must be refused")
                 .to_string();
             assert!(
