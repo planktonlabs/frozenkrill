@@ -69,22 +69,15 @@ For more security considerations, see [this document](./docs/security.md)
 
 Alternatively download the source code or Linux binary on [GitHub Releases](https://github.com/planktonlabs/frozenkrill/releases) and verify its signature as described in [Release.md](./Release.md)
 
-To build from sources, install rust (use [rustup](https://rustup.rs/)), then run on the source directory:
+To build from sources, install [Nix](https://nixos.org/download/) and run on the source directory:
 
 ```shell
-$ cargo build --release
+$ nix develop -c cargo build --release --locked
+$ target/x86_64-unknown-linux-musl/release/frozenkrill --help
 ```
-This will create the binary in `target/release/frozenkrill`
+On x86_64 Linux, `.cargo/config.toml` selects the static `x86_64-unknown-linux-musl` target, so the binary is in `target/x86_64-unknown-linux-musl/release/frozenkrill`. Other platforms build for their native target, in `target/<rust-target>/release/frozenkrill` (see [Release.md](./Release.md)). Without Nix, install rust (use [rustup](https://rustup.rs/)) and pass your native target, for instance `cargo build --release --target x86_64-unknown-linux-gnu`, which puts the binary in `target/x86_64-unknown-linux-gnu/release/frozenkrill`.
 
-Which can be just executed. For instance, to get the help:
-```shell
-$ target/release/frozenkrill --help
-```
-
-To be sure everything is okay on your platform, run the unit and integrations tests with:
-```shell
-$ cargo test --release --workspace
-```
+To be sure everything is okay on your platform, run the unit and integrations tests with `nix develop -c cargo test --release --workspace` (or add the same `--target` without Nix).
 
 ## Other ways of installing
 
