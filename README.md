@@ -176,7 +176,7 @@ Before you confirm, frozenkrill shows every output and the fee. Only outputs who
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
 
-Export a version 0 PSBT file with full previous transactions. Electrum includes them for segwit v0 inputs when it has them. Sparrow's file export keeps them when present, but some of its hardware wallet profiles leave them out when creating the PSBT. QR code exports can leave them out. The Bitcoin Core wallet can add the previous transactions it knows, and from Core 26 `utxoupdatepsbt` can fetch them from the mempool or, when the node runs with `-txindex`, from the blockchain. Core 32 creates version 2 PSBTs by default, which frozenkrill can't read: pass `psbt_version=0`.
+Export a PSBT file with full previous transactions. Frozenkrill accepts PSBT versions 0 and 2 and returns the signed file in the same version. Electrum includes them for segwit v0 inputs when it has them. Sparrow's file export keeps them when present, but some of its hardware wallet profiles leave them out when creating the PSBT. QR code exports can leave them out. The Bitcoin Core wallet can add the previous transactions it knows, and from Core 26 `utxoupdatepsbt` can fetch them from the mempool or, when the node runs with `-txindex`, from the blockchain.
 
 ### Try it with the example files
 

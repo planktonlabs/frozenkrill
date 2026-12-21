@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 alkali = "0.3"
 libsodium-sys-stable = "1.24.5"
 anyhow = { version = "1", features = ["backtrace"] }
+base64 = "0.22"
 bip39 = { version = "3", features = ["rand", "zeroize"] }
 bitcoin = "0.32"
 blake3 = { version = "1", features = ["rayon"] }

@@ -1,4 +1,5 @@
 use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
     Amount, EcdsaSighashType, OutPoint, PrivateKey, Psbt, PublicKey, TapSighashType, Transaction,
@@ -14,21 +15,98 @@ use secrecy::{ExposeSecret, SecretBox};
 type Secret<T> = SecretBox<T>;
 use std::{borrow::Borrow, collections::HashMap, fs::OpenOptions, io::Read, path::Path};
 
-use crate::{utils::create_file, wallet_description::WExtendedPrivKey};
+use crate::{
+    utils::create_file,
+    wallet_description::{PsbtWallet, WExtendedPrivKey},
+};
+
+mod v2;
 
 pub fn open_psbt_file(p: &Path) -> anyhow::Result<Psbt> {
-    let raw = {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .open(p)
-            .context("failure opening PSBT file")?;
-        let mut buffer = Vec::new();
-        f.read_to_end(&mut buffer)
-            .context("failure reading PSBT file")?;
-        buffer
-    };
-    let p = Psbt::deserialize(&raw).context("failure deserializing PSBT file")?;
-    Ok(p)
+    Psbt::deserialize(&read_file(p)?).context("failure deserializing PSBT file")
+}
+
+fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .context("failure opening PSBT file")?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .context("failure reading PSBT file")?;
+    Ok(bytes)
+}
+
+/// A PSBT for review and signing, with its original format retained for write-back.
+pub struct SigningPsbt {
+    psbt: Psbt,
+    v2: Option<v2::V2>,
+}
+
+impl SigningPsbt {
+    /// Parses a binary or base64 PSBT file.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::from_bytes(&read_file(path)?).context("failure deserializing PSBT file")
+    }
+
+    /// Parses either binary PSBT bytes or base64 text.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        if bytes.starts_with(v2::MAGIC) {
+            return Self::from_binary(bytes);
+        }
+        let text = std::str::from_utf8(bytes).context("invalid PSBT header or base64 text")?;
+        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let binary = STANDARD.decode(compact).context("invalid PSBT base64")?;
+        Self::from_binary(&binary)
+    }
+
+    fn from_binary(bytes: &[u8]) -> anyhow::Result<Self> {
+        match Psbt::deserialize(bytes) {
+            Ok(psbt) => Ok(Self { psbt, v2: None }),
+            Err(error) => {
+                let (psbt, v2) = v2::V2::decode(bytes, error)?;
+                Ok(Self { psbt, v2: Some(v2) })
+            }
+        }
+    }
+
+    /// A read-only view of the transaction and its signing data.
+    pub fn as_psbt(&self) -> &Psbt {
+        &self.psbt
+    }
+
+    pub fn version(&self) -> u32 {
+        if self.v2.is_some() { 2 } else { 0 }
+    }
+
+    /// Signs with the same input, fee and sighash checks as the wallet's v0 API.
+    pub fn sign(
+        &mut self,
+        wallet: &impl PsbtWallet,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<usize> {
+        ensure_sighash_all(&self.psbt)?;
+        verified_fee(&self.psbt)?;
+        let signed = wallet.sign_psbt(&mut self.psbt, secp)?;
+        if let Some(v2) = &mut self.v2
+            && signed > 0
+        {
+            v2.record_signatures(&self.psbt);
+        }
+        Ok(signed)
+    }
+
+    /// Serializes the PSBT in binary, using the input PSBT version.
+    pub fn serialize(&self) -> Vec<u8> {
+        match &self.v2 {
+            Some(v2) => v2.serialize(),
+            None => self.psbt.serialize(),
+        }
+    }
+
+    pub fn save<'a>(&self, path: &'a Path) -> anyhow::Result<&'a Path> {
+        create_file(&self.serialize(), path)
+    }
 }
 
 pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Path> {

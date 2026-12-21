@@ -9,7 +9,7 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{ensure_sighash_all, open_psbt_file, save_psbt_file, verified_fee},
+    psbt::{SigningPsbt, ensure_sighash_all, verified_fee},
     wallet_description::PsbtWallet,
 };
 
@@ -98,19 +98,29 @@ pub(super) fn sign_core(
     term: &Term,
     secp: &Secp256k1<All>,
     wallet: &impl PsbtWallet,
-    mut psbt: Psbt,
+    mut psbt: SigningPsbt,
     signed_psbt_output_file_path: &PathBuf,
     network: Network,
 ) -> anyhow::Result<()> {
-    validated_input_psbt_sign(&psbt)?;
-    let partial_sigs_count_before: usize = psbt.inputs.iter().map(|i| i.partial_sigs.len()).sum();
-    if wallet.sign_psbt(&mut psbt, secp)? == 0 {
+    validated_input_psbt_sign(psbt.as_psbt())?;
+    let partial_sigs_count_before: usize = psbt
+        .as_psbt()
+        .inputs
+        .iter()
+        .map(|i| i.partial_sigs.len())
+        .sum();
+    if psbt.sign(wallet, secp)? == 0 {
         bail!(
             "This PSBT file has not input matching our fingerprints {}",
             wallet.get_pub_fingerprints().iter().join(" ")
         )
     }
-    let partial_sigs_count_after: usize = psbt.inputs.iter().map(|i| i.partial_sigs.len()).sum();
+    let partial_sigs_count_after: usize = psbt
+        .as_psbt()
+        .inputs
+        .iter()
+        .map(|i| i.partial_sigs.len())
+        .sum();
     if partial_sigs_count_before == partial_sigs_count_after {
         log::warn!("The PSBT file has been already signed!");
         if !dialoguer::Confirm::with_theme(theme)
@@ -123,14 +133,14 @@ pub(super) fn sign_core(
     }
     let new_sigs = partial_sigs_count_after - partial_sigs_count_before;
 
-    for line in review_lines(&psbt, wallet, network, secp)? {
+    for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
         eprintln!("{line}");
     }
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?
     {
-        save_psbt_file(&psbt, signed_psbt_output_file_path)?;
+        psbt.save(signed_psbt_output_file_path)?;
         log::info!("Saved signed PSBT to {signed_psbt_output_file_path:?}");
         log::info!("Added {new_sigs} new signatures");
         Ok(())
@@ -148,8 +158,8 @@ pub(crate) fn singlesig_sign_non_interactive(
     args: &SignPsbtArgs,
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
-    let psbt = open_psbt_file(&input_psbt_file_path)?;
-    validated_input_psbt_sign(&psbt)?;
+    let psbt = SigningPsbt::open(&input_psbt_file_path)?;
+    validated_input_psbt_sign(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
@@ -191,8 +201,8 @@ pub(crate) fn multisig_sign_non_interactive(
     args: &SignPsbtArgs,
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
-    let psbt = open_psbt_file(&input_psbt_file_path)?;
-    validated_input_psbt_sign(&psbt)?;
+    let psbt = SigningPsbt::open(&input_psbt_file_path)?;
+    validated_input_psbt_sign(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
@@ -218,8 +228,9 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     use frozenkrill_core::{
-        key_derivation::KeyDerivationDifficulty, rand, random_generation_utils::get_secp,
-        secrecy::SecretString, wallet_description::read_decode_wallet,
+        key_derivation::KeyDerivationDifficulty, psbt::open_psbt_file, rand,
+        random_generation_utils::get_secp, secrecy::SecretString,
+        wallet_description::read_decode_wallet,
     };
 
     use super::*;

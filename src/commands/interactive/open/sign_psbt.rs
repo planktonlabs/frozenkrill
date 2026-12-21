@@ -3,11 +3,8 @@ use std::{fs, path::PathBuf, sync::Arc};
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     anyhow::{self, bail},
-    bitcoin::{
-        psbt::Psbt,
-        secp256k1::{All, Secp256k1},
-    },
-    psbt::open_psbt_file,
+    bitcoin::secp256k1::{All, Secp256k1},
+    psbt::SigningPsbt,
     secrecy::SecretString,
     wallet_description::{MultiSigWalletDescriptionV0, SingleSigWalletDescriptionV0},
 };
@@ -75,7 +72,7 @@ pub(super) fn multisig_sign(
     )
 }
 
-fn ask_psbt_input_file(theme: &dyn Theme, term: &Term) -> anyhow::Result<(PathBuf, Psbt)> {
+fn ask_psbt_input_file(theme: &dyn Theme, term: &Term) -> anyhow::Result<(PathBuf, SigningPsbt)> {
     let mut files = fs::read_dir(".")?
         .collect::<Result<Vec<_>, _>>()?
         .iter()
@@ -98,7 +95,8 @@ fn ask_psbt_input_file(theme: &dyn Theme, term: &Term) -> anyhow::Result<(PathBu
             .items(&files)
             .interact_on(term)?;
         let file = handle_input_path(&files[file])?.into_owned();
-        match open_psbt_file(&file).and_then(|psbt| validated_input_psbt_sign(&psbt).map(|_| psbt))
+        match SigningPsbt::open(&file)
+            .and_then(|psbt| validated_input_psbt_sign(psbt.as_psbt()).map(|_| psbt))
         {
             Ok(w) => return Ok((file, w)),
             Err(e) => {
