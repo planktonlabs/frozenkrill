@@ -102,25 +102,20 @@ pub(super) fn sign_core(
     signed_psbt_output_file_path: &PathBuf,
     network: Network,
 ) -> anyhow::Result<()> {
-    validated_input_psbt_sign(psbt.as_psbt())?;
-    let partial_sigs_count_before: usize = psbt
-        .as_psbt()
-        .inputs
-        .iter()
-        .map(|i| i.partial_sigs.len())
-        .sum();
+    let signature_count = |psbt: &Psbt| {
+        psbt.inputs
+            .iter()
+            .map(|i| i.partial_sigs.len())
+            .sum::<usize>()
+    };
+    let partial_sigs_count_before = signature_count(psbt.as_psbt());
     if psbt.sign(wallet, secp)? == 0 {
         bail!(
             "This PSBT file has not input matching our fingerprints {}",
             wallet.get_pub_fingerprints().iter().join(" ")
         )
     }
-    let partial_sigs_count_after: usize = psbt
-        .as_psbt()
-        .inputs
-        .iter()
-        .map(|i| i.partial_sigs.len())
-        .sum();
+    let partial_sigs_count_after = signature_count(psbt.as_psbt());
     if partial_sigs_count_before == partial_sigs_count_after {
         log::warn!("The PSBT file has been already signed!");
         if !dialoguer::Confirm::with_theme(theme)

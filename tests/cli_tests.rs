@@ -693,14 +693,18 @@ fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
         s.expect("Confirm password:")?;
         send_password(&mut s, "Public-Frozenkrill-Example-42!")?;
         s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+        s.expect("The signed PSBT will be saved in binary format.")?;
         s.expect("Sign the transaction with the above outputs?")?;
         send(&mut s, "y")?;
         s.expect(Eof)?;
-        let signed = SigningPsbt::open(&output)?;
+        let bytes = fs::read(output)?;
+        assert!(bytes.starts_with(b"psbt\xff"));
+        let signed = SigningPsbt::from_bytes(&bytes)?;
         assert_eq!(signed.version(), version);
-        assert_eq!(signed.as_psbt().serialize(), expected);
         if version == 0 {
-            assert_eq!(fs::read(output)?, expected);
+            assert_eq!(bytes, expected);
+        } else {
+            assert_eq!(signed.as_psbt().serialize(), expected);
         }
     }
     Ok(())

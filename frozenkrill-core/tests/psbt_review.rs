@@ -2,7 +2,7 @@
 use std::{str::FromStr, sync::Arc};
 
 use bitcoin::{
-    Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut,
+    Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt,
     absolute::LockTime,
     bip32::{DerivationPath, Xpriv, Xpub},
     consensus::{Decodable, Encodable, serialize},
@@ -106,27 +106,17 @@ fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> an
 // Convert the test's v0 PSBT while leaving its shared key-value records intact.
 fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
     let mut bytes = b"psbt\xff".to_vec();
-    let field = |bytes: &mut Vec<u8>, key: u8, value: &[u8]| -> anyhow::Result<()> {
+    let field = |bytes: &mut Vec<u8>, key, value: Vec<u8>| {
         bytes.extend([1, key]);
-        bitcoin::VarInt::from(value.len()).consensus_encode(bytes)?;
-        bytes.extend_from_slice(value);
-        Ok(())
+        value.consensus_encode(bytes).unwrap();
     };
     let tx = &psbt.unsigned_tx;
-    field(&mut bytes, 0xfb, &2u32.to_le_bytes())?;
-    field(&mut bytes, 0x02, &serialize(&tx.version))?;
-    field(&mut bytes, 0x03, &serialize(&tx.lock_time))?;
-    field(
-        &mut bytes,
-        0x04,
-        &serialize(&bitcoin::VarInt::from(tx.input.len())),
-    )?;
-    field(
-        &mut bytes,
-        0x05,
-        &serialize(&bitcoin::VarInt::from(tx.output.len())),
-    )?;
-    field(&mut bytes, 0x06, &[flags])?;
+    field(&mut bytes, 0xfb, serialize(&2u32));
+    field(&mut bytes, 0x02, serialize(&tx.version));
+    field(&mut bytes, 0x03, serialize(&tx.lock_time));
+    field(&mut bytes, 0x04, serialize(&VarInt::from(tx.input.len())));
+    field(&mut bytes, 0x05, serialize(&VarInt::from(tx.output.len())));
+    field(&mut bytes, 0x06, vec![flags]);
 
     let v0 = psbt.serialize();
     let mut original = &v0[5..];
@@ -148,7 +138,7 @@ fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
         }));
     for map_fields in fields {
         for (key, value) in map_fields {
-            field(&mut bytes, key, &value)?;
+            field(&mut bytes, key, value);
         }
         let start = original;
         while !Vec::<u8>::consensus_decode(&mut original)?.is_empty() {
@@ -179,13 +169,11 @@ fn assert_refused(
         .expect_err("v2 signing must be refused");
     let error = wallet
         .sign_psbt(psbt, secp)
-        .expect_err("v0 signing must be refused");
-    assert_eq!(v2_error.to_string(), error.to_string());
+        .expect_err("v0 signing must be refused")
+        .to_string();
+    assert_eq!(v2_error.to_string(), error);
     for text in says {
-        assert!(
-            error.to_string().contains(text),
-            "{text:?} isn't in: {error}"
-        );
+        assert!(error.contains(text), "{text:?} isn't in: {error}");
     }
     assert_eq!(signed_inputs(psbt), [false, false]);
     assert_eq!(signed_inputs(v2.as_psbt()), [false, false]);
@@ -233,6 +221,9 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
         &secp,
         &[problem, "same output as input 0"],
     );
+    let mut psbt = honest.clone();
+    psbt.inputs[1].sighash_type = Some(bitcoin::EcdsaSighashType::None.into());
+    assert_refused(&mut psbt, &wallet, &secp, &["only SIGHASH_ALL"]);
 
     // The full previous transaction is enough by itself
     honest.inputs[0].witness_utxo = None;
@@ -411,6 +402,9 @@ fn v2_round_trip_preserves_other_signer_and_metadata() -> anyhow::Result<()> {
             1800,
         )],
     )?;
+    psbt.unsigned_tx.version = Version::ONE;
+    psbt.unsigned_tx.lock_time = LockTime::from_height(500)?;
+    psbt.unsigned_tx.input[1].sequence = Sequence(42);
     for (index, signer) in [&ours, &theirs].into_iter().enumerate() {
         psbt.update_input_with_descriptor(
             index,
@@ -426,44 +420,45 @@ fn v2_round_trip_preserves_other_signer_and_metadata() -> anyhow::Result<()> {
             .at_derivation_index(0)?,
     )?;
     assert!(theirs.sign_psbt(&mut psbt, &secp)? > 0);
-    let unknown = Key {
-        type_value: 0xfd,
-        key: vec![0xfd, 0x00, 0xab],
-    };
-    psbt.unknown.insert(unknown, b"extended type".to_vec());
+    psbt.unknown.insert(
+        Key {
+            type_value: 0xfd,
+            key: vec![0xfd, 0x00, 0xab],
+        },
+        vec![31],
+    );
     psbt.inputs[0].proprietary.insert(
         ProprietaryKey {
-            prefix: b"example".to_vec(),
+            prefix: b"fk".to_vec(),
             subtype: 9,
             key: vec![4],
         },
-        b"proprietary input".to_vec(),
+        vec![32],
     );
     psbt.outputs[0].unknown.insert(
         Key {
             type_value: 0x7f,
             key: vec![8],
         },
-        b"unknown output".to_vec(),
+        vec![33],
     );
 
-    let unsigned_v2 = v2_for(&psbt, 0xff)?;
-    let mut v2 = SigningPsbt::from_bytes(&unsigned_v2)?;
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&psbt, 0xff)?)?;
     assert_eq!(v2.as_psbt().unsigned_tx, psbt.unsigned_tx);
     assert_eq!(ours.find_change_indexes(v2.as_psbt(), &secp)?, [Some(0)]);
     assert!(v2.sign(&ours, &secp)? > 0);
     assert!(ours.sign_psbt(&mut psbt, &secp)? > 0);
     let signed = v2.serialize();
-    assert!(signed.windows(4).any(|w| w == [1, 6, 1, 0xfc]));
-    for data in [
-        b"extended type".as_slice(),
-        b"proprietary input",
-        b"unknown output",
+    for pair in [
+        &[1, 6, 1, 0xfc][..],
+        &[4, 0xfd, 0xfd, 0, 0xab, 1, 31],
+        &[6, 0xfc, 2, b'f', b'k', 9, 4, 1, 32],
+        &[2, 0x7f, 8, 1, 33],
     ] {
-        assert!(signed.windows(data.len()).any(|w| w == data));
+        assert!(signed.windows(pair.len()).any(|w| w == pair), "{pair:?}");
     }
     let reread = SigningPsbt::from_bytes(&signed)?;
-    assert_eq!(reread.version(), 2);
+    assert_eq!(reread.as_psbt().unsigned_tx, psbt.unsigned_tx);
     for (actual, expected) in reread.as_psbt().inputs.iter().zip(&psbt.inputs) {
         assert_eq!(actual.partial_sigs, expected.partial_sigs);
         assert_eq!(actual.bip32_derivation, expected.bip32_derivation);

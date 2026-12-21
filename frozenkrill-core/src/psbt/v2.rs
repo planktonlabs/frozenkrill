@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt, absolute,
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
     psbt::raw::Key,
-    transaction,
 };
 
 pub(super) const MAGIC: &[u8] = b"psbt\xff";
@@ -57,7 +56,7 @@ impl V2 {
             "version 2 forbids the global unsigned transaction"
         );
 
-        let tx_version = required(&global, TX_VERSION, "transaction version")?;
+        let version = required(&global, TX_VERSION, "transaction version")?;
         let fallback = field(&global, FALLBACK_LOCKTIME, "fallback locktime")?.unwrap_or(0);
         let VarInt(inputs) = required(&global, INPUT_COUNT, "input count")?;
         let VarInt(outputs) = required(&global, OUTPUT_COUNT, "output count")?;
@@ -66,14 +65,18 @@ impl V2 {
             inputs.saturating_add(outputs) <= bytes.len() as u64,
             "input and output counts exceed the PSBT data"
         );
-        let mut input_maps = Vec::new();
-        let mut output_maps = Vec::new();
+        let mut v2 = Self {
+            global,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
         let mut tx = Transaction {
-            version: transaction::Version(tx_version),
+            version,
             lock_time: absolute::LockTime::ZERO,
             input: Vec::new(),
             output: Vec::new(),
         };
+        // None means an input ruled out this locktime type.
         let mut height = Some(0);
         let mut time = Some(0);
         for index in 0..inputs {
@@ -85,7 +88,7 @@ impl V2 {
                 height = height.zip(required_height).map(|(a, b)| a.max(b));
                 time = time.zip(required_time).map(|(a, b)| a.max(b));
             }
-            input_maps.push(map);
+            v2.inputs.push(map);
         }
         let locktime = height
             .or(time)
@@ -96,15 +99,10 @@ impl V2 {
             let map = read_map(&mut bytes).with_context(|| format!("output map {index}"))?;
             tx.output
                 .push(tx_output(&map).with_context(|| format!("output {index}"))?);
-            output_maps.push(map);
+            v2.outputs.push(map);
         }
         ensure!(bytes.is_empty(), "extra data after the declared PSBT maps");
 
-        let v2 = Self {
-            global,
-            inputs: input_maps,
-            outputs: output_maps,
-        };
         Ok((v2.to_v0(tx)?, v2))
     }
 
@@ -245,26 +243,24 @@ fn read_map(bytes: &mut &[u8]) -> anyhow::Result<Map> {
     let mut map = Map::new();
     loop {
         let key = read_item(bytes)?;
-        if key.is_empty() {
+        let Some((&type_value, data)) = key.split_first() else {
             return Ok(map);
-        }
+        };
         deserialize_partial::<VarInt>(key).context("invalid CompactSize key type")?;
-        if key[0] == PROPRIETARY {
-            let mut data = &key[1..];
+        if type_value == PROPRIETARY {
+            let mut data = data;
             read_item(&mut data).context("invalid proprietary identifier")?;
             deserialize_partial::<VarInt>(data).context("invalid proprietary subtype")?;
         }
         let value = read_item(bytes)?;
         let key = Key {
-            type_value: key[0],
-            key: key[1..].to_vec(),
+            type_value,
+            key: data.to_vec(),
         };
-        match map.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(value.to_vec());
-            }
-            Entry::Occupied(entry) => bail!("duplicate PSBT key {}", entry.key()),
-        }
+        ensure!(
+            map.insert(key, value.to_vec()).is_none(),
+            "duplicate PSBT key"
+        );
     }
 }
 
