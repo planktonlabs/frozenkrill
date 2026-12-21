@@ -1,5 +1,23 @@
 # Release
 
+## Build from source with Nix
+
+Run this command from the source checkout.
+
+```sh
+nix develop -c cargo build --release --locked
+```
+
+On x86_64 Linux this builds for `x86_64-unknown-linux-musl`. The release build
+explicitly selects that target and uses `--frozen` after fetching dependencies
+with `cargo fetch --locked`.
+
+On aarch64 Linux, Apple Silicon macOS, and Intel macOS, the shell sets Cargo's
+default target to the native Rust target. The binary is in
+`target/<rust-target>/release/frozenkrill` on each platform.
+
+## Verify a downloaded release
+
 In order to verify the release, you'll need to have gpg installed on your system. Once you've obtained a copy (and hopefully verified that as well), you'll first need to import the keys of the maintainers that sign releases if you haven't done so already:
 
 ```bash
