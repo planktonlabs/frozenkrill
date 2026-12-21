@@ -1,0 +1,28 @@
+{
+  "wallet": "frozenkrill",
+  "version": 0,
+  "sigtype": "singlesig",
+  "master_fingerprint": "15e16e54",
+  "singlesig_xpub": "vpub5Y8suXjfY2iN5Kvyd9ky8n1aTz19836ZXtQnTkXELG4CjrSQP2CRQUJSKohMkwvM546aBSrhKkVWyrTFMne6WbE5zMU1eS73orPwHa7o4Pf",
+  "singlesig_derivation_path": "84'/1'/0'",
+  "multisig_xpub": "Vpub5mkZnaYAjrTwxZQLzs1fXye5czgTMwKeYERYph7t8adtMmrEuUbeiMBYyHKiuzw4esgwoM34N91JUKEm6baJpsHuCzMtmyQxatkybVXUUXE",
+  "multisig_derivation_path": "48'/1'/0'/2'",
+  "singlesig_receiving_output_descriptor": "wpkh([15e16e54/84'/1'/0']tpubDCB336uBYfkn3iW4k4KJksXx93Pgzfacuk3XP6N9SBZrbLjZxZNdo3HYcFhKHGBRgEs6HyZgnB2fScAzC3KMzW3andcAVnQFwG7dpk5ceyK/0/*)#s0mvtjr9",
+  "singlesig_change_output_descriptor": "wpkh([15e16e54/84'/1'/0']tpubDCB336uBYfkn3iW4k4KJksXx93Pgzfacuk3XP6N9SBZrbLjZxZNdo3HYcFhKHGBRgEs6HyZgnB2fScAzC3KMzW3andcAVnQFwG7dpk5ceyK/1/*)#pm7dk8na",
+  "multisig_receiving_output_descriptor_key": "[15e16e54/48'/1'/0'/2']tpubDEtdnuyFBXwzWNp4B772KzpeaG2k2D87bpQcpmhFrjK8b5aVicPb1oJjT2NCssyF2bPV3HjvwM9wouLjdd6dAHzjAoPeDvFApaCoYfPb5WD/0/*",
+  "multisig_change_output_descriptor_key": "[15e16e54/48'/1'/0'/2']tpubDEtdnuyFBXwzWNp4B772KzpeaG2k2D87bpQcpmhFrjK8b5aVicPb1oJjT2NCssyF2bPV3HjvwM9wouLjdd6dAHzjAoPeDvFApaCoYfPb5WD/1/*",
+  "script_type": "segwit-native",
+  "network": "testnet",
+  "receiving_addresses": [
+    {
+      "address": "tb1qdnerkw5tr60fvhj5y2w7jqlutw3306hy6jre67",
+      "derivation_path": "84'/1'/0'/0/0"
+    }
+  ],
+  "change_addresses": [
+    {
+      "address": "tb1qr9jw8taqt4ytdgswj4z0m7elkp62zc8hkzzw88",
+      "derivation_path": "84'/1'/0'/1/0"
+    }
+  ]
+}

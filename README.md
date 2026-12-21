@@ -171,6 +171,43 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
+### Try it with the example files
+
+**This testnet wallet and its password are public. Never send funds to it.**
+The [unsigned PSBT](./docs/examples/unsigned.psbt) spends a fabricated previous
+output. The [public wallet info](./docs/examples/public.json) and the
+[signed PSBT](./docs/examples/signed.psbt) are included for comparison.
+
+With the release binary on your `PATH`, run this command from the repository
+root. Enter `Public-Frozenkrill-Example-42!` at both password prompts. Use
+`--disable-internet-check` only with this public example.
+
+```sh
+frozenkrill --disable-internet-check singlesig-open --difficulty easy \
+  docs/examples/wallet.fk sign-psbt docs/examples/unsigned.psbt example-signed.psbt
+```
+
+Before you confirm, frozenkrill shows an **Output** of `0.00060000 BTC` and
+**Change** of `0.00039000 BTC` back to the example wallet. The fee is
+`0.00001000 BTC` (1,000 satoshis). Confirm to write `example-signed.psbt` with one
+signature.
+
+With a local Testnet4 node and `jq`, you can decode and compare the files
+offline. `decodepsbt` takes base64, so encode the binary PSBTs first.
+
+```sh
+bitcoin-cli -testnet4 decodepsbt "$(base64 < docs/examples/unsigned.psbt | tr -d '\n')" > unsigned.json &&
+bitcoin-cli -testnet4 decodepsbt "$(base64 < example-signed.psbt | tr -d '\n')" > signed.json &&
+jq -es 'length == 2
+  and (.[0] == (.[1] | del(.inputs[0].partial_signatures)))
+  and (.[1].inputs[0].partial_signatures | length == 1)' unsigned.json signed.json
+```
+
+The check prints `true` when the decoded files, including the unsigned
+transaction in `.tx`, differ only by one partial signature in the signed file.
+To check the bundled signed PSBT, use `docs/examples/signed.psbt` in place of
+`example-signed.psbt`.
+
 ## Generating 3 wallets in a batch, each one containing a 12 word seed phrase
 ```shell
 $ frozenkrill singlesig-batch-generate-export --wallets-quantity 3 --use-12-words
