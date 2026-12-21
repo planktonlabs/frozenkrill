@@ -2,12 +2,21 @@
 use std::{str::FromStr, sync::Arc};
 
 use bitcoin::{
-    Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, absolute::LockTime,
-    bip32::DerivationPath, psbt::Input, secp256k1::All, secp256k1::Secp256k1, transaction::Version,
+    Amount, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut,
+    absolute::LockTime,
+    bip32::DerivationPath,
+    consensus::{Decodable, Encodable, serialize},
+    psbt::{
+        Input,
+        raw::{Key, ProprietaryKey},
+    },
+    secp256k1::All,
+    secp256k1::Secp256k1,
+    transaction::Version,
 };
 use frozenkrill_core::{
     MultisigInputs, bip39,
-    psbt::verified_fee,
+    psbt::{SigningPsbt, verified_fee},
     random_generation_utils::get_secp,
     wallet_description::{
         MultiSigWalletDescriptionV0, MultisigType, PsbtWallet, ScriptType,
@@ -94,6 +103,63 @@ fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> an
     Ok(psbt)
 }
 
+// Convert the test's v0 PSBT while leaving its shared key-value records intact.
+fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = b"psbt\xff".to_vec();
+    let field = |bytes: &mut Vec<u8>, key: u8, value: &[u8]| -> anyhow::Result<()> {
+        bytes.extend([1, key]);
+        bitcoin::VarInt::from(value.len()).consensus_encode(bytes)?;
+        bytes.extend_from_slice(value);
+        Ok(())
+    };
+    let tx = &psbt.unsigned_tx;
+    field(&mut bytes, 0xfb, &2u32.to_le_bytes())?;
+    field(&mut bytes, 0x02, &serialize(&tx.version))?;
+    field(&mut bytes, 0x03, &serialize(&tx.lock_time))?;
+    field(
+        &mut bytes,
+        0x04,
+        &serialize(&bitcoin::VarInt::from(tx.input.len())),
+    )?;
+    field(
+        &mut bytes,
+        0x05,
+        &serialize(&bitcoin::VarInt::from(tx.output.len())),
+    )?;
+    field(&mut bytes, 0x06, &[flags])?;
+
+    let v0 = psbt.serialize();
+    let mut original = &v0[5..];
+    assert_eq!(Vec::<u8>::consensus_decode(&mut original)?, [0]);
+    Vec::<u8>::consensus_decode(&mut original)?;
+    let fields = std::iter::once(vec![])
+        .chain(tx.input.iter().map(|i| {
+            vec![
+                (0x0e, serialize(&i.previous_output.txid)),
+                (0x0f, serialize(&i.previous_output.vout)),
+                (0x10, serialize(&i.sequence)),
+            ]
+        }))
+        .chain(tx.output.iter().map(|o| {
+            vec![
+                (0x03, serialize(&o.value.to_sat())),
+                (0x04, o.script_pubkey.to_bytes()),
+            ]
+        }));
+    for map_fields in fields {
+        for (key, value) in map_fields {
+            field(&mut bytes, key, &value)?;
+        }
+        let start = original;
+        while !Vec::<u8>::consensus_decode(&mut original)?.is_empty() {
+            Vec::<u8>::consensus_decode(&mut original)?;
+        }
+        bytes.extend_from_slice(&start[..start.len() - original.len()]);
+    }
+    assert!(original.is_empty());
+    Ok(bytes)
+}
+
 fn signed_inputs(psbt: &Psbt) -> Vec<bool> {
     psbt.inputs
         .iter()
@@ -102,14 +168,22 @@ fn signed_inputs(psbt: &Psbt) -> Vec<bool> {
 }
 
 fn assert_refused(psbt: &mut Psbt, wallet: &impl PsbtWallet, secp: &Secp256k1<All>, says: &[&str]) {
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(psbt, 0).unwrap()).unwrap();
+    let v2_error = v2
+        .sign(wallet, secp)
+        .expect_err("v2 signing must be refused");
     let error = wallet
         .sign_psbt(psbt, secp)
-        .expect_err("signing must be refused")
-        .to_string();
+        .expect_err("v0 signing must be refused");
+    assert_eq!(v2_error.to_string(), error.to_string());
     for text in says {
-        assert!(error.contains(text), "{text:?} isn't in: {error}");
+        assert!(
+            error.to_string().contains(text),
+            "{text:?} isn't in: {error}"
+        );
     }
     assert_eq!(signed_inputs(psbt), [false, false]);
+    assert_eq!(signed_inputs(v2.as_psbt()), [false, false]);
 }
 
 #[test]
@@ -283,5 +357,140 @@ fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
     // A signer alone knows neither the other keys nor how many are required
     assert_eq!(signers[0].find_change_indexes(&psbt, &secp)?, [None; 6]);
+    Ok(())
+}
+
+#[test]
+fn bip370_vectors() -> anyhow::Result<()> {
+    for line in include_str!("fixtures/bip370.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#'))
+    {
+        let (expected, input) = line.split_once('\t').unwrap();
+        let parsed = SigningPsbt::from_bytes(input.as_bytes());
+        if let Ok(locktime) = expected.parse::<u32>() {
+            let parsed = parsed?;
+            assert_eq!(parsed.version(), 2);
+            assert_eq!(
+                parsed.as_psbt().unsigned_tx.lock_time.to_consensus_u32(),
+                locktime
+            );
+        } else {
+            let error = parsed.err().expect("invalid BIP 370 vector accepted");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_round_trip_preserves_other_signer_and_metadata() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let ours = wallet(SEEDS[0], &secp)?;
+    let theirs = wallet(SEEDS[1], &secp)?;
+    let mut psbt = spend(
+        vec![
+            (
+                ours.derive_receiving_address(0, &secp)?.script_pubkey(),
+                1000,
+            ),
+            (
+                theirs.derive_receiving_address(0, &secp)?.script_pubkey(),
+                1000,
+            ),
+        ],
+        vec![(
+            ours.derive_change_addresses(0, 1, &secp)?[0]
+                .address
+                .script_pubkey(),
+            1800,
+        )],
+    )?;
+    for (index, signer) in [&ours, &theirs].into_iter().enumerate() {
+        psbt.update_input_with_descriptor(
+            index,
+            &signer
+                .receiving_singlesig_output_descriptor()?
+                .at_derivation_index(0)?,
+        )?;
+    }
+    psbt.update_output_with_descriptor(
+        0,
+        &ours
+            .change_singlesig_output_descriptor()?
+            .at_derivation_index(0)?,
+    )?;
+    assert!(theirs.sign_psbt(&mut psbt, &secp)? > 0);
+    let unknown = Key {
+        type_value: 0xfd,
+        key: vec![0xfd, 0x00, 0xab],
+    };
+    psbt.unknown.insert(unknown, b"extended type".to_vec());
+    psbt.inputs[0].proprietary.insert(
+        ProprietaryKey {
+            prefix: b"example".to_vec(),
+            subtype: 9,
+            key: vec![4],
+        },
+        b"proprietary input".to_vec(),
+    );
+    psbt.outputs[0].unknown.insert(
+        Key {
+            type_value: 0x7f,
+            key: vec![8],
+        },
+        b"unknown output".to_vec(),
+    );
+
+    let unsigned_v2 = v2_for(&psbt, 0xff)?;
+    let mut v2 = SigningPsbt::from_bytes(&unsigned_v2)?;
+    assert_eq!(v2.as_psbt().unsigned_tx, psbt.unsigned_tx);
+    assert_eq!(ours.find_change_indexes(v2.as_psbt(), &secp)?, [Some(0)]);
+    assert!(v2.sign(&ours, &secp)? > 0);
+    assert!(ours.sign_psbt(&mut psbt, &secp)? > 0);
+    let signed = v2.serialize();
+    assert!(signed.windows(4).any(|w| w == [1, 6, 1, 0xfc]));
+    for data in [
+        b"extended type".as_slice(),
+        b"proprietary input",
+        b"unknown output",
+    ] {
+        assert!(signed.windows(data.len()).any(|w| w == data));
+    }
+    let reread = SigningPsbt::from_bytes(&signed)?;
+    assert_eq!(reread.version(), 2);
+    for (actual, expected) in reread.as_psbt().inputs.iter().zip(&psbt.inputs) {
+        assert_eq!(actual.partial_sigs, expected.partial_sigs);
+        assert_eq!(actual.bip32_derivation, expected.bip32_derivation);
+    }
+    assert_eq!(
+        reread.as_psbt().outputs[0].bip32_derivation,
+        psbt.outputs[0].bip32_derivation
+    );
+    Ok(())
+}
+
+#[test]
+fn v2_rejects_bad_map_framing() -> anyhow::Result<()> {
+    let base = spend(
+        vec![(foreign_script(1), 1000)],
+        vec![(foreign_script(2), 900)],
+    )?;
+    let valid = v2_for(&base, 0)?;
+    for (offset, bytes, error) in [
+        (5, &[1, 0xfb, 4, 2, 0, 0, 0][..], "duplicate PSBT key"),
+        (5, &[3, 0xfd, 2, 0, 0], "invalid CompactSize key type"),
+        (valid.len(), &[0], "extra data"),
+    ] {
+        let mut invalid = valid.clone();
+        invalid.splice(offset..offset, bytes.iter().copied());
+        let failure = SigningPsbt::from_bytes(&invalid)
+            .err()
+            .expect("malformed PSBT accepted");
+        assert!(format!("{failure:#}").contains(error), "{failure:#}");
+    }
+    let mut invalid = valid;
+    invalid.pop();
+    assert!(SigningPsbt::from_bytes(&invalid).is_err());
     Ok(())
 }
