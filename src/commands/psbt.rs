@@ -212,3 +212,51 @@ pub(crate) fn multisig_sign_non_interactive(
         wallet.network,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, sync::Arc};
+
+    use frozenkrill_core::{
+        key_derivation::KeyDerivationDifficulty, rand, random_generation_utils::get_secp,
+        secrecy::SecretString, wallet_description::read_decode_wallet,
+    };
+
+    use super::*;
+    use crate::{commands::common::singlesig::singlesig_core_open, get_term_theme};
+
+    #[test]
+    fn test_docs_example_review_and_signature() -> anyhow::Result<()> {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/examples");
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let (wallet, _) = singlesig_core_open(
+            theme.as_ref(),
+            &term,
+            &secp,
+            None::<crate::MockInternetChecker>,
+            &read_decode_wallet(&docs.join("wallet.fk"))?,
+            &[],
+            &KeyDerivationDifficulty::Easy,
+            false,
+            Some(Arc::new(SecretString::new(
+                "Public-Frozenkrill-Example-42!".into(),
+            ))),
+        )?;
+        let mut psbt = open_psbt_file(&docs.join("unsigned.psbt"))?;
+        let lines = review_lines(&psbt, &wallet, wallet.network, &secp)?;
+        assert_eq!(
+            lines,
+            [
+                "- 0: Output tb1qysjzgfpyysjzgfpyysjzgfpyysjzgfpynu3cgm (p2wpkh): 0.00060000 BTC",
+                "- 1: Change (index 0) tb1qr9jw8taqt4ytdgswj4z0m7elkp62zc8hkzzw88 (p2wpkh): 0.00039000 BTC",
+                "Fee: 0.00001000 BTC (1000 sats)",
+            ]
+        );
+        let readme = include_str!("../../README.md");
+        assert!(readme.contains(&lines.join("\n")), "README is out of date");
+        wallet.sign_psbt(&mut psbt, &secp)?;
+        assert!(psbt == open_psbt_file(&docs.join("signed.psbt"))?);
+        Ok(())
+    }
+}

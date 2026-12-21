@@ -171,11 +171,18 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
+Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Everything else is an **Output**.
+
+### Full previous transactions are required
+Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
+
+Electrum includes them, and so does the Bitcoin Core wallet for the transactions it knows. If frozenkrill refuses your PSBT, export it again from a wallet that has the full previous transactions. For Bitcoin Core, `utxoupdatepsbt` can add those found in the mempool or, when the node runs with `-txindex`, in the blockchain.
+
 ### Try it with the example files
 
 **This testnet wallet and its password are public. Never send funds to it.**
-The [unsigned PSBT](./docs/examples/unsigned.psbt) spends a fabricated previous
-output. The [public wallet info](./docs/examples/public.json) and the
+The [unsigned PSBT](./docs/examples/unsigned.psbt) includes a fabricated previous
+transaction that no node would accept, so it can never be spent. The [public wallet info](./docs/examples/public.json) and the
 [signed PSBT](./docs/examples/signed.psbt) are included for comparison.
 
 With the release binary on your `PATH`, run this command from the repository
@@ -187,10 +194,16 @@ frozenkrill --disable-internet-check singlesig-open --difficulty easy \
   docs/examples/wallet.fk sign-psbt docs/examples/unsigned.psbt example-signed.psbt
 ```
 
-Before you confirm, frozenkrill shows an **Output** of `0.00060000 BTC` and
-**Change** of `0.00039000 BTC` back to the example wallet. The fee is
-`0.00001000 BTC` (1,000 satoshis). Confirm to write `example-signed.psbt` with one
-signature.
+Before you confirm, frozenkrill shows a payment, the change back to the example
+wallet and the fee:
+
+```
+- 0: Output tb1qysjzgfpyysjzgfpyysjzgfpyysjzgfpynu3cgm (p2wpkh): 0.00060000 BTC
+- 1: Change (index 0) tb1qr9jw8taqt4ytdgswj4z0m7elkp62zc8hkzzw88 (p2wpkh): 0.00039000 BTC
+Fee: 0.00001000 BTC (1000 sats)
+```
+
+Confirm to write `example-signed.psbt` with one signature.
 
 With a local Testnet4 node and `jq`, you can decode and compare the files
 offline. `decodepsbt` takes base64, so encode the binary PSBTs first.
@@ -257,6 +270,8 @@ $ frozenkrill multisig-open ms -i wallet_1xyk7ma3kh6d5z9x sign-psbt wallet_1-00d
 ```
 
 This will generate `wallet_1-00ded6dd_signed.psbt`, which can be loaded on other wallets for additional signatures and eventually be broadcasted to the network.
+
+A signer opened alone with `singlesig-open` can sign too, but it doesn't know the other keys, so it shows the multisig's change as **Output**. Use `multisig-open` to have the change recognized.
 
 ## Recovering the seed phrase
 
