@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  # A new push replaces the pull request's older run. A manual rerun gets its own group so it can't cancel the current one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -153,4 +154,4 @@ jobs:
       - name: Test
         env:
           TARGET: ${{ matrix.target }}
-        run: cross test --target "$TARGET" --release --frozen --workspace -- --nocapture --test-threads 4
+        run: cross test --target "$TARGET" --release --frozen --workspace -- --nocapture --test-threads 1
