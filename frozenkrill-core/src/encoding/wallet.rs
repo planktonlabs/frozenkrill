@@ -127,7 +127,10 @@ pub fn deserialize_descriptor_pk(
                     ))
                 }
                 VarInt::ONE => {
-                    let key = crate::encoding::deserialize_byte_vector(r)?;
+                    let len = super::deserialize_length(r)?;
+                    let mut key = [0; 32];
+                    ensure!(len == key.len(), "Invalid x-only public key length: {len}");
+                    r.read_exact(&mut key)?;
                     let key = XOnlyPublicKey::from_slice(&key)?;
                     let key = miniscript::descriptor::SinglePubKey::XOnly(key);
                     Ok(DescriptorPublicKey::Single(
@@ -245,7 +248,7 @@ pub fn serialize_derivation_paths(
 
 pub fn deserialize_derivation_paths(r: &mut BufReader<impl Read>) -> anyhow::Result<DerivPaths> {
     let len = super::deserialize_length(r)?;
-    let mut paths = Vec::with_capacity(len);
+    let mut paths = Vec::new();
     for _ in 0..len {
         paths.push(deserialize_derivation_path(r)?);
     }

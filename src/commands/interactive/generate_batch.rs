@@ -6,7 +6,10 @@ use std::{
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     PaddingParams, anyhow,
-    bitcoin::secp256k1::{All, Secp256k1},
+    bitcoin::{
+        Network,
+        secp256k1::{All, Secp256k1},
+    },
     key_derivation::KeyDerivationDifficulty,
     rand_core::CryptoRng,
     secrecy::SecretString,
@@ -49,7 +52,7 @@ pub(super) fn interactive_generate_batch(
     let word_count = ask_word_count(theme, term)?;
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
-    let network = ask_network(theme, term)?;
+    let network = ask_network(theme, term, Network::Bitcoin)?;
     let script_type = ScriptType::SegwitNative;
     let args = CoreBatchGenerateExportArgs {
         password,

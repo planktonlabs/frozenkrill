@@ -89,7 +89,7 @@ impl KeyDerivationDifficulty {
     }
 
     /// How many derivations batch work runs at once. Each one holds its whole memory limit, so
-    /// this keeps them to about 1 GiB together: 2 up to normal difficulty, 1 above.
+    /// two derivations share up to 1 GiB. Very hard needs 2 GiB for one derivation.
     pub const fn max_parallel_derivations(&self) -> usize {
         if self.argon2_difficulty_params().mem_limit_kbytes <= 512 * 1024 {
             2
@@ -191,7 +191,7 @@ fn generate_password_with_keyfiles(
 ) -> anyhow::Result<SecretBox<Vec<u8>>> {
     let mut hashes = Vec::with_capacity(keyfiles.len());
     for keyfile in keyfiles {
-        let mut hasher = blake3::Hasher::new_derive_key(KEYFILES_CONTEXT);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(KEYFILES_CONTEXT));
         let f = OpenOptions::new()
             .read(true)
             .open(keyfile)
@@ -200,10 +200,10 @@ fn generate_password_with_keyfiles(
             .with_context(|| format!("failure reading keyfile {}", keyfile.display()))?;
         hasher.update(password.expose_secret().as_bytes());
         hasher.update(salt);
-        hashes.push(Zeroizing::new(*hasher.finalize().as_bytes()));
+        hashes.push(Zeroizing::new(hasher.finalize()));
     }
     // Sorted by reference so the hashes aren't copied around
-    let mut sorted: Vec<&[u8; blake3::OUT_LEN]> = hashes.iter().map(|h| &**h).collect();
+    let mut sorted: Vec<_> = hashes.iter().map(|h| h.as_bytes()).collect();
     sorted.sort();
     let password = password.expose_secret().as_bytes();
     // Exact capacity: the buffer never reallocates, which would leave an unwiped copy

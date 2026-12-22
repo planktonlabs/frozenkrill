@@ -9,7 +9,10 @@ use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     MultisigInputs, PaddingParams,
     anyhow::{self, bail},
-    bitcoin::secp256k1::{All, Secp256k1},
+    bitcoin::{
+        Network,
+        secp256k1::{All, Secp256k1},
+    },
     key_derivation::KeyDerivationDifficulty,
     rand_core::CryptoRng,
     secrecy::SecretString,
@@ -71,7 +74,7 @@ pub(super) fn singlesig_interactive_generate_one(
         None
     };
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
-    let network = ask_network(theme, term)?;
+    let network = ask_network(theme, term, Network::Bitcoin)?;
     let duress_input_args = DuressInputArgs {
         enable_duress_wallet: enable_duress_wallet || ask_non_duress_wallet_generate(theme, term)?,
         non_duress_output_file_json: None,
@@ -236,7 +239,7 @@ pub(super) fn multisig_interactive_generate_single(
         None => 0,
     };
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
-    let network = ask_network(theme, term)?;
+    let network = ask_network(theme, term, Network::Bitcoin)?;
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
     let script_type = ScriptType::SegwitNative;
     let args = MultisigCoreGenerateArgs {

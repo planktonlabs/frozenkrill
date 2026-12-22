@@ -11,7 +11,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 base64 = "0.22"
 bip39 = { version = "3", features = ["rand", "zeroize"] }
 bitcoin = "0.32"
-blake3 = { version = "1", features = ["rayon"] }
+blake3 = { version = "1", features = ["rayon", "zeroize"] }
 env_logger = "0.11"
 flate2 = "1"
 hex = "0.4"

@@ -18,11 +18,11 @@ use frozenkrill_core::{
     key_derivation::{KeyDerivationDifficulty, default_derive_key},
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
-    secrecy::{ExposeSecret, SecretBox, SecretString},
+    secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString},
     utils::create_file,
     wallet_description::{
         EncryptedWalletVersion, KEY_SIZE, NONCE_SIZE, SALT_SIZE, ScriptType,
-        calculate_seed_entropy_bytes, generate_entropy_for_seeds, generate_seeds_from_entropy,
+        calculate_seed_entropy_bytes, fill_seed_entropy, generate_seeds_from_entropy,
     },
 };
 
@@ -95,6 +95,9 @@ pub(super) fn core_batch_generate_export(
     warn_difficulty_level(args.difficulty);
     let output_prefix = args.output_prefix;
     let wallets_quantity = args.wallets_quantity;
+    let nonces_quantity = wallets_quantity
+        .checked_mul(2)
+        .context("Too many wallets requested")?;
     let keyfiles = args.keyfiles;
     let difficulty = args.difficulty;
     let mut name_salt = [0u8; KEY_SIZE];
@@ -115,14 +118,18 @@ pub(super) fn core_batch_generate_export(
         "Output paths",
         "Generating...",
     ));
-    let output_paths: Vec<_> = (0..wallets_quantity)
+    let mut output_paths = Vec::new();
+    output_paths
+        .try_reserve_exact(wallets_quantity)
+        .context("Too many output paths requested")?;
+    (0..wallets_quantity)
         .into_par_iter()
         .map(|i| generate_name(&output_prefix, &name_salt, i, ""))
         .map(|name| {
             pb.inc(1);
             Path::new(&name).to_owned()
         })
-        .collect();
+        .collect_into_vec(&mut output_paths);
     pb.finish_using_style();
     // pb.finish_and_clear(); // May overlap with the password prompt below if we don't clear
     if let Some(path) = output_paths.first() {
@@ -142,8 +149,11 @@ pub(super) fn core_batch_generate_export(
         None
     };
     let pb = get_prefixed_progress_bar(wallets_quantity, "Nonces", "Generating...");
-    let mut nonces = HashSet::with_capacity(wallets_quantity * 2);
-    while nonces.len() < wallets_quantity * 2 {
+    let mut nonces = HashSet::new();
+    nonces
+        .try_reserve(nonces_quantity)
+        .context("Too many nonces requested")?;
+    while nonces.len() < nonces_quantity {
         let mut nonce = [0u8; NONCE_SIZE];
         rng.fill_bytes(&mut nonce);
         nonces.insert(nonce);
@@ -183,17 +193,9 @@ pub(super) fn core_batch_generate_export(
     let entropy_bytes = calculate_seed_entropy_bytes(args.word_count);
     let mut seeds_entropy = HashSet::with_capacity(wallets_quantity);
     while seeds_entropy.len() < wallets_quantity {
-        match generate_entropy_for_seeds(entropy_bytes, rng) {
-            Ok(seed_entropy) => {
-                seeds_entropy.insert(UniqueSecret(seed_entropy));
-            }
-            Err(e) => {
-                log::warn!(
-                    "While getting entropy for a seed got {e:?}, try to generate more entropy for the operating system (seeds generated: {})",
-                    seeds_entropy.len()
-                )
-            }
-        }
+        let mut entropy = Secret::from(Box::new([0; 32]));
+        fill_seed_entropy(entropy_bytes, rng, entropy.expose_secret_mut())?;
+        seeds_entropy.insert(UniqueSecret(entropy));
         pb.set_position(seeds_entropy.len().try_into()?);
     }
     let seeds = seeds_entropy
@@ -463,8 +465,6 @@ pub(crate) fn batch_generate_export(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-
     use frozenkrill_core::key_derivation::DIFFICULTY_LEVELS;
 
     use super::*;
@@ -475,16 +475,11 @@ mod tests {
             DIFFICULTY_LEVELS.map(|d| d.max_parallel_derivations()),
             [2, 2, 1, 1]
         );
-        let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let items: Vec<usize> = (0..32).collect();
-        let doubled = par_map_bounded(2, &items, |i| {
-            peak.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            running.fetch_sub(1, SeqCst);
-            Ok(i * 2)
+        let items = [4, 3, 2, 1];
+        let output = par_map_bounded(2, &items, |i| {
+            Ok((*i, frozenkrill_core::rayon::current_num_threads()))
         })?;
-        assert_eq!(doubled, items.iter().map(|i| i * 2).collect::<Vec<_>>());
-        assert!(peak.into_inner() <= 2);
+        assert_eq!(output, [(4, 2), (3, 2), (2, 2), (1, 2)]);
         Ok(())
     }
 }

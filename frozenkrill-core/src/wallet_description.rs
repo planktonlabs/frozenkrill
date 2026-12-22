@@ -26,7 +26,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     MultisigInputs,
-    compression::uncompress,
+    compression::{SecretWriter, uncompress},
     encoding::VarInt,
     encryption::{MAC_LENGTH, default_decrypt},
     ms_ddpk_to_dpks, ms_dpks_to_ddpk,
@@ -292,10 +292,6 @@ pub enum SingleSigValidationError {
     ScriptTypeMismatch,
     #[error("Fingerprints don't match")]
     MasterFingerprintMismatch,
-    #[error("Output descriptors are different")]
-    OutputDescriptorMismatch,
-    #[error("Networks don't match")]
-    NetworkMismatch,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -667,6 +663,24 @@ pub struct SinglesigJsonWalletDescriptionV0 {
     pub script_type: String,
 }
 
+fn same_descriptor(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (Descriptor::<DescriptorPublicKey>::from_str(a), Descriptor::from_str(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let a = a.strip_prefix("m/").unwrap_or(a);
+    let b = b.strip_prefix("m/").unwrap_or(b);
+    a == b
+        || matches!(
+            (DerivationPath::from_str(a), DerivationPath::from_str(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 impl SinglesigJsonWalletDescriptionV0 {
     pub fn from_wallet_description(
         w: &SingleSigWalletDescriptionV0,
@@ -719,18 +733,6 @@ impl SinglesigJsonWalletDescriptionV0 {
         let source = source.expose_secret();
         let w = Self::from_wallet_description(w, secp)?;
         let generated = w.expose_secret();
-        // Older versions wrote derivation paths with an m/ prefix, both conventions are fine
-        let same_path = |a: &str, b: &str| {
-            a.strip_prefix("m/").unwrap_or(a) == b.strip_prefix("m/").unwrap_or(b)
-        };
-        // Compared as parsed values so notation differences (like ' and h) don't matter
-        let same_descriptor = |a: &str, b: &str| {
-            a == b
-                || matches!(
-                    (Descriptor::<DescriptorPublicKey>::from_str(a), Descriptor::from_str(b)),
-                    (Ok(a), Ok(b)) if a == b
-                )
-        };
         // Destructured so a new field can't be left unchecked
         let SinglesigJsonWalletDescriptionV0 {
             version,
@@ -769,7 +771,6 @@ impl SinglesigJsonWalletDescriptionV0 {
             (*version == source.version, VersionMismatch),
             (*sigtype == source.sigtype, SigTypeMismatch),
             (*script_type == source.script_type, ScriptTypeMismatch),
-            (*network == source.network, NetworkMismatch),
             (
                 same_path(singlesig_derivation_path, &source.singlesig_derivation_path),
                 DerivationPathMismatch,
@@ -778,25 +779,26 @@ impl SinglesigJsonWalletDescriptionV0 {
                 same_path(multisig_derivation_path, &source.multisig_derivation_path),
                 DerivationPathMismatch,
             ),
-            (
-                same_descriptor(
-                    singlesig_receiving_output_descriptor,
-                    &source.singlesig_receiving_output_descriptor,
-                ),
-                OutputDescriptorMismatch,
-            ),
-            (
-                same_descriptor(
-                    singlesig_change_output_descriptor,
-                    &source.singlesig_change_output_descriptor,
-                ),
-                OutputDescriptorMismatch,
-            ),
         ];
-        Ok(match checks.into_iter().find(|(same, _)| !same) {
-            Some((_, error)) => Err(error),
-            None => Ok(()),
-        })
+        if let Some((_, error)) = checks.into_iter().find(|(same, _)| !same) {
+            return Ok(Err(error));
+        }
+        ensure!(*network == source.network, "Networks don't match");
+        ensure!(
+            same_descriptor(
+                singlesig_receiving_output_descriptor,
+                &source.singlesig_receiving_output_descriptor
+            ),
+            "Receiving output descriptors don't match"
+        );
+        ensure!(
+            same_descriptor(
+                singlesig_change_output_descriptor,
+                &source.singlesig_change_output_descriptor
+            ),
+            "Change output descriptors don't match"
+        );
+        Ok(Ok(()))
     }
 
     pub fn deserialize(data: BufReader<impl Read>) -> anyhow::Result<Secret<Self>> {
@@ -810,23 +812,22 @@ impl SinglesigJsonWalletDescriptionV0 {
     }
 
     pub fn to_vec(&self) -> anyhow::Result<SecretBox<Vec<u8>>> {
-        Ok(SecretBox::from(Box::new(
-            serde_json::to_vec(self).context("failure serializing json")?,
-        )))
+        let mut writer = SecretWriter::new(usize::MAX);
+        serde_json::to_writer(&mut writer, self).context("failure serializing json")?;
+        Ok(writer.into_secret())
     }
 
     pub fn to_vec_pretty(&self) -> anyhow::Result<SecretBox<Vec<u8>>> {
-        Ok(SecretBox::from(Box::new(
-            serde_json::to_vec_pretty(self).context("failure serializing json")?,
-        )))
+        let mut writer = SecretWriter::new(usize::MAX);
+        serde_json::to_writer_pretty(&mut writer, self).context("failure serializing json")?;
+        Ok(writer.into_secret())
     }
 
     pub fn to_string_pretty(&self) -> anyhow::Result<SecretString> {
-        Ok(SecretString::new(
-            serde_json::to_string_pretty(self)
-                .context("failure serializing json")?
-                .into(),
-        ))
+        let json = self.to_vec_pretty()?;
+        Ok(SecretString::from(std::str::from_utf8(
+            json.expose_secret(),
+        )?))
     }
 }
 
@@ -845,11 +846,15 @@ impl SingleSigCompactWalletDescriptionV0 {
         SecretBox::from(Box::new(entropy))
     }
 
-    pub fn deserialize(mut data: BufReader<impl Read>) -> anyhow::Result<Self> {
-        // Room for the longest entropy, so a valid wallet never reallocates the buffer
-        let mut entropy = Zeroizing::new(Vec::with_capacity(33));
-        data.read_to_end(&mut entropy)?;
-        let mnemonic = Mnemonic::from_entropy(&entropy)?;
+    pub fn deserialize(data: BufReader<impl Read>) -> anyhow::Result<Self> {
+        let mut entropy = Zeroizing::new(Vec::with_capacity(MAX_SEED_ENTROPY_BYTES + 2));
+        data.take((MAX_SEED_ENTROPY_BYTES + 1) as u64)
+            .read_to_end(&mut entropy)?;
+        Self::from_entropy(&entropy)
+    }
+
+    fn from_entropy(entropy: &[u8]) -> anyhow::Result<Self> {
+        let mnemonic = Mnemonic::from_entropy(entropy)?;
         Ok(Self {
             mnemonic: Arc::new(Secret::from(Box::new(mnemonic))),
         })
@@ -1122,6 +1127,12 @@ impl MultiSigCompactWalletDescriptionV0 {
         receiving_descriptor: HashSet<DescriptorPublicKey>,
         change_descriptor: HashSet<DescriptorPublicKey>,
     ) -> anyhow::Result<Self> {
+        let configuration = MultisigType::new(configuration.required, configuration.total)?;
+        let total = usize::try_from(configuration.total)?;
+        ensure!(
+            receiving_descriptor.len() == total && change_descriptor.len() == total,
+            "Expected {total} distinct keys in each descriptor"
+        );
         Ok(Self {
             configuration,
             receiving_descriptors: receiving_descriptor,
@@ -1135,10 +1146,6 @@ impl MultiSigCompactWalletDescriptionV0 {
         VarInt::from(self.configuration.total).serialize(&mut w)?;
         VarInt(2).serialize(&mut w)?; // two descriptors coming
         for descriptor_set in [&self.receiving_descriptors, &self.change_descriptors] {
-            assert_eq!(
-                descriptor_set.len(),
-                usize::try_from(self.configuration.total)?
-            );
             for d in descriptor_set {
                 crate::encoding::wallet::serialize_descriptor_pk(d, &mut w)?;
             }
@@ -1175,11 +1182,7 @@ impl MultiSigCompactWalletDescriptionV0 {
             .context("error decoding receiving descriptor from multisig")?;
         let change_descriptors = get_descriptors(total, &mut data)
             .context("error decoding change descriptor from multisig")?;
-        Ok(Self {
-            configuration,
-            receiving_descriptors,
-            change_descriptors,
-        })
+        Self::new(configuration, receiving_descriptors, change_descriptors)
     }
 
     pub fn to_description(
@@ -1278,9 +1281,13 @@ impl MultisigJsonWalletDescriptionV0 {
         let source = source.expose_secret();
         let w = Self::from_wallet_description(w, secp)?;
         let generated = w.expose_secret();
-        if generated.receiving_output_descriptor != source.receiving_output_descriptor
-            || generated.change_output_descriptor != source.change_output_descriptor
-        {
+        if !same_descriptor(
+            &generated.receiving_output_descriptor,
+            &source.receiving_output_descriptor,
+        ) || !same_descriptor(
+            &generated.change_output_descriptor,
+            &source.change_output_descriptor,
+        ) {
             Ok(Err(MultiSigValidationError::OutputDescriptorMismatch))
         } else if generated.version != source.version {
             Ok(Err(MultiSigValidationError::VersionMismatch))
@@ -1420,14 +1427,29 @@ impl WordCount {
     }
 }
 
-/// Boxed and wiped on drop, so no copy of the entropy is left on the stack
+const MAX_SEED_ENTROPY_BYTES: usize = (MAX_NB_WORDS / 3) * 4;
+
 pub fn generate_entropy_for_seeds<Rng: CryptoRng + RngCore>(
     entropy_bytes: usize,
     rng: &mut Rng,
-) -> Result<Secret<[u8; (MAX_NB_WORDS / 3) * 4]>, anyhow::Error> {
-    let mut entropy = Secret::from(Box::new([0u8; (MAX_NB_WORDS / 3) * 4]));
-    rng.fill_bytes(&mut entropy.expose_secret_mut()[0..entropy_bytes]);
+) -> anyhow::Result<[u8; MAX_SEED_ENTROPY_BYTES]> {
+    let mut entropy = [0; MAX_SEED_ENTROPY_BYTES];
+    fill_seed_entropy(entropy_bytes, rng, &mut entropy)?;
     Ok(entropy)
+}
+
+/// Fills the caller's entropy buffer in place. Use a zeroizing buffer for seed material.
+pub fn fill_seed_entropy(
+    entropy_bytes: usize,
+    rng: &mut impl CryptoRng,
+    entropy: &mut [u8; MAX_SEED_ENTROPY_BYTES],
+) -> anyhow::Result<()> {
+    let bytes = entropy
+        .get_mut(..entropy_bytes)
+        .context("Invalid seed entropy length")?;
+    rng.fill_bytes(bytes);
+    entropy[entropy_bytes..].fill(0);
+    Ok(())
 }
 
 pub fn calculate_seed_entropy_bytes(word_count: WordCount) -> usize {
@@ -1440,7 +1462,10 @@ pub fn generate_seeds_from_entropy(
     entropy: &[u8; (MAX_NB_WORDS / 3) * 4],
     language: bip39::Language,
 ) -> anyhow::Result<Secret<bip39::Mnemonic>> {
-    let mnemonic = bip39::Mnemonic::from_entropy_in(language, &entropy[0..entropy_bytes])?;
+    let bytes = entropy
+        .get(..entropy_bytes)
+        .context("Invalid seed entropy length")?;
+    let mnemonic = bip39::Mnemonic::from_entropy_in(language, bytes)?;
     Ok(Secret::from(Box::new(mnemonic)))
 }
 
@@ -1450,8 +1475,9 @@ pub fn generate_seeds<Rng: CryptoRng + RngCore>(
     language: bip39::Language,
 ) -> anyhow::Result<Secret<bip39::Mnemonic>> {
     let entropy_bytes = calculate_seed_entropy_bytes(word_count);
-    let entropy = generate_entropy_for_seeds(entropy_bytes, rng)?;
-    generate_seeds_from_entropy(entropy_bytes, entropy.expose_secret(), language)
+    let mut entropy = Zeroizing::new([0; MAX_SEED_ENTROPY_BYTES]);
+    fill_seed_entropy(entropy_bytes, rng, &mut entropy)?;
+    generate_seeds_from_entropy(entropy_bytes, &entropy, language)
 }
 
 fn get_root_key(
@@ -1572,11 +1598,13 @@ fn from_compact_wallet(
     header: &DecodedHeaderV0,
     ciphertext: &[u8],
 ) -> anyhow::Result<SingleSigCompactWalletDescriptionV0> {
-    let ciphertext = default_decrypt(&header.key, &header.nonce, ciphertext)
+    ensure!(
+        ciphertext.len() <= MAX_SEED_ENTROPY_BYTES + MAC_LENGTH,
+        "Compact singlesig wallet contains too much entropy"
+    );
+    let entropy = default_decrypt(&header.key, &header.nonce, ciphertext)
         .context("failure decrypting data")?;
-    let reader = BufReader::new(ciphertext.expose_secret().as_slice());
-    let compact = SingleSigCompactWalletDescriptionV0::deserialize(reader)?;
-    Ok(compact)
+    SingleSigCompactWalletDescriptionV0::from_entropy(entropy.expose_secret())
 }
 
 // TODO: perhaps the best would be to return the wallet description here
@@ -1801,12 +1829,13 @@ mod tests {
         let check = |change: fn(&mut Json)| -> anyhow::Result<bool> {
             let mut json = Json::from_wallet_description(&w, &secp)?;
             change(json.expose_secret_mut());
-            Ok(Json::validate_same(&json, &w, &secp)?.is_ok())
+            Ok(matches!(Json::validate_same(&json, &w, &secp), Ok(Ok(()))))
         };
         // Accepted: the m/ prefix of older files and another hardened notation
         assert!(check(|j| {
             j.singlesig_derivation_path.insert_str(0, "m/");
-            j.multisig_derivation_path.insert_str(0, "m/");
+            j.multisig_derivation_path =
+                format!("m/{}", j.multisig_derivation_path.replace('\'', "h"));
             let d = &j.singlesig_change_output_descriptor;
             j.singlesig_change_output_descriptor = d.split('#').next().unwrap().replace('\'', "h");
         })?);
@@ -1820,7 +1849,7 @@ mod tests {
             |j| {
                 // The m/ prefix must not hide another mismatch
                 j.singlesig_derivation_path.insert_str(0, "m/");
-                j.version += 1;
+                j.multisig_derivation_path.push_str("/0");
             },
         ];
         for change in changes {
@@ -1863,6 +1892,14 @@ mod tests {
         )?;
         assert!(w.derive_receiving_addresses(u32::MAX, 2, &secp).is_err());
         let descriptor = w.receiving_multisig_public_descriptor();
+        assert!(
+            MultiSigCompactWalletDescriptionV0::new(
+                MultisigType::new(1, 2)?,
+                [descriptor.clone()].into(),
+                [descriptor.clone()].into()
+            )
+            .is_err()
+        );
         let m = MultiSigCompactWalletDescriptionV0::new(
             MultisigType::new(1, 1)?,
             [descriptor.clone()].into(),
@@ -1875,6 +1912,47 @@ mod tests {
         assert!(
             MultiSigCompactWalletDescriptionV0::deserialize(BufReader::new(&data[..])).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_multisig_reads_long_origins() -> anyhow::Result<()> {
+        use miniscript::descriptor::{DescriptorXKey, Wildcard};
+        let secp = get_secp(&mut rand::rng());
+        let network = Network::Testnet;
+        let path: DerivationPath = vec![ChildNumber::from_hardened_idx(123_456)?; 1025].into();
+        let mut receiving = HashSet::new();
+        let mut change = HashSet::new();
+        for i in 0..15 {
+            let key = bitcoin::bip32::Xpriv::new_master(network, &[i; 32])?;
+            let xkey = bitcoin::bip32::Xpub::from_priv(&secp, &key);
+            let descriptor = |branch| {
+                Ok::<_, anyhow::Error>(DescriptorPublicKey::XPub(DescriptorXKey {
+                    origin: Some((xkey.fingerprint(), path.clone())),
+                    xkey,
+                    derivation_path: vec![ChildNumber::from_normal_idx(branch)?].into(),
+                    wildcard: Wildcard::Unhardened,
+                }))
+            };
+            receiving.insert(descriptor(0)?);
+            change.insert(descriptor(1)?);
+        }
+        let configuration = MultisigType::new(15, 15)?;
+        let compact = MultiSigCompactWalletDescriptionV0::new(configuration, receiving, change)?;
+        let encoded = compact.serialize()?;
+        let compressed = crate::compression::compress(&encoded)?;
+        let decoded = uncompress(compressed.expose_secret())?;
+        let decoded =
+            MultiSigCompactWalletDescriptionV0::deserialize(BufReader::new(&decoded[..]))?;
+        let wallet = decoded
+            .clone()
+            .to_description(vec![], network, ScriptType::SegwitNative)?;
+        let expected = compact.to_description(vec![], network, ScriptType::SegwitNative)?;
+        assert_eq!(
+            wallet.first_receiving_address(&secp)?.address,
+            expected.first_receiving_address(&secp)?.address
+        );
+        assert_eq!(wallet.change_descriptor, expected.change_descriptor);
         Ok(())
     }
 

@@ -24,6 +24,7 @@ use bitcoin::NetworkKind;
 use bitcoin::base58::{self};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Magical version bytes for xpub: bitcoin mainnet public key for P2PKH or P2SH
 pub const VERSION_MAGIC_XPUB: [u8; 4] = [0x04, 0x88, 0xB2, 0x1E];
@@ -332,7 +333,7 @@ impl KeyVersion {
     /// Constructs [`KeyVersion`] from a Base58-encoded extended key string.
     #[inline]
     pub fn from_xkey_str(key: &str) -> Result<KeyVersion, anyhow::Error> {
-        let xkey = base58::decode(key)?;
+        let xkey = Zeroizing::new(base58::decode(key)?);
         Ok(KeyVersion::from_bytes(version_prefix(&xkey)?))
     }
 
@@ -665,7 +666,7 @@ impl FromSlip132 for Xpub {
 
 impl FromSlip132 for Xpriv {
     fn from_slip132_str(s: &str) -> Result<Self, anyhow::Error> {
-        let mut data = base58::decode_check(s)?;
+        let mut data = Zeroizing::new(base58::decode_check(s)?);
 
         let slice = match version_prefix(&data)? {
             VERSION_MAGIC_XPRV
@@ -709,9 +710,9 @@ impl ToSlip132 for Xpub {
 impl ToSlip132 for Xpriv {
     fn to_slip132_string(&self, key_application: KeyApplication, network: NetworkKind) -> String {
         let key_version = DefaultResolver::resolve(network, key_application, true);
-        let mut xpriv = self.encode();
+        let mut xpriv = Zeroizing::new(self.encode());
         xpriv[0..4].copy_from_slice(key_version.as_slice());
-        base58::encode_check(&xpriv)
+        base58::encode_check(xpriv.as_slice())
     }
 }
 
