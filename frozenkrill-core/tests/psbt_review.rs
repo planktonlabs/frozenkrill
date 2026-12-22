@@ -587,3 +587,6 @@ fn v2_rejects_malformed_maps() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[path = "psbt_review/oracle.rs"]
+mod oracle;

@@ -1,5 +1,5 @@
 import Lean
-import Frozenkrill.V2
+import Frozenkrill.Oracle
 
 open Lean in
 run_cmd do
