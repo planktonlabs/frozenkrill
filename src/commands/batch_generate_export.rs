@@ -193,14 +193,11 @@ pub(super) fn core_batch_generate_export(
         "Derived keys",
         "Generating...",
     ));
-    let derived_keys = salts
-        .par_iter()
-        .map(|salt| {
-            let key = default_derive_key(&password, keyfiles, salt, difficulty);
-            pb.inc(1);
-            key
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let derived_keys = par_map_bounded(difficulty.max_parallel_derivations(), &salts, |salt| {
+        let key = default_derive_key(&password, keyfiles, salt, difficulty);
+        pb.inc(1);
+        key
+    })?;
     pb.finish_using_style();
     let pb = Arc::new(get_prefixed_progress_bar(
         wallets_quantity,
@@ -265,15 +262,12 @@ pub(super) fn core_batch_generate_export(
         "Derived keys",
         "Double-checking...",
     ));
-    let derived_keys: anyhow::Result<Vec<_>> = read_wallets
-        .par_iter()
-        .map(|w| {
+    let derived_keys =
+        par_map_bounded(difficulty.max_parallel_derivations(), &read_wallets, |w| {
             let key = default_derive_key(&password, keyfiles, &w.salt, difficulty);
             pb.inc(1);
             key
-        })
-        .collect();
-    let derived_keys = derived_keys?;
+        })?;
     pb.finish_using_style();
     let pb = Arc::new(get_prefixed_progress_bar(
         wallets_quantity,
@@ -383,6 +377,18 @@ pub(super) fn core_batch_generate_export(
     Ok(())
 }
 
+/// Like `par_iter().map(f).collect()`, in order, but on its own pool of `threads` threads so
+/// memory-hungry work doesn't run once per core
+fn par_map_bounded<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    f: impl Fn(&T) -> anyhow::Result<R> + Sync + Send,
+) -> anyhow::Result<Vec<R>> {
+    use frozenkrill_core::rayon::{ThreadPoolBuilder, prelude::*};
+    let pool = ThreadPoolBuilder::new().num_threads(threads).build()?;
+    pool.install(|| items.par_iter().map(f).collect())
+}
+
 fn inform_custom_generate_params_batch(args: &CoreBatchGenerateExportArgs) {
     inform_custom_generate_params(args.keyfiles, args.difficulty, args.enable_duress_wallet);
 }
@@ -437,4 +443,32 @@ pub(crate) fn batch_generate_export(
             .to_encrypted_wallet_version(network, script_type)?,
     };
     core_batch_generate_export(theme, term, secp, rng, ic, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use frozenkrill_core::key_derivation::DIFFICULTY_LEVELS;
+
+    use super::*;
+
+    #[test]
+    fn test_par_map_bounded() -> anyhow::Result<()> {
+        assert_eq!(
+            DIFFICULTY_LEVELS.map(|d| d.max_parallel_derivations()),
+            [2, 2, 1, 1]
+        );
+        let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..32).collect();
+        let doubled = par_map_bounded(2, &items, |i| {
+            peak.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            running.fetch_sub(1, SeqCst);
+            Ok(i * 2)
+        })?;
+        assert_eq!(doubled, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert!(peak.into_inner() <= 2);
+        Ok(())
+    }
 }

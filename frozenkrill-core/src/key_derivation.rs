@@ -87,6 +87,16 @@ impl KeyDerivationDifficulty {
         }
     }
 
+    /// How many derivations batch work runs at once. Each one holds its whole memory limit, so
+    /// this keeps them to about 1 GiB together: 2 up to normal difficulty, 1 above.
+    pub const fn max_parallel_derivations(&self) -> usize {
+        if self.argon2_difficulty_params().mem_limit_kbytes <= 512 * 1024 {
+            2
+        } else {
+            1
+        }
+    }
+
     pub const fn estimate_time(&self) -> &str {
         match self {
             KeyDerivationDifficulty::Easy => "min 2-4s",
