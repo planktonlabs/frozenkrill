@@ -128,6 +128,11 @@ fn master_origins_sign_once_per_input_and_count_only_additions() -> anyhow::Resu
 
 // Convert the test's v0 PSBT while leaving its shared key-value records intact.
 fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
+    v2_with(psbt, Some(flags))
+}
+
+/// Like `v2_for`, optionally without the modifiable flags.
+fn v2_with(psbt: &Psbt, flags: Option<u8>) -> anyhow::Result<Vec<u8>> {
     let mut bytes = b"psbt\xff".to_vec();
     let field = |bytes: &mut Vec<u8>, key, value: Vec<u8>| {
         bytes.extend([1, key]);
@@ -139,7 +144,9 @@ fn v2_for(psbt: &Psbt, flags: u8) -> anyhow::Result<Vec<u8>> {
     field(&mut bytes, 0x03, serialize(&tx.lock_time));
     field(&mut bytes, 0x04, serialize(&VarInt::from(tx.input.len())));
     field(&mut bytes, 0x05, serialize(&VarInt::from(tx.output.len())));
-    field(&mut bytes, 0x06, vec![flags]);
+    if let Some(flags) = flags {
+        field(&mut bytes, 0x06, vec![flags]);
+    }
 
     let v0 = psbt.serialize();
     let mut original = &v0[5..];
@@ -624,5 +631,7 @@ fn v2_rejects_malformed_maps() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[path = "psbt_review/fuzz.rs"]
+mod fuzz;
 #[path = "psbt_review/oracle.rs"]
 mod oracle;
