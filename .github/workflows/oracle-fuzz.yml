@@ -1,0 +1,56 @@
+name: Oracle fuzz
+
+# Not a required check. Builds the Lean proofs and oracle, checks the generated fixtures, and
+# fuzzes the signing guard against the oracle for five minutes. See docs/proofs.md.
+on:
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.100.1"
+  GNU_TARGET: x86_64-unknown-linux-gnu
+  CARGO_CACHE_VERSION: v1
+
+jobs:
+  oracle-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@7ac1ec25491415c381d9b62f0657c7a028df52a7 # v24
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: frozenkrill-ci-fuzz-${{ env.CARGO_CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.GNU_TARGET }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+      # Lean 4.35.0 from the flake's pinned nixpkgs; the build includes the axiom audit.
+      - name: Build the proofs and the oracle
+        run: nix shell --inputs-from . nixpkgs#lean4 -c sh -c 'cd proofs && lake build'
+      - name: Check the oracle fixtures
+        run: |
+          nix shell --inputs-from . nixpkgs#lean4 -c proofs/regenerate.sh
+          git diff --exit-code -- frozenkrill-core/tests/data
+      - name: Fuzz the signing guard against the oracle
+        env:
+          FROZENKRILL_FUZZ_SECONDS: "300"
+        run: |
+          export FROZENKRILL_ORACLE="$PWD/proofs/.lake/build/bin/frozenkrill_oracle"
+          rustup run "$RUST_VERSION" cargo test --locked --target "$GNU_TARGET" --release -p frozenkrill-core --test psbt_review -- --ignored oracle_fuzz --nocapture
