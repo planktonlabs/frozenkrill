@@ -136,6 +136,7 @@ See [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT) for details.
 
 - Command-line walkthroughs for generation, signing, multisig, seed recovery and duress wallets. [Usage](./docs/usage.md)
 - Sign a PSBT with a public example wallet and compare the result. [Example files](./docs/examples/README.md)
+- Signing guarantees, limits and reproducible checks. [Proofs](./docs/proofs.md)
 - Using frozenkrill safely. [Security](./docs/security.md)
 - Choosing and using keyfiles. [Keyfiles](./docs/keyfiles.md)
 - Duress and decoy wallets. [Duress](./docs/duress.md)
