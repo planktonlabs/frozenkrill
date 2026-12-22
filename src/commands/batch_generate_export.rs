@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -46,6 +47,23 @@ use crate::{
 use super::generate::{generate_check_keyfiles, inform_custom_generate_params};
 
 type Secret<T> = SecretBox<T>;
+
+/// A boxed secret, wiped on drop, that a `HashSet` can deduplicate
+struct UniqueSecret<const N: usize>(Secret<[u8; N]>);
+
+impl<const N: usize> PartialEq for UniqueSecret<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.expose_secret() == other.0.expose_secret()
+    }
+}
+
+impl<const N: usize> Eq for UniqueSecret<N> {}
+
+impl<const N: usize> Hash for UniqueSecret<N> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.expose_secret().hash(state)
+    }
+}
 
 pub(super) struct CoreBatchGenerateExportArgs<'a> {
     pub(super) password: Option<Arc<SecretString>>,
@@ -146,15 +164,11 @@ pub(super) fn core_batch_generate_export(
     let pb = get_prefixed_progress_bar(wallets_quantity, "Header keys", "Generating...");
     let mut header_keys = HashSet::with_capacity(wallets_quantity);
     while header_keys.len() < wallets_quantity {
-        let mut header_key = [0u8; KEY_SIZE];
-        rng.fill_bytes(&mut header_key);
-        header_keys.insert(header_key);
+        let header_key = Secret::init_with_mut(|k: &mut [u8; KEY_SIZE]| rng.fill_bytes(k));
+        header_keys.insert(UniqueSecret(header_key));
         pb.set_position(header_keys.len().try_into()?);
     }
-    let header_keys: Vec<_> = header_keys
-        .into_iter()
-        .map(|k| Secret::from(Box::new(k)))
-        .collect();
+    let header_keys: Vec<_> = header_keys.into_iter().map(|k| k.0).collect();
     pb.finish_using_style();
     let pb = get_prefixed_progress_bar(wallets_quantity, "Paddings", "Generating...");
     let paddings = (0..wallets_quantity)
@@ -171,7 +185,7 @@ pub(super) fn core_batch_generate_export(
     while seeds_entropy.len() < wallets_quantity {
         match generate_entropy_for_seeds(entropy_bytes, rng) {
             Ok(seed_entropy) => {
-                seeds_entropy.insert(seed_entropy);
+                seeds_entropy.insert(UniqueSecret(seed_entropy));
             }
             Err(e) => {
                 log::warn!(
@@ -184,7 +198,9 @@ pub(super) fn core_batch_generate_export(
     }
     let seeds = seeds_entropy
         .par_iter()
-        .map(|entropy| generate_seeds_from_entropy(entropy_bytes, entropy, ENGLISH))
+        .map(|entropy| {
+            generate_seeds_from_entropy(entropy_bytes, entropy.0.expose_secret(), ENGLISH)
+        })
         .collect::<anyhow::Result<Vec<_>>>()
         .context("failure generating seeds from entropy")?;
     pb.finish_using_style();

@@ -22,7 +22,7 @@ use regex::Regex;
 use secrecy::{CloneableSecret, ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 type Secret<T> = SecretBox<T>;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     MultisigInputs,
@@ -846,7 +846,8 @@ impl SingleSigCompactWalletDescriptionV0 {
     }
 
     pub fn deserialize(mut data: BufReader<impl Read>) -> anyhow::Result<Self> {
-        let mut entropy = Vec::with_capacity(32);
+        // Room for the longest entropy, so a valid wallet never reallocates the buffer
+        let mut entropy = Zeroizing::new(Vec::with_capacity(33));
         data.read_to_end(&mut entropy)?;
         let mnemonic = Mnemonic::from_entropy(&entropy)?;
         Ok(Self {
@@ -1419,12 +1420,13 @@ impl WordCount {
     }
 }
 
+/// Boxed and wiped on drop, so no copy of the entropy is left on the stack
 pub fn generate_entropy_for_seeds<Rng: CryptoRng + RngCore>(
     entropy_bytes: usize,
     rng: &mut Rng,
-) -> Result<[u8; (MAX_NB_WORDS / 3) * 4], anyhow::Error> {
-    let mut entropy = [0u8; (MAX_NB_WORDS / 3) * 4];
-    rng.fill_bytes(&mut entropy[0..entropy_bytes]);
+) -> Result<Secret<[u8; (MAX_NB_WORDS / 3) * 4]>, anyhow::Error> {
+    let mut entropy = Secret::from(Box::new([0u8; (MAX_NB_WORDS / 3) * 4]));
+    rng.fill_bytes(&mut entropy.expose_secret_mut()[0..entropy_bytes]);
     Ok(entropy)
 }
 
@@ -1449,7 +1451,7 @@ pub fn generate_seeds<Rng: CryptoRng + RngCore>(
 ) -> anyhow::Result<Secret<bip39::Mnemonic>> {
     let entropy_bytes = calculate_seed_entropy_bytes(word_count);
     let entropy = generate_entropy_for_seeds(entropy_bytes, rng)?;
-    generate_seeds_from_entropy(entropy_bytes, &entropy, language)
+    generate_seeds_from_entropy(entropy_bytes, entropy.expose_secret(), language)
 }
 
 fn get_root_key(
