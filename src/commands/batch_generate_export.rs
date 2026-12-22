@@ -304,8 +304,7 @@ pub(super) fn core_batch_generate_export(
             if let Ok(d) = &decrypted {
                 // Sanity check
                 SinglesigJsonWalletDescriptionV0::validate_same(w, d, secp)?
-                    .context("failure checking generated wallet")
-                    .expect("to not be a bug");
+                    .context("failure checking generated wallet")?;
             }
             pb.inc(1);
             decrypted

@@ -16,7 +16,6 @@ use bitcoin::{
     psbt::Psbt,
 };
 use itertools::Itertools;
-use log::debug;
 use miniscript::{Descriptor, DescriptorPublicKey};
 use rand_core::{CryptoRng, RngCore};
 use regex::Regex;
@@ -293,6 +292,10 @@ pub enum SingleSigValidationError {
     ScriptTypeMismatch,
     #[error("Fingerprints don't match")]
     MasterFingerprintMismatch,
+    #[error("Output descriptors are different")]
+    OutputDescriptorMismatch,
+    #[error("Networks don't match")]
+    NetworkMismatch,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -706,46 +709,88 @@ impl SinglesigJsonWalletDescriptionV0 {
         w: &SingleSigWalletDescriptionV0,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Result<(), SingleSigValidationError>> {
+        use SingleSigValidationError::*;
         let source = source.expose_secret();
         let w = Self::from_wallet_description(w, secp)?;
         let generated = w.expose_secret();
-        if generated != source {
-            if generated.seed_phrase != source.seed_phrase {
-                Ok(Err(SingleSigValidationError::SeedMismatch))
-            } else if generated.singlesig_xpriv != source.singlesig_xpriv {
-                Ok(Err(SingleSigValidationError::PrivateKeyMismatch))
-            } else if generated.singlesig_xpub != source.singlesig_xpub {
-                Ok(Err(SingleSigValidationError::PublicKeyMismatch))
-            } else if generated.master_fingerprint != source.master_fingerprint {
-                Ok(Err(SingleSigValidationError::MasterFingerprintMismatch))
-            } else if generated.singlesig_first_address != source.singlesig_first_address {
-                Ok(Err(SingleSigValidationError::FirstAddressMismatch))
-            } else if generated.version != source.version {
-                Ok(Err(SingleSigValidationError::VersionMismatch))
-            } else if generated.sigtype != source.sigtype {
-                Ok(Err(SingleSigValidationError::SigTypeMismatch))
-            } else if generated.script_type != source.script_type {
-                Ok(Err(SingleSigValidationError::ScriptTypeMismatch))
-            } else if generated.singlesig_derivation_path != source.singlesig_derivation_path {
-                if generated.singlesig_derivation_path.replace("m/", "")
-                    != source.singlesig_derivation_path.replace("m/", "")
-                {
-                    Ok(Err(SingleSigValidationError::DerivationPathMismatch))
-                } else {
-                    debug!(
-                        "Derivation paths are using different conventions for the m/ prefix, but that's ok: {} and {}",
-                        generated.singlesig_derivation_path, source.singlesig_derivation_path
-                    );
-                    Ok(Ok(()))
-                }
-            } else {
-                unreachable!(
-                    "Generated wallet is different from source but every field is the same!?"
+        // Older versions wrote derivation paths with an m/ prefix, both conventions are fine
+        let same_path = |a: &str, b: &str| {
+            a.strip_prefix("m/").unwrap_or(a) == b.strip_prefix("m/").unwrap_or(b)
+        };
+        // Compared as parsed values so notation differences (like ' and h) don't matter
+        let same_descriptor = |a: &str, b: &str| {
+            a == b
+                || matches!(
+                    (Descriptor::<DescriptorPublicKey>::from_str(a), Descriptor::from_str(b)),
+                    (Ok(a), Ok(b)) if a == b
                 )
-            }
-        } else {
-            Ok(Ok(()))
-        }
+        };
+        // Destructured so a new field can't be left unchecked
+        let SinglesigJsonWalletDescriptionV0 {
+            version,
+            sigtype,
+            seed_phrase,
+            master_fingerprint,
+            singlesig_xpriv,
+            singlesig_xpub,
+            singlesig_derivation_path,
+            multisig_xpriv,
+            multisig_xpub,
+            multisig_derivation_path,
+            singlesig_first_address,
+            singlesig_receiving_output_descriptor,
+            singlesig_change_output_descriptor,
+            network,
+            script_type,
+        } = generated;
+        let checks = [
+            (*seed_phrase == source.seed_phrase, SeedMismatch),
+            (
+                *singlesig_xpriv == source.singlesig_xpriv,
+                PrivateKeyMismatch,
+            ),
+            (*multisig_xpriv == source.multisig_xpriv, PrivateKeyMismatch),
+            (*singlesig_xpub == source.singlesig_xpub, PublicKeyMismatch),
+            (*multisig_xpub == source.multisig_xpub, PublicKeyMismatch),
+            (
+                *master_fingerprint == source.master_fingerprint,
+                MasterFingerprintMismatch,
+            ),
+            (
+                *singlesig_first_address == source.singlesig_first_address,
+                FirstAddressMismatch,
+            ),
+            (*version == source.version, VersionMismatch),
+            (*sigtype == source.sigtype, SigTypeMismatch),
+            (*script_type == source.script_type, ScriptTypeMismatch),
+            (*network == source.network, NetworkMismatch),
+            (
+                same_path(singlesig_derivation_path, &source.singlesig_derivation_path),
+                DerivationPathMismatch,
+            ),
+            (
+                same_path(multisig_derivation_path, &source.multisig_derivation_path),
+                DerivationPathMismatch,
+            ),
+            (
+                same_descriptor(
+                    singlesig_receiving_output_descriptor,
+                    &source.singlesig_receiving_output_descriptor,
+                ),
+                OutputDescriptorMismatch,
+            ),
+            (
+                same_descriptor(
+                    singlesig_change_output_descriptor,
+                    &source.singlesig_change_output_descriptor,
+                ),
+                OutputDescriptorMismatch,
+            ),
+        ];
+        Ok(match checks.into_iter().find(|(same, _)| !same) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        })
     }
 
     pub fn deserialize(data: BufReader<impl Read>) -> anyhow::Result<Secret<Self>> {
@@ -1224,7 +1269,9 @@ impl MultisigJsonWalletDescriptionV0 {
         let source = source.expose_secret();
         let w = Self::from_wallet_description(w, secp)?;
         let generated = w.expose_secret();
-        if generated.receiving_output_descriptor != source.receiving_output_descriptor {
+        if generated.receiving_output_descriptor != source.receiving_output_descriptor
+            || generated.change_output_descriptor != source.change_output_descriptor
+        {
             Ok(Err(MultiSigValidationError::OutputDescriptorMismatch))
         } else if generated.version != source.version {
             Ok(Err(MultiSigValidationError::VersionMismatch))
@@ -1726,6 +1773,70 @@ mod tests {
         assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 2);
         let sigs = &psbt.inputs[0].partial_sigs;
         assert!(sigs.contains_key(&single_child) && sigs.contains_key(&multi_child));
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_same_checks_every_field() -> anyhow::Result<()> {
+        type Json = SinglesigJsonWalletDescriptionV0;
+        let secp = get_secp(&mut rand::rng());
+        let mnemonic = Mnemonic::from_entropy(&[0; 16])?;
+        let w = SingleSigWalletDescriptionV0::generate(
+            Arc::new(Secret::from(Box::new(mnemonic))),
+            &None,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+            &secp,
+        )?;
+        let check = |change: fn(&mut Json)| -> anyhow::Result<bool> {
+            let mut json = Json::from_wallet_description(&w, &secp)?;
+            change(json.expose_secret_mut());
+            Ok(Json::validate_same(&json, &w, &secp)?.is_ok())
+        };
+        // Accepted: the m/ prefix of older files and another hardened notation
+        assert!(check(|j| {
+            j.singlesig_derivation_path.insert_str(0, "m/");
+            j.multisig_derivation_path.insert_str(0, "m/");
+            let d = &j.singlesig_change_output_descriptor;
+            j.singlesig_change_output_descriptor = d.split('#').next().unwrap().replace('\'', "h");
+        })?);
+        let changes: [fn(&mut Json); 7] = [
+            |j| j.multisig_xpriv.push('x'),
+            |j| j.multisig_xpub.push('x'),
+            |j| j.multisig_derivation_path.push_str("/0"),
+            |j| j.singlesig_receiving_output_descriptor.push('x'),
+            |j| j.singlesig_change_output_descriptor.push('x'),
+            |j| j.network = "testnet".into(),
+            |j| {
+                // The m/ prefix must not hide another mismatch
+                j.singlesig_derivation_path.insert_str(0, "m/");
+                j.version += 1;
+            },
+        ];
+        for change in changes {
+            assert!(!check(change)?);
+        }
+
+        let inputs = MultisigInputs {
+            receiving_descriptors: [w.receiving_multisig_public_descriptor()].into(),
+            change_descriptors: [w.change_multisig_public_descriptor()].into(),
+            signers: vec![],
+        };
+        let configuration = MultisigType::new(1, 1)?;
+        let m = MultiSigWalletDescriptionV0::generate_from_dpks(
+            inputs,
+            configuration,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+        )?;
+        let mut json = MultisigJsonWalletDescriptionV0::from_wallet_description(&m, &secp)?;
+        assert!(MultisigJsonWalletDescriptionV0::validate_same(&json, &m, &secp)?.is_ok());
+        let json_mut = json.expose_secret_mut();
+        json_mut.change_output_descriptor = json_mut.receiving_output_descriptor.clone();
+        assert!(matches!(
+            MultisigJsonWalletDescriptionV0::validate_same(&json, &m, &secp)?,
+            Err(MultiSigValidationError::OutputDescriptorMismatch)
+        ));
         Ok(())
     }
 
