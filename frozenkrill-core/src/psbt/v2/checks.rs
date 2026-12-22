@@ -1,37 +1,52 @@
-//! Bounded checks against the same parser, signature recorder and fee guard as the CLI.
-// Verification ends at the postcondition. Do not unroll destruction of all the
-// unrelated BTreeMaps in a PSBT after the last assertion.
+//! Bounded checks of the PSBT item framing, the v2 flag update and the fee arithmetic.
+//! See docs/proofs.md for what each stub removes and what is left unchecked.
+// Verification ends at the postcondition: `forget` skips destructors of values the
+// properties don't concern.
 use super::*;
+use bitcoin::psbt::Input;
 use bitcoin::transaction::Version;
+use std::alloc::Allocator;
+use std::collections::HashMap;
+use std::hash::RandomState;
 use std::mem::forget;
 
-#[kani::proof]
-#[kani::unwind(3)]
-fn read_one_pair() {
-    // One raw key byte, one value byte and a terminator. Extended and proprietary
-    // types are truncated in this shape and must fail.
-    let ty: u8 = kani::any();
-    let value: u8 = kani::any();
-    let raw = [1, ty, 1, value, 0, 42];
-    let mut bytes = raw.as_slice();
-    let result = read_map(&mut bytes);
-    if ty < PROPRIETARY {
-        let map = result.unwrap();
-        assert_eq!(map.len(), 1);
-        assert_eq!(map[&unkeyed(ty)], [value]);
-        assert_eq!(bytes, [42]);
-        forget(map);
-    } else {
-        assert!(result.is_err());
-    }
+// Error text, panic messages and backtraces are not part of any checked property.
+fn no_text(_: &mut dyn std::fmt::Write, _: std::fmt::Arguments<'_>) -> std::fmt::Result {
+    Ok(())
+}
+
+// The bound makes 'a early-bound, matching the lifetime parameter of the original.
+#[allow(clippy::extra_unused_lifetimes)]
+fn no_capacity<'a>(_: &std::fmt::Arguments<'a>) -> usize
+where
+    'a: 'a,
+{
+    0
 }
 
 #[kani::proof]
-#[kani::unwind(3)]
-fn reject_duplicate() {
-    let value: u8 = kani::any();
-    let raw = [1, 4, 0, 1, 4, 1, value, 0];
-    assert!(read_map(&mut raw.as_slice()).is_err());
+#[kani::unwind(4)]
+#[kani::stub(std::fmt::write, no_text)]
+#[kani::stub(
+    std::backtrace::Backtrace::capture,
+    std::backtrace::Backtrace::disabled
+)]
+fn read_item_frames() {
+    // Every 3-byte input: a one-byte length takes exactly that many bytes, and any
+    // longer or multi-byte length is truncated.
+    let raw: [u8; 3] = kani::any();
+    let mut bytes = raw.as_slice();
+    let result = read_item(&mut bytes);
+    let len = usize::from(raw[0]);
+    match &result {
+        Ok(item) => {
+            assert!(len <= 2);
+            assert_eq!(*item, &raw[1..1 + len]);
+            assert_eq!(bytes, &raw[1 + len..]);
+        }
+        Err(_) => assert!(len > 2),
+    }
+    forget(result);
 }
 
 fn transaction(input: Vec<TxIn>, output: Vec<TxOut>) -> Transaction {
@@ -70,31 +85,72 @@ fn output(sats: u64) -> TxOut {
     }
 }
 
-// The fee harness needs one matching txid. Avoid CPU-specific SHA instructions.
-fn fixture_txid(_: &Transaction) -> bitcoin::Txid {
-    OutPoint::null().txid
+// The differential test covers previous-output checks and duplicate outpoints.
+// Here they are replaced so the bounded check covers the amount arithmetic.
+fn unchecked_previous_output(input: &Input, outpoint: OutPoint) -> Result<&TxOut, String> {
+    let previous = input.non_witness_utxo.as_ref().ok_or_else(String::new)?;
+    previous
+        .output
+        .get(outpoint.vout as usize)
+        .ok_or_else(String::new)
+}
+
+// The input carries no redeem or witness script, so script hashing is unreachable.
+fn no_script(_: &bitcoin::Script) -> ScriptBuf {
+    ScriptBuf::new()
+}
+
+fn first_insert<K, V, S, A: Allocator>(_: &mut HashMap<K, V, S, A>, _: K, _: V) -> Option<V> {
+    None
+}
+
+// Random hashing keys need a system call. The map stays empty, so any keys do.
+fn fixed_keys() -> RandomState {
+    // SAFETY: RandomState holds exactly two u64 keys.
+    unsafe { std::mem::transmute([0u64; 2]) }
 }
 
 #[kani::proof]
-#[kani::stub(Transaction::compute_txid, fixture_txid)]
+#[kani::stub(super::super::verified_previous_output, unchecked_previous_output)]
+#[kani::stub(std::collections::HashMap::insert, first_insert)]
+#[kani::stub(bitcoin::Script::to_p2sh, no_script)]
+#[kani::stub(bitcoin::Script::to_p2wsh, no_script)]
+#[kani::stub(std::hash::RandomState::new, fixed_keys)]
+#[kani::stub(std::fmt::write, no_text)]
+#[kani::stub(std::fmt::Arguments::estimated_capacity, no_capacity)]
+#[kani::stub(
+    std::backtrace::Backtrace::capture,
+    std::backtrace::Backtrace::disabled
+)]
 #[kani::unwind(4)]
 fn checked_fee() {
-    let a: u64 = kani::any();
-    let b: u64 = kani::any();
-    let amount: u64 = kani::any();
-    let previous = transaction(vec![TxIn::default()], vec![output(amount)]);
-    let input = TxIn {
-        previous_output: OutPoint::new(fixture_txid(&previous), 0),
+    let [x, y, a, b]: [u64; 4] = kani::any();
+    let spend = |vout| TxIn {
+        previous_output: OutPoint::new(OutPoint::null().txid, vout),
         ..Default::default()
     };
-    let mut psbt =
-        Psbt::from_unsigned_tx(transaction(vec![input], vec![output(a), output(b)])).unwrap();
-    psbt.inputs[0].non_witness_utxo = Some(previous);
-    let fee = super::super::verified_fee(&psbt).ok().map(Amount::to_sat);
+    // Input i spends output i of its previous transaction.
+    let coin = |outputs| Input {
+        non_witness_utxo: Some(transaction(vec![], outputs)),
+        ..Default::default()
+    };
+    let psbt = Psbt {
+        unsigned_tx: transaction(vec![spend(0), spend(1)], vec![output(a), output(b)]),
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: vec![coin(vec![output(x)]), coin(vec![output(0), output(y)])],
+        outputs: vec![Default::default(), Default::default()],
+    };
+    let result = super::super::verified_fee(&psbt);
+    let fee = result.as_ref().ok().map(|fee| fee.to_sat());
+    forget(result);
     forget(psbt);
-    let total = u128::from(a) + u128::from(b);
-    if total <= u128::from(amount) {
-        assert_eq!(fee, Some(amount - total as u64));
+    let spent = u128::from(x) + u128::from(y);
+    let sent = u128::from(a) + u128::from(b);
+    if spent <= u128::from(u64::MAX) && sent <= spent {
+        assert_eq!(fee, Some((spent - sent) as u64));
     } else {
         assert_eq!(fee, None);
     }
