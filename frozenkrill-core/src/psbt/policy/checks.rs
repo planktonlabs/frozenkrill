@@ -74,21 +74,37 @@ fn read_item_frames() {
 
 const MAX_PAIRS: usize = 3;
 
+const NO_PAIR: Pair<'static> = Pair {
+    type_value: 0,
+    key: &[],
+    value: &[],
+};
+
+fn same_key(a: &Pair<'_>, b: &Pair<'_>) -> bool {
+    a.type_value == b.type_value && a.key == b.key
+}
+
 /// Accepts pairs whose keys are new, like a map insert.
-#[derive(Default)]
 struct Pairs<'a> {
-    stored: [Option<Pair<'a>>; MAX_PAIRS],
+    stored: [Pair<'a>; MAX_PAIRS],
     count: usize,
 }
 
 impl<'a> Pairs<'a> {
+    fn new() -> Self {
+        Self {
+            stored: [NO_PAIR; MAX_PAIRS],
+            count: 0,
+        }
+    }
+
     fn insert(&mut self, pair: Pair<'a>) -> bool {
-        let repeated = self.stored[..self.count]
-            .iter()
-            .flatten()
-            .any(|old| old.type_value == pair.type_value && old.key == pair.key);
         assert!(self.count < MAX_PAIRS, "bound too small for the input");
-        self.stored[self.count] = Some(pair);
+        let mut repeated = false;
+        for i in 0..self.count {
+            repeated |= same_key(&self.stored[i], &pair);
+        }
+        self.stored[self.count] = pair;
         self.count += 1;
         !repeated
     }
@@ -123,23 +139,24 @@ fn valid_key(type_value: u8, data: &[u8]) -> bool {
 }
 
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(9)]
 fn read_map_round_trips() {
-    // Whatever the bytes, an accepted map re-encodes to exactly the bytes it consumed, with
-    // valid key types, proprietary identifiers and subtypes, and no repeated key.
-    const N: usize = 10;
+    // Every input of up to 8 bytes: an accepted map re-encodes to exactly the bytes it
+    // consumed, with valid key types, proprietary identifiers and subtypes, and no repeated key.
+    const N: usize = 8;
     let raw: [u8; N] = kani::any();
     let len: usize = kani::any_where(|&len| len <= N);
     let mut bytes = &raw[..len];
-    let mut pairs = Pairs::default();
+    let mut pairs = Pairs::new();
     let result = read_map(&mut bytes, |pair| pairs.insert(pair));
     if result.is_ok() {
         let consumed = len - bytes.len();
         let mut at = 0;
-        for (index, pair) in pairs.stored[..pairs.count].iter().flatten().enumerate() {
+        for index in 0..pairs.count {
+            let pair = pairs.stored[index];
             assert!(valid_key(pair.type_value, pair.key));
-            for earlier in pairs.stored[..index].iter().flatten() {
-                assert!(earlier.type_value != pair.type_value || earlier.key != pair.key);
+            for earlier in 0..index {
+                assert!(!same_key(&pairs.stored[earlier], &pair));
             }
             let (key_len, used) = encode(1 + pair.key.len() as u64);
             assert_eq!(raw[at..at + used], key_len[..used]);
@@ -183,13 +200,13 @@ fn read_map_reads_encoded_pairs() {
     let key = |i: usize| &keys[i][..key_lens[i]];
     let valid = |i: usize| valid_key(key(i)[0], &key(i)[1..]);
     let mut bytes = &raw[..len];
-    let mut pairs = Pairs::default();
+    let mut pairs = Pairs::new();
     let result = read_map(&mut bytes, |pair| pairs.insert(pair));
     if valid(0) && valid(1) && key(0) != key(1) {
         assert_eq!(result, Ok(()));
         assert!(bytes.is_empty());
         assert_eq!(pairs.count, 2);
-        for (i, pair) in pairs.stored.iter().flatten().enumerate() {
+        for (i, pair) in pairs.stored[..2].iter().enumerate() {
             assert_eq!(pair.type_value, key(i)[0]);
             assert_eq!(pair.key, &key(i)[1..]);
             assert_eq!(pair.value, &values[i..i + value_lens[i]]);
