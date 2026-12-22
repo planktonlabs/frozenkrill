@@ -4,7 +4,7 @@ import Lean.Data.Json
 open Frozenkrill Lean
 
 -- Values are script identifiers, with disjoint ranges for each wrapper.
-def commitments : Commitments := ⟨(· + 100), (· + 10)⟩
+def commitments : Commitments := ⟨(· + 100), (· + 10), fun _ => false⟩
 
 structure GuardCase where
   first : Nat
