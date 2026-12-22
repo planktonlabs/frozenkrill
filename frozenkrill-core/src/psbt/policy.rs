@@ -300,6 +300,9 @@ pub(crate) fn read_map<'a>(
     }
 }
 
+#[cfg(kani)]
+mod checks;
+
 #[cfg(test)]
 mod tests {
     use super::*;
