@@ -79,3 +79,77 @@ fn signing_guard_matches_oracle() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[derive(serde::Deserialize)]
+struct Requirements {
+    height: Option<u32>,
+    time: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+struct V2Case {
+    requirements: [Requirements; 2],
+    flags: u8,
+    lock: Option<u32>,
+    locked: u8,
+}
+
+#[test]
+fn signed_v2_matches_oracle() -> anyhow::Result<()> {
+    use super::{Key, LockTime, SEEDS, get_secp, two_coins, wallet};
+    use bitcoin::consensus::Decodable;
+
+    let secp = get_secp(&mut rand::rng());
+    let signer = wallet(SEEDS[0], &secp)?;
+    let cases: Vec<V2Case> = serde_json::from_str(include_str!("../data/v2.json"))?;
+    assert_eq!(cases.len(), 16);
+    let key = |type_value| Key {
+        type_value,
+        key: vec![],
+    };
+    for case in cases {
+        let mut p = two_coins(&signer, &secp)?;
+        p.unsigned_tx.lock_time = LockTime::from_consensus(99);
+        p.unknown.insert(key(0x77), vec![1]);
+        p.outputs[0].unknown.insert(key(0x77), vec![2]);
+        for (input, req) in p.inputs.iter_mut().zip(case.requirements) {
+            input.unknown.insert(key(0x77), vec![3]);
+            for (ty, value) in [(0x11, req.time), (0x12, req.height)] {
+                if let Some(n) = value {
+                    input.unknown.insert(key(ty), n.to_le_bytes().to_vec());
+                }
+            }
+        }
+        let decoded = SigningPsbt::from_bytes(&v2_for(&p, case.flags)?);
+        let Some(lock) = case.lock else {
+            assert!(decoded.is_err());
+            continue;
+        };
+        let mut request = decoded?;
+        p.unsigned_tx.lock_time = LockTime::from_consensus(lock);
+        assert_eq!(request.as_psbt().unsigned_tx, p.unsigned_tx);
+        assert_eq!(request.sign(&signer, &secp)?, 2);
+        let signed = request.serialize();
+        let mut global = &signed[5..];
+        loop {
+            let k = Vec::<u8>::consensus_decode(&mut global)?;
+            assert!(!k.is_empty(), "missing modifiable flags");
+            let v = Vec::<u8>::consensus_decode(&mut global)?;
+            if k == [6] {
+                assert_eq!(v, [case.locked]);
+                break;
+            }
+        }
+        let reread = SigningPsbt::from_bytes(&signed)?;
+        assert_eq!(reread.version(), 2);
+        let actual = reread.as_psbt();
+        assert_eq!(actual.unsigned_tx, p.unsigned_tx);
+        assert_eq!(actual.unknown, p.unknown);
+        assert_eq!(actual.outputs[0].unknown, p.outputs[0].unknown);
+        for input in &actual.inputs {
+            assert_eq!(input.unknown[&key(0x77)], [3]);
+            assert_eq!(input.partial_sigs.len(), 1);
+        }
+    }
+    Ok(())
+}

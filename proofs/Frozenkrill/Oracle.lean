@@ -45,7 +45,33 @@ def exampleJson (v : GuardCase) : String :=
   let result := { v with fee := admit commitments (request v) }
   (toJson result).compress
 
-def main : IO Unit := do
+structure Requirements where
+  height : Option Nat
+  time : Option Nat
+  deriving ToJson
+
+def v2Cases : List Json := Id.run do
+  let mut cases := []
+  let mut flags : UInt8 := 0xf0
+  let options : List Requirements :=
+    [⟨none, none⟩, ⟨some 42, none⟩, ⟨none, some 500000001⟩, ⟨some 43, some 500000002⟩]
+  for a in options do
+    for b in options do
+      let input := fun (n : Nat) (r : Requirements) =>
+        V2.InputMap.mk ⟨⟨n, 0⟩, 0xffffffff, r.height, r.time⟩ [] (fun _ => none)
+      let st : V2.State := ⟨2, 99, some flags, [], [input 0 a, input 1 b], [(⟨90000000, 3⟩, [])]⟩
+      let after := V2.recordSignatures st [fun _ => some [1], fun _ => some [2]]
+      cases := Json.mkObj [
+        ("requirements", toJson [a,b]), ("flags", toJson flags.toNat),
+        ("lock", toJson ((V2.unsigned after).map V2.Unsigned.lockTime)),
+        ("locked", toJson (after.flags.map UInt8.toNat))] :: cases
+      flags := flags + 1
+  return cases.reverse
+
+def main (args : List String) : IO Unit := do
+  if args == ["v2"] then
+    IO.println (toJson v2Cases).pretty
+    return
   let faults := ["none", "missing", "txid", "vout", "duplicate", "amount", "script",
                  "redeem", "witness", "native", "implicit", "noWitness", "short"]
   let modes := [none, some 0, some 1, some 2, some 3, some 129, some 130, some 131]

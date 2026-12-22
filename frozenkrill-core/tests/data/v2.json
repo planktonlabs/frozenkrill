@@ -1,0 +1,79 @@
+[{"requirements":
+  [{"time": null, "height": null}, {"time": null, "height": null}],
+  "locked": 240,
+  "lock": 99,
+  "flags": 240},
+ {"requirements":
+  [{"time": null, "height": null}, {"time": null, "height": 42}],
+  "locked": 240,
+  "lock": 42,
+  "flags": 241},
+ {"requirements":
+  [{"time": null, "height": null}, {"time": 500000001, "height": null}],
+  "locked": 240,
+  "lock": 500000001,
+  "flags": 242},
+ {"requirements":
+  [{"time": null, "height": null}, {"time": 500000002, "height": 43}],
+  "locked": 240,
+  "lock": 43,
+  "flags": 243},
+ {"requirements":
+  [{"time": null, "height": 42}, {"time": null, "height": null}],
+  "locked": 244,
+  "lock": 42,
+  "flags": 244},
+ {"requirements": [{"time": null, "height": 42}, {"time": null, "height": 42}],
+  "locked": 244,
+  "lock": 42,
+  "flags": 245},
+ {"requirements":
+  [{"time": null, "height": 42}, {"time": 500000001, "height": null}],
+  "locked": 244,
+  "lock": null,
+  "flags": 246},
+ {"requirements":
+  [{"time": null, "height": 42}, {"time": 500000002, "height": 43}],
+  "locked": 244,
+  "lock": 43,
+  "flags": 247},
+ {"requirements":
+  [{"time": 500000001, "height": null}, {"time": null, "height": null}],
+  "locked": 248,
+  "lock": 500000001,
+  "flags": 248},
+ {"requirements":
+  [{"time": 500000001, "height": null}, {"time": null, "height": 42}],
+  "locked": 248,
+  "lock": null,
+  "flags": 249},
+ {"requirements":
+  [{"time": 500000001, "height": null}, {"time": 500000001, "height": null}],
+  "locked": 248,
+  "lock": 500000001,
+  "flags": 250},
+ {"requirements":
+  [{"time": 500000001, "height": null}, {"time": 500000002, "height": 43}],
+  "locked": 248,
+  "lock": 500000002,
+  "flags": 251},
+ {"requirements":
+  [{"time": 500000002, "height": 43}, {"time": null, "height": null}],
+  "locked": 252,
+  "lock": 43,
+  "flags": 252},
+ {"requirements":
+  [{"time": 500000002, "height": 43}, {"time": null, "height": 42}],
+  "locked": 252,
+  "lock": 43,
+  "flags": 253},
+ {"requirements":
+  [{"time": 500000002, "height": 43}, {"time": 500000001, "height": null}],
+  "locked": 252,
+  "lock": 500000002,
+  "flags": 254},
+ {"requirements":
+  [{"time": 500000002, "height": 43}, {"time": 500000002, "height": 43}],
+  "locked": 252,
+  "lock": 43,
+  "flags": 255}]
