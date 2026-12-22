@@ -1,0 +1,12 @@
+name = "frozenkrill"
+defaultTargets = ["Audit"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Frozenkrill"
+roots = ["Frozenkrill.Proofs"]
+
+[[lean_lib]]
+name = "Audit"
