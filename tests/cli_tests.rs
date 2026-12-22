@@ -9,7 +9,7 @@ use std::{
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
     anyhow,
-    bitcoin::psbt::{Input, PsbtSighashType},
+    bitcoin::TapSighashType,
     log,
     psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
     utils::create_file,
@@ -17,7 +17,7 @@ use frozenkrill_core::{
 };
 
 #[cfg(feature = "cli_tests")]
-use expectrl::{Eof, Session};
+use expectrl::{Eof, Regex, Session};
 
 #[cfg(feature = "cli_tests")]
 fn run_cli(args: &[&str]) -> anyhow::Result<Session> {
@@ -669,28 +669,32 @@ fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
     };
 
     // Refused without waiting for a password: nothing is typed here
-    type Refusal = (fn(&mut Input), &'static str);
-    let refusals: [Refusal; 2] = [
+    let mut default_sighash = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
+    let mut unproven = default_sighash.clone();
+    unproven.inputs[0].non_witness_utxo = None;
+    default_sighash.inputs[0].sighash_type = Some(TapSighashType::Default.into());
+    for (psbt, name, message) in [
         (
-            |i| i.non_witness_utxo = None,
+            unproven,
+            "unproven.psbt",
             "full previous transactions included",
         ),
         (
-            |i| i.sighash_type = Some(PsbtSighashType::from_u32(0)),
+            default_sighash,
+            "default.psbt",
             "accepts only on Taproot inputs",
         ),
-    ];
-    for (n, (defect, says)) in refusals.into_iter().enumerate() {
-        let path = temp.path().join(format!("refused-{n}.psbt"));
-        let mut psbt = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
-        defect(&mut psbt.inputs[0]);
+    ] {
+        let path = temp.path().join(name);
         save_psbt_file(&psbt, &path)?;
         let mut s = sign(&path.display().to_string(), &signed_path)?;
-        let refusal = s.expect(says)?;
-        let screen = String::from_utf8_lossy(refusal.before()).into_owned();
+        let refusal = s.expect(Regex(format!("Password:|{message}")))?;
+        assert_eq!(refusal.get(0), Some(message.as_bytes()));
+        let screen = String::from_utf8_lossy(refusal.before());
         assert!(screen.contains("Input 0 ("), "{screen}");
-        assert!(!screen.contains("Password"), "{screen}");
-        s.expect(Eof)?;
+        let end = s.expect(Eof)?;
+        let remaining = String::from_utf8_lossy(end.before());
+        assert!(!remaining.contains("Password:"), "{remaining}");
         assert!(!signed_path.exists());
     }
 
