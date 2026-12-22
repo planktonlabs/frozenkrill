@@ -19,7 +19,7 @@ itertools = "0.15"
 log = "0.4"
 miniscript = "13"
 once_cell = "1"
-rand = "0.9"
+rand = { version = "0.9", features = ["unbiased"] }
 rand_core = "0.9"
 rayon = "1.11"
 regex = "1"

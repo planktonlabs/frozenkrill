@@ -23,9 +23,7 @@ fn run_cli(args: &[&str]) -> anyhow::Result<Session> {
     let mut command = Command::new("sh");
     command
         .args(["-c", "stty echo && exec \"$@\"", "sh"])
-        .args(["cargo", "run", "--release", "--target"])
-        .arg(current_platform::CURRENT_PLATFORM)
-        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_frozenkrill"))
         .args(args);
     log::info!("Running with args: {args:?}");
     let mut session = Session::spawn(command)?;

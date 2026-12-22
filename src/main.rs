@@ -837,6 +837,7 @@ pub(crate) trait InternetChecker: Clone {
     fn check(&mut self) -> anyhow::Result<()>;
 }
 
+#[cfg(test)]
 mockall::mock! {
     InternetChecker {}     // Name of the mock struct, less the "Mock" prefix
     impl Clone for InternetChecker {   // specification of the trait to mock
