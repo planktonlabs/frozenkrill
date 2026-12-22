@@ -8,14 +8,16 @@ use std::{
 
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
-    anyhow, log,
+    anyhow,
+    bitcoin::TapSighashType,
+    log,
     psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
     utils::create_file,
     wallet_export::{MultisigJsonWalletPublicExportV0, SinglesigJsonWalletPublicExportV0},
 };
 
 #[cfg(feature = "cli_tests")]
-use expectrl::{Eof, Session};
+use expectrl::{Eof, Regex, Session};
 
 #[cfg(feature = "cli_tests")]
 fn run_cli(args: &[&str]) -> anyhow::Result<Session> {
@@ -651,10 +653,6 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
 #[cfg(feature = "cli_tests")]
 fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
-    let unproven_path = temp.path().join("unproven.psbt");
-    let mut unproven = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
-    unproven.inputs[0].non_witness_utxo = None;
-    save_psbt_file(&unproven, &unproven_path)?;
     let signed_path = temp.path().join("signed.psbt");
     let sign = |input: &str, output: &std::path::Path| {
         run_cli(&[
@@ -671,13 +669,34 @@ fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
     };
 
     // Refused without waiting for a password: nothing is typed here
-    let mut s = sign(&unproven_path.display().to_string(), &signed_path)?;
-    let refusal = s.expect("full previous transactions included")?;
-    let screen = String::from_utf8_lossy(refusal.before()).into_owned();
-    assert!(screen.contains("Input 0 ("), "{screen}");
-    assert!(!screen.contains("Password"), "{screen}");
-    s.expect(Eof)?;
-    assert!(!signed_path.exists());
+    let mut default_sighash = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
+    let mut unproven = default_sighash.clone();
+    unproven.inputs[0].non_witness_utxo = None;
+    default_sighash.inputs[0].sighash_type = Some(TapSighashType::Default.into());
+    for (psbt, name, message) in [
+        (
+            unproven,
+            "unproven.psbt",
+            "full previous transactions included",
+        ),
+        (
+            default_sighash,
+            "default.psbt",
+            "accepts only on Taproot inputs",
+        ),
+    ] {
+        let path = temp.path().join(name);
+        save_psbt_file(&psbt, &path)?;
+        let mut s = sign(&path.display().to_string(), &signed_path)?;
+        let refusal = s.expect(Regex(format!("Password:|{message}")))?;
+        assert_eq!(refusal.get(0), Some(message.as_bytes()));
+        let screen = String::from_utf8_lossy(refusal.before());
+        assert!(screen.contains("Input 0 ("), "{screen}");
+        let end = s.expect(Eof)?;
+        let remaining = String::from_utf8_lossy(end.before());
+        assert!(!remaining.contains("Password:"), "{remaining}");
+        assert!(!signed_path.exists());
+    }
 
     let expected = fs::read("docs/examples/signed.psbt")?;
     for (version, input) in [

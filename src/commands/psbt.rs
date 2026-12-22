@@ -9,7 +9,7 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{SigningPsbt, SigningWallet, ensure_sighash_all, verified_fee},
+    psbt::{SigningPsbt, SigningWallet, validate_for_signing, verified_fee},
     wallet_description::PsbtWallet,
 };
 
@@ -22,13 +22,6 @@ use crate::{
 };
 
 use super::common::{double_check_non_duress_password, from_input_to_signed_psbt};
-
-pub(super) fn validated_input_psbt_sign(psbt: &Psbt) -> anyhow::Result<()> {
-    // Checked here too, before the wallet is opened, so a bad PSBT fails fast
-    ensure_sighash_all(psbt)?;
-    verified_fee(psbt)?;
-    Ok(())
-}
 
 /// What the user reads before confirming: every output, then the fee.
 fn review_lines(
@@ -151,7 +144,7 @@ pub(crate) fn singlesig_sign_non_interactive(
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
     let psbt = SigningPsbt::open(&input_psbt_file_path)?;
-    validated_input_psbt_sign(psbt.as_psbt())?;
+    validate_for_signing(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
@@ -194,7 +187,7 @@ pub(crate) fn multisig_sign_non_interactive(
 ) -> anyhow::Result<()> {
     let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
     let psbt = SigningPsbt::open(&input_psbt_file_path)?;
-    validated_input_psbt_sign(psbt.as_psbt())?;
+    validate_for_signing(psbt.as_psbt())?;
     let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?

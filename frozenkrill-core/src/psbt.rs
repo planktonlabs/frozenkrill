@@ -156,7 +156,8 @@ pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Pat
 pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     let allowed = [
         PsbtSighashType::from(EcdsaSighashType::All),
-        // Taproot's default commits to the whole transaction just like SIGHASH_ALL
+        // Taproot's default commits to the whole transaction just like SIGHASH_ALL.
+        // `validate_for_signing` checks that its input spends a Taproot output.
         PsbtSighashType::from(TapSighashType::Default),
     ];
     for (index, input) in psbt.inputs.iter().enumerate() {
@@ -170,6 +171,13 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks the fee, previous outputs and sighash types before signing.
+pub fn validate_for_signing(psbt: &Psbt) -> anyhow::Result<()> {
+    ensure_sighash_all(psbt)?;
+    check_fee(psbt, true)?;
+    Ok(())
+}
+
 /// Returns the fee after checking the transaction has outputs and the input scripts match
 /// commitments in the full previous transactions.
 ///
@@ -178,6 +186,10 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
 /// signatures of two such sessions into a transaction with a huge one. So every input, ours or
 /// not, must include its full previous transaction, whose txid the signature does commit to.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    check_fee(psbt, false)
+}
+
+fn check_fee(psbt: &Psbt, for_signing: bool) -> anyhow::Result<Amount> {
     anyhow::ensure!(
         !psbt.unsigned_tx.output.is_empty(),
         "The PSBT has no outputs, better avoid signing that"
@@ -223,6 +235,12 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
                 "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
             );
         }
+        anyhow::ensure!(
+            !for_signing
+                || input.sighash_type != Some(TapSighashType::Default.into())
+                || output.script_pubkey.is_p2tr(),
+            "Input {index} ({outpoint}) requests sighash type 0x00 (SIGHASH_DEFAULT), which frozenkrill accepts only on Taproot inputs, refusing to sign"
+        );
         spent = spent
             .checked_add(output.value)
             .context("The sum of the PSBT input amounts overflows, refusing to sign")?;
@@ -278,8 +296,7 @@ pub(super) fn sign_psbt(
         key_groups.iter().any(|keys| !keys.is_empty()),
         "No keys given for sign psbt"
     );
-    ensure_sighash_all(psbt)?;
-    verified_fee(psbt)?;
+    validate_for_signing(psbt)?;
     Ok(psbt.sign_partial(key_groups, secp))
 }
 

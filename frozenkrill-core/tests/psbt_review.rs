@@ -281,6 +281,8 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
         }),
     ];
     for index in 0..2 {
+        let mut honest = honest.clone();
+        honest.inputs[index].sighash_type = Some(bitcoin::TapSighashType::Default.into());
         let input = format!("Input {index} (");
         let advice = "export the PSBT again with full previous transactions included";
         for (problem, lie) in lies {
@@ -312,6 +314,40 @@ fn test_refuses_unproven_input_amounts() -> anyhow::Result<()> {
     assert_eq!(verified_fee(&honest)?, Amount::from_sat(110_000_000));
     wallet.sign_psbt(&mut honest, &secp)?;
     assert_eq!(signed_inputs(&honest), [true, false]);
+    Ok(())
+}
+
+#[test]
+fn test_accepts_sighash_default_only_on_taproot_inputs() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet(SEEDS[0], &secp)?;
+    let mut honest = two_coins(&wallet, &secp)?;
+    // The second input belongs to somebody else
+    honest.inputs[1].bip32_derivation.clear();
+    let default = Some(bitcoin::TapSighashType::Default.into());
+    for index in 0..2 {
+        let mut psbt = honest.clone();
+        psbt.inputs[index].sighash_type = default;
+        assert_eq!(verified_fee(&psbt)?, Amount::from_sat(110_000_000));
+        let input = format!("Input {index} (");
+        let problem =
+            "sighash type 0x00 (SIGHASH_DEFAULT), which frozenkrill accepts only on Taproot";
+        assert_refused(&mut psbt, &wallet, &secp, &[&input, problem]);
+    }
+
+    let mut psbt = honest;
+    let input = &mut psbt.inputs[1];
+    let previous = input.non_witness_utxo.as_mut().unwrap();
+    previous.output[0].script_pubkey =
+        ScriptBuf::from_bytes([[0x51, 0x20].as_slice(), &[7; 32]].concat());
+    psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+    input.witness_utxo = Some(previous.output[0].clone());
+    input.sighash_type = default;
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&psbt, 0)?)?;
+    v2.sign(&wallet, &secp)?;
+    wallet.sign_psbt(&mut psbt, &secp)?;
+    assert_eq!(signed_inputs(&psbt), [true, false]);
+    assert_eq!(signed_inputs(v2.as_psbt()), [true, false]);
     Ok(())
 }
 
