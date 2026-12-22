@@ -6,7 +6,7 @@ use std::{
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     PaddingParams,
-    anyhow::{self, Context},
+    anyhow::{self, Context, bail},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
@@ -18,16 +18,15 @@ use frozenkrill_core::{
     secrecy::{ExposeSecret, SecretBox, SecretString},
     utils::create_file,
     wallet_description::{
-        EncryptedWalletVersion, MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0,
-        ScriptType, SingleSigWalletDescriptionV0, SinglesigJsonWalletDescriptionV0,
-        read_decode_wallet,
+        MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, ScriptType,
+        SingleSigWalletDescriptionV0, SinglesigJsonWalletDescriptionV0, read_decode_wallet,
     },
 };
 use frozenkrill_core::{key_derivation::default_derive_key, random_generation_utils::*};
 
 use crate::{
     InternetChecker, MultisigOpenArgs, MultisigReencodeArgs, SinglesigOpenArgs,
-    SinglesigReencodeArgs,
+    SinglesigReencodeArgs, WalletFileType,
     commands::{
         common::CONTEXT_CORRUPTION_WARNING,
         generate::{core::generate_ask_password, inform_custom_generate_params},
@@ -39,6 +38,16 @@ use super::common::from_input_to_reencoded;
 
 type Secret<T> = SecretBox<T>;
 
+/// Reencoding keeps the wallet's network: a different one would derive other keys and addresses
+fn reencode_network(requested: Option<Network>, wallet: Network) -> anyhow::Result<Network> {
+    match requested {
+        Some(requested) if requested != wallet => bail!(
+            "The wallet is on {wallet}, not {requested}. Reencoding keeps the wallet's network, so don't ask for another one (drop --use-testnet or pick {wallet})"
+        ),
+        _ => Ok(wallet),
+    }
+}
+
 pub(crate) fn singlesig_reencode_parse_args(
     open_args: &SinglesigOpenArgs,
     args: &SinglesigReencodeArgs,
@@ -49,11 +58,7 @@ pub(crate) fn singlesig_reencode_parse_args(
     };
     let output_file_path = handle_output_path(&output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let network = if args.common.use_testnet {
-        Network::Testnet
-    } else {
-        Network::Bitcoin
-    };
+    let network = args.common.use_testnet.then_some(Network::Testnet);
     let script_type = ScriptType::SegwitNative;
     let password = args
         .common
@@ -73,10 +78,7 @@ pub(crate) fn singlesig_reencode_parse_args(
             Some(args.common.min_additional_padding_bytes),
             Some(args.common.max_additional_padding_bytes),
         )?,
-        encrypted_wallet_version: args
-            .common
-            .wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type: args.common.wallet_file_type,
     })
 }
 
@@ -85,10 +87,11 @@ pub(crate) struct SinglesigCoreReencodeArgs {
     pub(crate) output_file_path: PathBuf,
     pub(crate) keyfiles: Vec<PathBuf>,
     pub(crate) script_type: ScriptType,
-    pub(crate) network: Network,
+    /// The network asked for, refused if it isn't the wallet's
+    pub(crate) network: Option<Network>,
     pub(crate) difficulty: KeyDerivationDifficulty,
     pub(crate) padding_params: PaddingParams,
-    pub(crate) encrypted_wallet_version: EncryptedWalletVersion,
+    pub(crate) wallet_file_type: WalletFileType,
 }
 
 pub(crate) fn singlesig_core_reencode(
@@ -100,6 +103,10 @@ pub(crate) fn singlesig_core_reencode(
     wallet: &SingleSigWalletDescriptionV0,
     args: SinglesigCoreReencodeArgs,
 ) -> anyhow::Result<()> {
+    let network = reencode_network(args.network, wallet.network)?;
+    let encrypted_wallet_version = args
+        .wallet_file_type
+        .to_encrypted_wallet_version(network, args.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");
@@ -125,8 +132,8 @@ pub(crate) fn singlesig_core_reencode(
         header_nonce,
         padder,
         args.script_type,
-        args.network,
-        args.encrypted_wallet_version,
+        network,
+        encrypted_wallet_version,
         secp,
     )?;
     // Write file
@@ -171,10 +178,11 @@ pub(crate) struct MultisigCoreReencodeArgs {
     pub(crate) output_file_path: PathBuf,
     pub(crate) keyfiles: Vec<PathBuf>,
     pub(crate) script_type: ScriptType,
-    pub(crate) network: Network,
+    /// The network asked for, refused if it isn't the wallet's
+    pub(crate) network: Option<Network>,
     pub(crate) difficulty: KeyDerivationDifficulty,
     pub(crate) padding_params: PaddingParams,
-    pub(crate) encrypted_wallet_version: EncryptedWalletVersion,
+    pub(crate) wallet_file_type: WalletFileType,
 }
 
 pub(crate) fn multisig_reencode_parse_args(
@@ -187,11 +195,7 @@ pub(crate) fn multisig_reencode_parse_args(
     };
     let output_file_path = handle_output_path(&output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let network = if args.common.use_testnet {
-        Network::Testnet
-    } else {
-        Network::Bitcoin
-    };
+    let network = args.common.use_testnet.then_some(Network::Testnet);
     let script_type = ScriptType::SegwitNative;
     let password = args
         .common
@@ -211,10 +215,7 @@ pub(crate) fn multisig_reencode_parse_args(
             Some(args.common.min_additional_padding_bytes),
             Some(args.common.max_additional_padding_bytes),
         )?,
-        encrypted_wallet_version: args
-            .common
-            .wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type: args.common.wallet_file_type,
     })
 }
 
@@ -227,6 +228,10 @@ pub(crate) fn multisig_core_reencode(
     wallet: &MultiSigWalletDescriptionV0,
     args: MultisigCoreReencodeArgs,
 ) -> anyhow::Result<()> {
+    let network = reencode_network(args.network, wallet.network)?;
+    let encrypted_wallet_version = args
+        .wallet_file_type
+        .to_encrypted_wallet_version(network, args.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path_encrypted = &args.output_file_path;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
@@ -250,8 +255,8 @@ pub(crate) fn multisig_core_reencode(
         header_nonce,
         padder,
         args.script_type,
-        args.network,
-        args.encrypted_wallet_version,
+        network,
+        encrypted_wallet_version,
         secp,
     )?;
 
@@ -303,4 +308,18 @@ pub(crate) fn multisig_core_reencode(
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reencode_keeps_network() {
+        use Network::{Bitcoin, Testnet};
+        assert_eq!(reencode_network(None, Testnet).unwrap(), Testnet);
+        assert_eq!(reencode_network(Some(Testnet), Testnet).unwrap(), Testnet);
+        assert!(reencode_network(Some(Testnet), Bitcoin).is_err());
+        assert!(reencode_network(Some(Bitcoin), Testnet).is_err());
+    }
 }

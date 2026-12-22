@@ -43,11 +43,10 @@ pub(super) fn singlesig_reencode(
         output_file_path,
         keyfiles,
         script_type,
-        network,
+        network: Some(network),
         difficulty,
         padding_params: PaddingParams::default(),
-        encrypted_wallet_version: wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type,
     };
 
     crate::commands::reencode::singlesig_core_reencode(theme, term, secp, rng, ic, wallet, args)
@@ -74,11 +73,10 @@ pub(super) fn multisig_reencode(
         output_file_path,
         keyfiles,
         script_type,
-        network,
+        network: Some(network),
         difficulty,
         padding_params: PaddingParams::default(),
-        encrypted_wallet_version: wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type,
     };
 
     crate::commands::reencode::multisig_core_reencode(theme, term, secp, rng, ic, wallet, args)
