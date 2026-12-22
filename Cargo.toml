@@ -11,11 +11,9 @@ members = ["frozenkrill-core"]
 base32 = "0.5"
 clap = { version = "4", features = ["derive", "env"] }
 const_format = "0.2"
-current_platform = "0.2"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 frozenkrill-core = { path = "./frozenkrill-core" }
 indicatif = "0.18"
-mockall = "0.15"
 path-absolutize = "4"
 qr2term = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +26,7 @@ default = []
 cli_tests = ["expectrl"]
 
 [dev-dependencies]
+mockall = "0.15"
 pretty_assertions = "1"
 tempfile = "3.21"
 
