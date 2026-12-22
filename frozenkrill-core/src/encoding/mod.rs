@@ -142,6 +142,18 @@ impl TryFrom<usize> for VarInt {
     }
 }
 
+/// Compact wallet fields are drawn from a payload of at most this many bytes.
+pub const MAX_DECODED_LENGTH: usize = crate::compression::MAX_UNCOMPRESSED_LENGTH;
+
+pub(crate) fn deserialize_length<R: BufRead + ?Sized>(r: &mut R) -> anyhow::Result<usize> {
+    let len = VarInt::deserialize(r)?.0;
+    anyhow::ensure!(
+        len <= MAX_DECODED_LENGTH as u64,
+        "Length {len} is over the limit of {MAX_DECODED_LENGTH}"
+    );
+    Ok(len.try_into()?)
+}
+
 pub fn serialize_string(s: &str, w: &mut BufWriter<impl Write>) -> anyhow::Result<()> {
     VarInt::try_from(s.len())?.serialize(w)?;
     w.write_all(s.as_bytes())?;
@@ -149,11 +161,7 @@ pub fn serialize_string(s: &str, w: &mut BufWriter<impl Write>) -> anyhow::Resul
 }
 
 pub fn deserialize_string(r: &mut BufReader<impl Read>) -> anyhow::Result<String> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
-    let mut buffer = vec![0u8; len];
-    r.read_exact(&mut buffer)?;
-    let s = String::from_utf8(buffer)?;
-    Ok(s)
+    Ok(String::from_utf8(deserialize_byte_vector(r)?)?)
 }
 
 pub fn serialize_varint_vector(
@@ -168,8 +176,8 @@ pub fn serialize_varint_vector(
 }
 
 pub fn deserialize_varint_vector(r: &mut BufReader<impl Read>) -> anyhow::Result<Vec<VarInt>> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
-    let mut buffer: Vec<VarInt> = Vec::with_capacity(len);
+    let len = deserialize_length(r)?;
+    let mut buffer = Vec::new();
     for _ in 0..len {
         buffer.push(VarInt::deserialize(r)?);
     }
@@ -183,8 +191,26 @@ pub fn serialize_byte_vector(vector: &[u8], w: &mut BufWriter<impl Write>) -> an
 }
 
 pub fn deserialize_byte_vector(r: &mut BufReader<impl Read>) -> anyhow::Result<Vec<u8>> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
-    let mut buffer = vec![0u8; len];
-    r.read_exact(&mut buffer)?;
+    let len = deserialize_length(r)?;
+    let mut buffer = Vec::new();
+    r.take(len as u64).read_to_end(&mut buffer)?;
+    anyhow::ensure!(
+        buffer.len() == len,
+        "Incomplete length-prefixed byte vector"
+    );
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_huge_length_is_rejected() {
+        // A length of 2^56 followed by no data
+        let data = [0xFF, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(deserialize_byte_vector(&mut BufReader::new(&data[..])).is_err());
+        assert!(deserialize_varint_vector(&mut BufReader::new(&data[..])).is_err());
+        assert!(deserialize_string(&mut BufReader::new(&data[..])).is_err());
+    }
 }

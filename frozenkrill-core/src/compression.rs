@@ -1,16 +1,104 @@
-use std::io::Write;
+use std::io::{self, Write};
 
-pub fn uncompress(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut e = flate2::write::ZlibDecoder::new(Vec::with_capacity(data.len()));
-    e.write_all(data)?;
-    Ok(e.finish()?)
+use secrecy::SecretBox;
+use zeroize::Zeroizing;
+
+/// Largest serialized wallet accepted by the compressed formats.
+pub const MAX_UNCOMPRESSED_LENGTH: usize = 1024 * 1024;
+
+pub(crate) fn check_wallet_size(len: usize) -> io::Result<()> {
+    if len > MAX_UNCOMPRESSED_LENGTH {
+        return Err(io::Error::other(format!(
+            "Uncompressed wallet exceeds the limit of {MAX_UNCOMPRESSED_LENGTH} bytes"
+        )));
+    }
+    Ok(())
 }
 
-pub(crate) fn compress(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut e = flate2::write::ZlibEncoder::new(
-        Vec::with_capacity(data.len()),
-        flate2::Compression::best(),
-    );
+/// Wipes plaintext when growing the buffer and when a write fails.
+pub(crate) struct SecretWriter {
+    bytes: Zeroizing<Vec<u8>>,
+    max_len: usize,
+}
+
+impl SecretWriter {
+    pub(crate) fn new(max_len: usize) -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::new()),
+            max_len,
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.bytes)
+    }
+
+    pub(crate) fn into_secret(self) -> SecretBox<Vec<u8>> {
+        SecretBox::from(Box::new(self.into_vec()))
+    }
+}
+
+impl Write for SecretWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let len = self.bytes.len().saturating_add(buf.len());
+        if len > self.max_len {
+            return Err(io::Error::other(format!(
+                "Uncompressed wallet exceeds the limit of {} bytes",
+                self.max_len
+            )));
+        }
+        if len > self.bytes.capacity() {
+            let capacity = len.max(
+                self.bytes
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(128)
+                    .min(self.max_len),
+            );
+            let mut grown = Zeroizing::new(Vec::new());
+            grown
+                .try_reserve_exact(capacity)
+                .map_err(io::Error::other)?;
+            grown.extend_from_slice(&self.bytes);
+            self.bytes = grown;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn uncompress(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut e = flate2::write::ZlibDecoder::new(SecretWriter::new(MAX_UNCOMPRESSED_LENGTH));
     e.write_all(data)?;
-    Ok(e.finish()?)
+    Ok(e.finish()?.into_vec())
+}
+
+pub(crate) fn compress(data: &[u8]) -> anyhow::Result<SecretBox<Vec<u8>>> {
+    check_wallet_size(data.len())?;
+    let mut e =
+        flate2::write::ZlibEncoder::new(SecretWriter::new(usize::MAX), flate2::Compression::best());
+    e.write_all(data)?;
+    Ok(e.finish()?.into_secret())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::ExposeSecret;
+
+    #[test]
+    fn test_uncompress_limit() -> anyhow::Result<()> {
+        let fits = vec![0u8; MAX_UNCOMPRESSED_LENGTH];
+        assert_eq!(uncompress(compress(&fits)?.expose_secret())?, fits);
+        let oversized = vec![0u8; MAX_UNCOMPRESSED_LENGTH + 1];
+        assert!(compress(&oversized).is_err());
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&oversized)?;
+        assert!(uncompress(&encoder.finish()?).is_err());
+        Ok(())
+    }
 }

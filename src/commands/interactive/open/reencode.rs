@@ -36,18 +36,17 @@ pub(super) fn singlesig_reencode(
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
-    let network = ask_network(theme, term)?;
+    let network = ask_network(theme, term, wallet.network)?;
     let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
     let args = SinglesigCoreReencodeArgs {
         password: None,
         output_file_path,
         keyfiles,
         script_type,
-        network,
+        network: Some(network),
         difficulty,
         padding_params: PaddingParams::default(),
-        encrypted_wallet_version: wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type,
     };
 
     crate::commands::reencode::singlesig_core_reencode(theme, term, secp, rng, ic, wallet, args)
@@ -67,18 +66,17 @@ pub(super) fn multisig_reencode(
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
-    let network = ask_network(theme, term)?;
+    let network = ask_network(theme, term, wallet.network)?;
     let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
     let args = MultisigCoreReencodeArgs {
         password: None,
         output_file_path,
         keyfiles,
         script_type,
-        network,
+        network: Some(network),
         difficulty,
         padding_params: PaddingParams::default(),
-        encrypted_wallet_version: wallet_file_type
-            .to_encrypted_wallet_version(network, script_type)?,
+        wallet_file_type,
     };
 
     crate::commands::reencode::multisig_core_reencode(theme, term, secp, rng, ic, wallet, args)

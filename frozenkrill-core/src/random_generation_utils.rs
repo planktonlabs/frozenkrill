@@ -6,6 +6,7 @@ use miniscript::{
     Descriptor, DescriptorPublicKey,
     descriptor::{DerivPaths, Wildcard},
 };
+use rand::Rng;
 use rand_core::CryptoRng;
 
 use crate::{
@@ -35,8 +36,8 @@ pub fn get_additional_random_padding_bytes(
     rng: &mut impl CryptoRng,
     params: &PaddingParams,
 ) -> anyhow::Result<Vec<u8>> {
-    let padding_size = Ord::max(rng.next_u32() % (params.max + 1), params.min);
-    let padding_size = padding_size.try_into().expect("to be within usize");
+    // Uniform over min..=max, without the modulo bias or a pile-up at the minimum
+    let padding_size = rng.random_range(params.min..=params.max).try_into()?;
     let mut padding = vec![0; padding_size];
     rng.fill_bytes(&mut padding);
     Ok(padding)
