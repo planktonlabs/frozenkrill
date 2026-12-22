@@ -3,42 +3,55 @@ on:
   push:
     tags:
       - "*"
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with the CI workflow so releases use the compiler CI tested.
+  RUST_VERSION: "1.100.1"
+
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
       - name: Install Nix
-        uses: cachix/install-nix-action@v24
+        uses: cachix/install-nix-action@7ac1ec25491415c381d9b62f0657c7a028df52a7 # v24
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: rustup update
-        run: rustup update
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Update stable Rust for cross
+        run: rustup update stable
       - name: Show cargo version
-        run: cargo --version
+        run: rustup run "$RUST_VERSION" cargo --version
       - name: Show rustc version
-        run: rustc --version
+        run: rustup run "$RUST_VERSION" rustc --version
       - name: Update versions
         run: |
           export VERSION_SHA="${{ github.ref_name }}:${{ github.sha }}"
           sed -i "s/\"0.0.0\"/\"${VERSION_SHA}\"/g" src/main.rs
       - name: Install cross
         run: |
-          cargo install cross --git https://github.com/cross-rs/cross
+          cargo install cross --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b --locked
       - name: Fetch
+        # Each toolchain fetches for itself, as in CI.
         run: |
+          rustup run "$RUST_VERSION" cargo fetch --locked
+          nix develop -c cargo fetch --locked
           cargo fetch --locked
       - name: Build x86_64-unknown-linux-gnu
         run: |
-          cargo build --target=x86_64-unknown-linux-gnu --release --frozen
+          rustup run "$RUST_VERSION" cargo build --target=x86_64-unknown-linux-gnu --release --frozen
       - name: Test x86_64-unknown-linux-gnu
         run: |
-          cargo test --target=x86_64-unknown-linux-gnu --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 1
+          rustup run "$RUST_VERSION" cargo test --target=x86_64-unknown-linux-gnu --release --frozen --workspace --features cli_tests -- --nocapture --test-threads 1
       - name: Build x86_64-unknown-linux-musl using Nix
         run: |
           cargo clean && nix develop -c cargo build --target=x86_64-unknown-linux-musl --release --frozen
@@ -75,7 +88,7 @@ jobs:
             tar cvzf ${i}.tar.gz $i
             sha512sum ${i}.tar.gz $i/* >> sha512-manifest-checksums.txt
           done
-      - uses: ncipollo/release-action@v1
+      - uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
           artifacts: "frozenkrill-x86_64-linux.tar.gz,frozenkrill-armv7-linux.tar.gz,frozenkrill-aarch64-linux.tar.gz,sha512-manifest-checksums.txt"
           bodyFile: "Release.md"
