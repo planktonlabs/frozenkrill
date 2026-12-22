@@ -156,7 +156,8 @@ pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Pat
 pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     let allowed = [
         PsbtSighashType::from(EcdsaSighashType::All),
-        // Taproot's default commits to the whole transaction just like SIGHASH_ALL
+        // Taproot's default commits to the whole transaction just like SIGHASH_ALL.
+        // `verified_fee` refuses it on other inputs, once their spent outputs are verified.
         PsbtSighashType::from(TapSighashType::Default),
     ];
     for (index, input) in psbt.inputs.iter().enumerate() {
@@ -177,6 +178,9 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
 /// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
 /// signatures of two such sessions into a transaction with a huge one. So every input, ours or
 /// not, must include its full previous transaction, whose txid the signature does commit to.
+///
+/// It also refuses sighash type 0x00 (Taproot's SIGHASH_DEFAULT) on an input whose verified
+/// spent output isn't P2TR: ECDSA signing rejects that type, so the input would be skipped.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
     anyhow::ensure!(
         !psbt.unsigned_tx.output.is_empty(),
@@ -223,6 +227,11 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
                 "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
             );
         }
+        anyhow::ensure!(
+            input.sighash_type != Some(TapSighashType::Default.into())
+                || output.script_pubkey.is_p2tr(),
+            "Input {index} ({outpoint}) requests sighash type 0x00 (SIGHASH_DEFAULT), which frozenkrill accepts only on Taproot inputs, refusing to sign"
+        );
         spent = spent
             .checked_add(output.value)
             .context("The sum of the PSBT input amounts overflows, refusing to sign")?;
