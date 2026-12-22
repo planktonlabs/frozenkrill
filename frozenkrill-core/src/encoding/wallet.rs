@@ -271,173 +271,145 @@ pub fn serialize_descriptor_descriptor_pk(
     d: &Descriptor<DescriptorPublicKey>,
     w: &mut BufWriter<impl Write>,
 ) -> anyhow::Result<()> {
+    use miniscript::descriptor::{ShInner, WshInner};
+
     match d {
-        Descriptor::Bare(_d) => {
-            VarInt::ZERO.serialize(w)?;
-            todo!("Bare isn't supported")
-        }
         Descriptor::Pkh(d) => {
             VarInt::ONE.serialize(w)?;
-            serialize_descriptor_pk(d.as_inner(), w)?;
+            serialize_descriptor_pk(d.as_inner(), w)
         }
         Descriptor::Wpkh(d) => {
             VarInt(2).serialize(w)?;
-            serialize_descriptor_pk(d.as_inner(), w)?;
+            serialize_descriptor_pk(d.as_inner(), w)
         }
-        Descriptor::Sh(d) => {
-            VarInt(3).serialize(w)?;
-            match d.as_inner() {
-                miniscript::descriptor::ShInner::Wsh(d) => {
-                    VarInt::ZERO.serialize(w)?;
-                    match d.as_inner() {
-                        miniscript::descriptor::WshInner::SortedMulti(_d) => {
-                            VarInt::ZERO.serialize(w)?;
-                            todo!("Sh(Wsh sorted) isn't supported (yet)")
-                        }
-                        miniscript::descriptor::WshInner::Ms(_d) => {
-                            VarInt::ONE.serialize(w)?;
-                            todo!("Sh(Wsh) isn't supported (yet)")
-                        }
-                    }
-                }
-                miniscript::descriptor::ShInner::Wpkh(d) => {
-                    VarInt::ONE.serialize(w)?;
-                    serialize_descriptor_pk(d.as_inner(), w)?;
-                }
-                miniscript::descriptor::ShInner::SortedMulti(d) => {
-                    VarInt(2).serialize(w)?;
-                    VarInt::try_from(d.k())?.serialize(w)?;
-                    let pks = d.pks();
-                    VarInt::try_from(pks.len())?.serialize(w)?;
-                    for pk in pks {
-                        serialize_descriptor_pk(pk, w)?;
-                    }
-                }
-                miniscript::descriptor::ShInner::Ms(_d) => {
-                    VarInt(3).serialize(w)?;
-                    todo!("Sh(Ms) isn't supported (yet)")
-                }
+        Descriptor::Sh(d) => match d.as_inner() {
+            ShInner::Wpkh(d) => {
+                VarInt(3).serialize(w)?;
+                VarInt::ONE.serialize(w)?;
+                serialize_descriptor_pk(d.as_inner(), w)
             }
-        }
-        Descriptor::Wsh(d) => {
-            VarInt(4).serialize(w)?;
-            match d.as_inner() {
-                miniscript::descriptor::WshInner::SortedMulti(d) => {
-                    VarInt::ZERO.serialize(w)?;
-                    VarInt::try_from(d.k())?.serialize(w)?;
-                    let pks = d.pks();
-                    VarInt::try_from(pks.len())?.serialize(w)?;
-                    for pk in pks {
-                        serialize_descriptor_pk(pk, w)?;
-                    }
-                }
-                miniscript::descriptor::WshInner::Ms(_d) => {
-                    VarInt::ONE.serialize(w)?;
-                    todo!("Wsh(Ms) isn't supported (yet)")
-                }
+            ShInner::SortedMulti(d) => {
+                VarInt(3).serialize(w)?;
+                VarInt(2).serialize(w)?;
+                serialize_sorted_multi(d.k(), d.pks(), w)
             }
-        }
-        Descriptor::Tr(_d) => {
-            VarInt(5).serialize(w)?;
-            todo!("Taproot isn't supported (yet)")
-        }
-    };
+            _ => bail!("Unsupported Sh descriptor"),
+        },
+        Descriptor::Wsh(d) => match d.as_inner() {
+            WshInner::SortedMulti(d) => {
+                VarInt(4).serialize(w)?;
+                VarInt::ZERO.serialize(w)?;
+                serialize_sorted_multi(d.k(), d.pks(), w)
+            }
+            _ => bail!("Unsupported Wsh descriptor"),
+        },
+        _ => bail!("Unsupported descriptor type"),
+    }
+}
+
+fn serialize_sorted_multi(
+    required: usize,
+    keys: &[DescriptorPublicKey],
+    w: &mut BufWriter<impl Write>,
+) -> anyhow::Result<()> {
+    VarInt::try_from(required)?.serialize(w)?;
+    VarInt::try_from(keys.len())?.serialize(w)?;
+    for key in keys {
+        serialize_descriptor_pk(key, w)?;
+    }
     Ok(())
 }
 
 pub fn deserialize_descriptor_descriptor_pk(
     r: &mut BufReader<impl Read>,
 ) -> anyhow::Result<Descriptor<DescriptorPublicKey>> {
+    use miniscript::descriptor::{Pkh, Sh, Wpkh, Wsh};
+
     match VarInt::deserialize(r)? {
-        VarInt::ZERO => todo!("Bare isn't supported"),
-        VarInt::ONE => {
-            let d = deserialize_descriptor_pk(r)?;
-            Ok(Descriptor::Pkh(miniscript::descriptor::Pkh::new(d)?))
-        }
-        VarInt(2) => {
-            let d = deserialize_descriptor_pk(r)?;
-            Ok(Descriptor::Wpkh(miniscript::descriptor::Wpkh::new(d)?))
-        }
+        VarInt::ONE => Ok(Descriptor::Pkh(Pkh::new(deserialize_descriptor_pk(r)?)?)),
+        VarInt(2) => Ok(Descriptor::Wpkh(Wpkh::new(deserialize_descriptor_pk(r)?)?)),
         VarInt(3) => match VarInt::deserialize(r)? {
-            VarInt::ZERO => {
-                match VarInt::deserialize(r)? {
-                    VarInt::ZERO => todo!("Sh(Wsh sorted) isn't supported (yet)"),
-                    VarInt::ONE => todo!("Sh(Wsh) isn't supported (yet)"),
-                    other => bail!(
-                        "Found unexpected varint: {other:?} while deserializing Sh(Wsh) Descriptor<DescriptorPublicKey>"
-                    ),
-                };
-            }
-            VarInt::ONE => {
-                let d = deserialize_descriptor_pk(r)?;
-                Ok(Descriptor::Sh(miniscript::descriptor::Sh::new_wpkh(d)?))
-            }
-            VarInt(2) => {
-                let k: usize = VarInt::deserialize(r)?.0.try_into()?;
-                let len = super::deserialize_length(r)?;
-                let mut pks = Vec::with_capacity(len);
-                for _ in 0..len {
-                    pks.push(deserialize_descriptor_pk(r)?);
-                }
-                Ok(Descriptor::Sh(miniscript::descriptor::Sh::new_sortedmulti(
-                    miniscript::Threshold::new(k, pks)?,
-                )?))
-            }
-            VarInt(3) => todo!("Sh(Ms) isn't supported (yet)"),
-            other => bail!(
-                "Found unexpected varint: {other:?} while deserializing Sh Descriptor<DescriptorPublicKey>"
-            ),
+            VarInt::ONE => Ok(Descriptor::Sh(Sh::new_wpkh(deserialize_descriptor_pk(r)?)?)),
+            VarInt(2) => Ok(Descriptor::Sh(Sh::new_sortedmulti(
+                deserialize_sorted_multi(r)?,
+            )?)),
+            kind => bail!("Unsupported Sh descriptor tag {kind:?}"),
         },
-        VarInt(4) => match VarInt::deserialize(r)? {
-            VarInt::ZERO => {
-                let k: usize = VarInt::deserialize(r)?.0.try_into()?;
-                let len = super::deserialize_length(r)?;
-                let mut pks = Vec::with_capacity(len);
-                for _ in 0..len {
-                    pks.push(deserialize_descriptor_pk(r)?);
-                }
-                Ok(Descriptor::Wsh(
-                    miniscript::descriptor::Wsh::new_sortedmulti(miniscript::Threshold::new(
-                        k, pks,
-                    )?)?,
-                ))
-            }
-            VarInt::ONE => todo!("Wsh(Ms) isn't supported (yet)"),
-            other => bail!(
-                "Found unexpected varint: {other:?} while deserializing Wsh Descriptor<DescriptorPublicKey>"
-            ),
-        },
-        VarInt(5) => todo!("Taproot isn't supported (yet)"),
-        other => bail!(
-            "Found unexpected varint: {other:?} while deserializing Descriptor<DescriptorPublicKey>"
-        ),
+        VarInt(4) => {
+            let kind = VarInt::deserialize(r)?;
+            ensure!(
+                kind == VarInt::ZERO,
+                "Unsupported Wsh descriptor tag {kind:?}"
+            );
+            Ok(Descriptor::Wsh(Wsh::new_sortedmulti(
+                deserialize_sorted_multi(r)?,
+            )?))
+        }
+        kind => bail!("Unsupported descriptor tag {kind:?}"),
     }
+}
+
+fn deserialize_sorted_multi<const MAX: usize>(
+    r: &mut BufReader<impl Read>,
+) -> anyhow::Result<miniscript::Threshold<DescriptorPublicKey, MAX>> {
+    let required = VarInt::deserialize(r)?.0.try_into()?;
+    let len = super::deserialize_length(r)?;
+    ensure!(
+        MAX == 0 || len <= MAX,
+        "Too many keys in sortedmulti: {len}"
+    );
+    let mut keys = Vec::new();
+    for _ in 0..len {
+        keys.push(deserialize_descriptor_pk(r)?);
+    }
+    Ok(miniscript::Threshold::new(required, keys)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::random_generation_utils::*;
+    use std::str::FromStr;
 
     #[test]
     fn test_serialization_deserialization() -> anyhow::Result<()> {
         use pretty_assertions::assert_eq;
         let mut rng = rand::rng();
         let secp = get_secp(&mut rng);
-        let mut ddpks = vec![
-            random_wpkh_descriptor(&secp, &mut rng)?,
-            random_pkh_descriptor(&secp, &mut rng)?,
-        ];
-        ddpks.extend(random_wsh_descriptors(10, &secp, &mut rng)?);
-        ddpks.extend(random_sh_descriptors(10, &secp, &mut rng)?);
-        for ddpk in ddpks {
+        for _ in 0..50 {
+            let pk = random_descriptor_pk(&secp, &mut rng)?;
             let mut w = BufWriter::new(Vec::new());
-            serialize_descriptor_descriptor_pk(&ddpk, &mut w)?;
+            serialize_descriptor_pk(&pk, &mut w)?;
             let w = w.into_inner()?;
-            let mut r = BufReader::new(w.as_slice());
-            let deserialized_ddpk = deserialize_descriptor_descriptor_pk(&mut r)?;
-            assert_eq!(ddpk, deserialized_ddpk);
+            assert_eq!(
+                pk,
+                deserialize_descriptor_pk(&mut BufReader::new(w.as_slice()))?
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn full_descriptor_codec_keeps_supported_tags() -> anyhow::Result<()> {
+        let key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        for (text, tags) in [
+            (format!("pkh({key})"), &[1][..]),
+            (format!("wpkh({key})"), &[2][..]),
+            (format!("sh(wpkh({key}))"), &[3, 1][..]),
+            (format!("sh(sortedmulti(1,{key}))"), &[3, 2][..]),
+            (format!("wsh(sortedmulti(1,{key}))"), &[4, 0][..]),
+        ] {
+            let descriptor = Descriptor::from_str(&text)?;
+            let mut writer = BufWriter::new(Vec::new());
+            serialize_descriptor_descriptor_pk(&descriptor, &mut writer)?;
+            let bytes = writer.into_inner()?;
+            assert!(bytes.starts_with(tags));
+            assert_eq!(
+                descriptor,
+                deserialize_descriptor_descriptor_pk(&mut BufReader::new(&bytes[..]))?
+            );
+        }
+        assert!(deserialize_descriptor_descriptor_pk(&mut BufReader::new(&[5][..])).is_err());
         Ok(())
     }
 }
