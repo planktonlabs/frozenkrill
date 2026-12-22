@@ -770,11 +770,22 @@ fn simpler(case: &Case) -> Vec<Case> {
         push(&|c: &mut Case| c.inputs[i].time = None);
         push(&|c: &mut Case| c.inputs[i].previous = None);
     }
+    // Dropping the last transaction or output keeps the indexes of the others.
+    push(&|c: &mut Case| {
+        c.txs.pop();
+    });
     for t in 0..case.txs.len() {
+        push(&|c: &mut Case| {
+            c.txs[t].outputs.pop();
+        });
         for o in 0..case.txs[t].outputs.len() {
             push(&|c: &mut Case| c.txs[t].outputs[o].sats = 0);
             push(&|c: &mut Case| c.txs[t].outputs[o].sats /= 2);
+            push(&|c: &mut Case| c.txs[t].outputs[o].script = 0);
         }
+    }
+    for i in 0..case.points.len() {
+        push(&|c: &mut Case| c.points[i].vout = 0);
     }
     push(&|c: &mut Case| c.flags = None);
     push(&|c: &mut Case| c.fallback = 0);
