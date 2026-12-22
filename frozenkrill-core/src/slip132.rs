@@ -330,13 +330,10 @@ impl KeyVersion {
     }
 
     /// Constructs [`KeyVersion`] from a Base58-encoded extended key string.
-    ///
-    /// # Panics
-    /// If the string does not contain at least 5 characters.
     #[inline]
     pub fn from_xkey_str(key: &str) -> Result<KeyVersion, anyhow::Error> {
         let xkey = base58::decode(key)?;
-        KeyVersion::from_slice(&xkey[..4]).context("unknown key version")
+        Ok(KeyVersion::from_bytes(version_prefix(&xkey)?))
     }
 
     /// Constructs [`KeyVersion`] from a fixed 4 bytes values
@@ -625,6 +622,12 @@ impl VersionResolver for DefaultResolver {
     }
 }
 
+fn version_prefix(data: &[u8]) -> anyhow::Result<[u8; 4]> {
+    data.get(..4)
+        .and_then(|prefix| prefix.try_into().ok())
+        .context("extended key is too short")
+}
+
 /// Trait for building standard BIP32 extended keys from SLIP132 variant.
 pub trait FromSlip132 {
     /// Constructs standard BIP32 extended key from SLIP132 string.
@@ -637,9 +640,7 @@ impl FromSlip132 for Xpub {
     fn from_slip132_str(s: &str) -> Result<Self, anyhow::Error> {
         let mut data = base58::decode_check(s)?;
 
-        let mut prefix = [0u8; 4];
-        prefix.copy_from_slice(&data[0..4]);
-        let slice = match prefix {
+        let slice = match version_prefix(&data)? {
             VERSION_MAGIC_XPUB
             | VERSION_MAGIC_YPUB
             | VERSION_MAGIC_ZPUB
@@ -666,9 +667,7 @@ impl FromSlip132 for Xpriv {
     fn from_slip132_str(s: &str) -> Result<Self, anyhow::Error> {
         let mut data = base58::decode_check(s)?;
 
-        let mut prefix = [0u8; 4];
-        prefix.copy_from_slice(&data[0..4]);
-        let slice = match prefix {
+        let slice = match version_prefix(&data)? {
             VERSION_MAGIC_XPRV
             | VERSION_MAGIC_YPRV
             | VERSION_MAGIC_ZPRV
@@ -1533,6 +1532,15 @@ mod test {
         );
 
         assert!(DefaultResolver::make_prv(&KeyVersion([0, 0, 0, 0])).is_none());
+    }
+
+    #[test]
+    fn short_slip132_str_is_rejected() {
+        for len in 0..4 {
+            let short = base58::encode_check(&[4u8; 3][..len]);
+            assert!(Xpub::from_slip132_str(&short).is_err());
+            assert!(Xpriv::from_slip132_str(&short).is_err());
+        }
     }
 
     #[test]

@@ -326,6 +326,12 @@ pub struct AddressInfo {
     pub index: u32,
 }
 
+fn address_range_end(start: u32, quantity: u32) -> anyhow::Result<u32> {
+    start
+        .checked_add(quantity)
+        .with_context(|| format!("Can't derive {quantity} addresses starting at index {start}"))
+}
+
 #[derive(Clone)]
 pub struct SingleSigWalletDescriptionV0 {
     pub mnemonic: Arc<Secret<bip39::Mnemonic>>,
@@ -408,7 +414,7 @@ impl SingleSigWalletDescriptionV0 {
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Vec<DerivedAddress>> {
         use rayon::prelude::*;
-        (start..(start + quantity))
+        (start..address_range_end(start, quantity)?)
             .into_par_iter()
             .map(|i| {
                 let i = bitcoin::bip32::ChildNumber::from_normal_idx(i)?;
@@ -946,7 +952,7 @@ impl MultiSigWalletDescriptionV0 {
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Vec<AddressInfo>> {
         use rayon::prelude::*;
-        (start..(start + quantity))
+        (start..address_range_end(start, quantity)?)
             .into_par_iter()
             .map(|i| {
                 let w = descriptor.derived_descriptor(secp, i)?;
@@ -1147,6 +1153,8 @@ impl MultiSigCompactWalletDescriptionV0 {
             .context("error decoding 'required' field from multisig configuration")?;
         let total = get_u32(&mut data)
             .context("error decoding 'total' field from multisig configuration")?;
+        // Validated before total sizes the sets below
+        let configuration = MultisigType::new(required, total)?;
         fn get_descriptors(
             n: u32,
             data: &mut BufReader<impl Read>,
@@ -1167,7 +1175,7 @@ impl MultiSigCompactWalletDescriptionV0 {
         let change_descriptors = get_descriptors(total, &mut data)
             .context("error decoding change descriptor from multisig")?;
         Ok(Self {
-            configuration: MultisigType { required, total },
+            configuration,
             receiving_descriptors,
             change_descriptors,
         })
@@ -1837,6 +1845,34 @@ mod tests {
             MultisigJsonWalletDescriptionV0::validate_same(&json, &m, &secp)?,
             Err(MultiSigValidationError::OutputDescriptorMismatch)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_untrusted_sizes_are_rejected() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let mnemonic = Mnemonic::from_entropy(&[0; 16])?;
+        let w = SingleSigWalletDescriptionV0::generate(
+            Arc::new(Secret::from(Box::new(mnemonic))),
+            &None,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+            &secp,
+        )?;
+        assert!(w.derive_receiving_addresses(u32::MAX, 2, &secp).is_err());
+        let descriptor = w.receiving_multisig_public_descriptor();
+        let m = MultiSigCompactWalletDescriptionV0::new(
+            MultisigType::new(1, 1)?,
+            [descriptor.clone()].into(),
+            [descriptor].into(),
+        )?
+        .to_description(vec![], Network::Bitcoin, ScriptType::SegwitNative)?;
+        assert!(m.derive_receiving_addresses(u32::MAX, 2, &secp).is_err());
+        // required 1, total u32::MAX, then two descriptor sets that never come
+        let data = [1, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 2];
+        assert!(
+            MultiSigCompactWalletDescriptionV0::deserialize(BufReader::new(&data[..])).is_err()
+        );
         Ok(())
     }
 

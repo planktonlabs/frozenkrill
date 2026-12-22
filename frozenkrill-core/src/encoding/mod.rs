@@ -142,6 +142,19 @@ impl TryFrom<usize> for VarInt {
     }
 }
 
+/// Longest length prefix accepted when decoding. What this crate encodes (keys, derivation paths,
+/// key lists) is far shorter, so this only stops corrupt input from allocating without bound.
+pub const MAX_DECODED_LENGTH: usize = 1024;
+
+pub(crate) fn deserialize_length<R: BufRead + ?Sized>(r: &mut R) -> anyhow::Result<usize> {
+    let len = VarInt::deserialize(r)?.0;
+    anyhow::ensure!(
+        len <= MAX_DECODED_LENGTH as u64,
+        "Length {len} is over the limit of {MAX_DECODED_LENGTH}"
+    );
+    Ok(len.try_into()?)
+}
+
 pub fn serialize_string(s: &str, w: &mut BufWriter<impl Write>) -> anyhow::Result<()> {
     VarInt::try_from(s.len())?.serialize(w)?;
     w.write_all(s.as_bytes())?;
@@ -149,7 +162,7 @@ pub fn serialize_string(s: &str, w: &mut BufWriter<impl Write>) -> anyhow::Resul
 }
 
 pub fn deserialize_string(r: &mut BufReader<impl Read>) -> anyhow::Result<String> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+    let len = deserialize_length(r)?;
     let mut buffer = vec![0u8; len];
     r.read_exact(&mut buffer)?;
     let s = String::from_utf8(buffer)?;
@@ -168,7 +181,7 @@ pub fn serialize_varint_vector(
 }
 
 pub fn deserialize_varint_vector(r: &mut BufReader<impl Read>) -> anyhow::Result<Vec<VarInt>> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+    let len = deserialize_length(r)?;
     let mut buffer: Vec<VarInt> = Vec::with_capacity(len);
     for _ in 0..len {
         buffer.push(VarInt::deserialize(r)?);
@@ -183,8 +196,22 @@ pub fn serialize_byte_vector(vector: &[u8], w: &mut BufWriter<impl Write>) -> an
 }
 
 pub fn deserialize_byte_vector(r: &mut BufReader<impl Read>) -> anyhow::Result<Vec<u8>> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+    let len = deserialize_length(r)?;
     let mut buffer = vec![0u8; len];
     r.read_exact(&mut buffer)?;
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_huge_length_is_rejected() {
+        // A length of 2^56 followed by no data
+        let data = [0xFF, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(deserialize_byte_vector(&mut BufReader::new(&data[..])).is_err());
+        assert!(deserialize_varint_vector(&mut BufReader::new(&data[..])).is_err());
+        assert!(deserialize_string(&mut BufReader::new(&data[..])).is_err());
+    }
 }

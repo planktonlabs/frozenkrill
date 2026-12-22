@@ -244,7 +244,7 @@ pub fn serialize_derivation_paths(
 }
 
 pub fn deserialize_derivation_paths(r: &mut BufReader<impl Read>) -> anyhow::Result<DerivPaths> {
-    let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+    let len = super::deserialize_length(r)?;
     let mut paths = Vec::with_capacity(len);
     for _ in 0..len {
         paths.push(deserialize_derivation_path(r)?);
@@ -371,7 +371,7 @@ pub fn deserialize_descriptor_descriptor_pk(
             }
             VarInt(2) => {
                 let k: usize = VarInt::deserialize(r)?.0.try_into()?;
-                let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+                let len = super::deserialize_length(r)?;
                 let mut pks = Vec::with_capacity(len);
                 for _ in 0..len {
                     pks.push(deserialize_descriptor_pk(r)?);
@@ -388,7 +388,7 @@ pub fn deserialize_descriptor_descriptor_pk(
         VarInt(4) => match VarInt::deserialize(r)? {
             VarInt::ZERO => {
                 let k: usize = VarInt::deserialize(r)?.0.try_into()?;
-                let len: usize = VarInt::deserialize(r)?.0.try_into()?;
+                let len = super::deserialize_length(r)?;
                 let mut pks = Vec::with_capacity(len);
                 for _ in 0..len {
                     pks.push(deserialize_descriptor_pk(r)?);
