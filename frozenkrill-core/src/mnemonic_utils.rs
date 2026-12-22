@@ -2,6 +2,7 @@ use anyhow::{Context, bail};
 use bitcoin::bip158::{BitStreamReader, BitStreamWriter};
 use rand_core::CryptoRng;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub fn complete_words_with_checksum(
     rng: &mut impl CryptoRng,
@@ -12,12 +13,11 @@ pub fn complete_words_with_checksum(
         "Only 11 or 23 words inputs are supported, got {}",
         words.len()
     );
-    let mut data = Vec::new();
-    let mut writer = BitStreamWriter::new(&mut data);
-    let mut mnemonic = Vec::new();
+    // Room for 32 bytes of entropy and the checksum byte, so the buffer never reallocates
+    let mut data = Zeroizing::new(Vec::with_capacity(33));
+    let mut writer = BitStreamWriter::new(&mut *data);
     for word in words {
         if let Ok(idx) = WORDS.binary_search(&word.as_str()) {
-            mnemonic.push(idx);
             writer.write(idx as u64, 11)?;
         } else {
             bail!("Mnemonic contains an unknown word")

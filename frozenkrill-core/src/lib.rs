@@ -185,9 +185,7 @@ pub fn generate_encrypted_encoded_singlesig_wallet_standard(
                 )?;
             json_wallet_description.expose_secret().to_vec()?
         };
-        SecretBox::from(Box::new(
-            compress(json.expose_secret()).context("failure compressing json")?,
-        ))
+        compress(json.expose_secret()).context("failure compressing json")?
     };
     let mut ciphertext = default_encrypt(&header_key, &header_nonce, &compressed)
         .context("failure encrypting compressed json")?;
@@ -343,8 +341,10 @@ pub fn generate_encrypted_encoded_multisig_wallet(
             compress(&wallet.serialize()?).context("failure compressing compact wallet")?
         }
     };
-    debug!("Serialized wallet with length {}", serialized.len());
-    let serialized = SecretBox::from(Box::new(serialized));
+    debug!(
+        "Serialized wallet with length {}",
+        serialized.expose_secret().len()
+    );
     let mut ciphertext = default_encrypt(&header_key, &header_nonce, &serialized)
         .context("failure encrypting compressed json")?;
     let header = DecodedHeaderV0::new(

@@ -24,6 +24,7 @@ use bitcoin::NetworkKind;
 use bitcoin::base58::{self};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Magical version bytes for xpub: bitcoin mainnet public key for P2PKH or P2SH
 pub const VERSION_MAGIC_XPUB: [u8; 4] = [0x04, 0x88, 0xB2, 0x1E];
@@ -330,13 +331,10 @@ impl KeyVersion {
     }
 
     /// Constructs [`KeyVersion`] from a Base58-encoded extended key string.
-    ///
-    /// # Panics
-    /// If the string does not contain at least 5 characters.
     #[inline]
     pub fn from_xkey_str(key: &str) -> Result<KeyVersion, anyhow::Error> {
-        let xkey = base58::decode(key)?;
-        KeyVersion::from_slice(&xkey[..4]).context("unknown key version")
+        let xkey = Zeroizing::new(base58::decode(key)?);
+        Ok(KeyVersion::from_bytes(version_prefix(&xkey)?))
     }
 
     /// Constructs [`KeyVersion`] from a fixed 4 bytes values
@@ -625,6 +623,12 @@ impl VersionResolver for DefaultResolver {
     }
 }
 
+fn version_prefix(data: &[u8]) -> anyhow::Result<[u8; 4]> {
+    data.get(..4)
+        .and_then(|prefix| prefix.try_into().ok())
+        .context("extended key is too short")
+}
+
 /// Trait for building standard BIP32 extended keys from SLIP132 variant.
 pub trait FromSlip132 {
     /// Constructs standard BIP32 extended key from SLIP132 string.
@@ -637,9 +641,7 @@ impl FromSlip132 for Xpub {
     fn from_slip132_str(s: &str) -> Result<Self, anyhow::Error> {
         let mut data = base58::decode_check(s)?;
 
-        let mut prefix = [0u8; 4];
-        prefix.copy_from_slice(&data[0..4]);
-        let slice = match prefix {
+        let slice = match version_prefix(&data)? {
             VERSION_MAGIC_XPUB
             | VERSION_MAGIC_YPUB
             | VERSION_MAGIC_ZPUB
@@ -664,11 +666,9 @@ impl FromSlip132 for Xpub {
 
 impl FromSlip132 for Xpriv {
     fn from_slip132_str(s: &str) -> Result<Self, anyhow::Error> {
-        let mut data = base58::decode_check(s)?;
+        let mut data = Zeroizing::new(base58::decode_check(s)?);
 
-        let mut prefix = [0u8; 4];
-        prefix.copy_from_slice(&data[0..4]);
-        let slice = match prefix {
+        let slice = match version_prefix(&data)? {
             VERSION_MAGIC_XPRV
             | VERSION_MAGIC_YPRV
             | VERSION_MAGIC_ZPRV
@@ -710,9 +710,9 @@ impl ToSlip132 for Xpub {
 impl ToSlip132 for Xpriv {
     fn to_slip132_string(&self, key_application: KeyApplication, network: NetworkKind) -> String {
         let key_version = DefaultResolver::resolve(network, key_application, true);
-        let mut xpriv = self.encode();
+        let mut xpriv = Zeroizing::new(self.encode());
         xpriv[0..4].copy_from_slice(key_version.as_slice());
-        base58::encode_check(&xpriv)
+        base58::encode_check(xpriv.as_slice())
     }
 }
 
@@ -1533,6 +1533,15 @@ mod test {
         );
 
         assert!(DefaultResolver::make_prv(&KeyVersion([0, 0, 0, 0])).is_none());
+    }
+
+    #[test]
+    fn short_slip132_str_is_rejected() {
+        for len in 0..4 {
+            let short = base58::encode_check(&[4u8; 3][..len]);
+            assert!(Xpub::from_slip132_str(&short).is_err());
+            assert!(Xpriv::from_slip132_str(&short).is_err());
+        }
     }
 
     #[test]

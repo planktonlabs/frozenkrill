@@ -7,7 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use secrecy::{ExposeSecret, SecretBox, SecretString};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
+use zeroize::Zeroizing;
 type Secret<T> = SecretBox<T>;
 
 use crate::wallet_description::{KEY_SIZE, SALT_SIZE};
@@ -87,6 +88,16 @@ impl KeyDerivationDifficulty {
         }
     }
 
+    /// How many derivations batch work runs at once. Each one holds its whole memory limit, so
+    /// two derivations share up to 1 GiB. Very hard needs 2 GiB for one derivation.
+    pub const fn max_parallel_derivations(&self) -> usize {
+        if self.argon2_difficulty_params().mem_limit_kbytes <= 512 * 1024 {
+            2
+        } else {
+            1
+        }
+    }
+
     pub const fn estimate_time(&self) -> &str {
         match self {
             KeyDerivationDifficulty::Easy => "min 2-4s",
@@ -112,8 +123,8 @@ fn libsodium_argon2id_derive_key(
     salt: &[u8; SALT_SIZE],
     ops_limit: usize,
     mem_limit_kbytes: usize,
-) -> anyhow::Result<[u8; KEY_SIZE]> {
-    let mut key = [0u8; KEY_SIZE];
+    key: &mut [u8; KEY_SIZE],
+) -> anyhow::Result<()> {
     let mem_limit_bytes = mem_limit_kbytes * 1024;
     alkali::hash::pbkdf::argon2id::derive_key(
         password,
@@ -122,7 +133,7 @@ fn libsodium_argon2id_derive_key(
         mem_limit_bytes,
         &mut key[..],
     )?;
-    Ok(key)
+    Ok(())
 }
 
 fn _default_derive_key(
@@ -134,13 +145,15 @@ fn _default_derive_key(
     // note that if keyfiles is empty the resulting password will be the original password
     let password = generate_password_with_keyfiles(password, salt, keyfiles)?;
     let argon2_difficulty_params = difficulty.argon2_difficulty_params();
-    let key_array = libsodium_argon2id_derive_key(
+    // Derived in place so no copy of the key is left behind
+    let mut key = Secret::from(Box::new([0u8; KEY_SIZE]));
+    libsodium_argon2id_derive_key(
         password.expose_secret(),
         salt,
         argon2_difficulty_params.ops_limit.try_into()?,
         argon2_difficulty_params.mem_limit_kbytes.try_into()?,
+        key.expose_secret_mut(),
     )?;
-    let key = Secret::from(Box::new(key_array));
     Ok(key)
 }
 
@@ -178,7 +191,7 @@ fn generate_password_with_keyfiles(
 ) -> anyhow::Result<SecretBox<Vec<u8>>> {
     let mut hashes = Vec::with_capacity(keyfiles.len());
     for keyfile in keyfiles {
-        let mut hasher = blake3::Hasher::new_derive_key(KEYFILES_CONTEXT);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(KEYFILES_CONTEXT));
         let f = OpenOptions::new()
             .read(true)
             .open(keyfile)
@@ -187,12 +200,21 @@ fn generate_password_with_keyfiles(
             .with_context(|| format!("failure reading keyfile {}", keyfile.display()))?;
         hasher.update(password.expose_secret().as_bytes());
         hasher.update(salt);
-        hashes.push(hasher.finalize().as_bytes().to_vec());
+        hashes.push(Zeroizing::new(hasher.finalize()));
     }
-    hashes.sort();
-    let mut concatenated_hashes = hashes.concat();
-    concatenated_hashes.extend(password.expose_secret().as_bytes());
-    Ok(SecretBox::from(Box::new(concatenated_hashes)))
+    // Sorted by reference so the hashes aren't copied around
+    let mut sorted: Vec<_> = hashes.iter().map(|h| h.as_bytes()).collect();
+    sorted.sort();
+    let password = password.expose_secret().as_bytes();
+    // Exact capacity: the buffer never reallocates, which would leave an unwiped copy
+    let mut concatenated = Secret::from(Box::new(Vec::with_capacity(
+        sorted.len() * blake3::OUT_LEN + password.len(),
+    )));
+    for hash in sorted {
+        concatenated.expose_secret_mut().extend_from_slice(hash);
+    }
+    concatenated.expose_secret_mut().extend_from_slice(password);
+    Ok(concatenated)
 }
 
 #[cfg(test)]
@@ -258,11 +280,13 @@ mod tests {
         let mem_limit = difficulty.mem_limit_kbytes;
 
         let libsodium_time = Instant::now();
-        let sodium_argon2_key = libsodium_argon2id_derive_key(
+        let mut sodium_argon2_key = [0u8; KEY_SIZE];
+        libsodium_argon2id_derive_key(
             &password,
             &salt,
             ops_limit.try_into()?,
             mem_limit.try_into()?,
+            &mut sodium_argon2_key,
         )?;
         dbg!(libsodium_time.elapsed());
         let rust_argon2_time = Instant::now();
@@ -299,6 +323,26 @@ mod tests {
             "a4cca66b4fa11239814965941b2d49f59543654cfd26ac547d8bf6de93d7546f616263313233"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn generate_password_with_two_keyfiles_test() -> anyhow::Result<()> {
+        // Pins hash sorting and chunked reads: the big keyfile spans several read buffers
+        let tempdir = tempfile::tempdir()?;
+        let big = tempdir.path().join("big");
+        create_file(&vec![7u8; 3 * 1024 * 1024 + 1], &big)?;
+        let small = tempdir.path().join("small");
+        create_file(b"other", &small)?;
+        let secret = generate_password_with_keyfiles(
+            &SecretString::new("abc123".into()),
+            &[123u8; 32],
+            &[small, big],
+        )?;
+        assert_eq!(
+            hex::encode(secret.expose_secret().as_slice()),
+            "310ad698391e3e914fa6b4ebd49fc4b74f47eb6a7b4d27c1b648b0abe91bd74d3b52adbf9a8a7ec3d9216541d942eedbf5eef7b1e922077c33aaad0acd6ec6fc616263313233"
+        );
         Ok(())
     }
 

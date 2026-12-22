@@ -916,7 +916,10 @@ impl InternetChecker for InternetCheckerImpl {
 
 fn reset_terminal(term: &Term) {
     // TODO: fully restore terminal
-    term.show_cursor().expect("to show cursor");
+    // Best effort on the way out: the terminal may be gone and the real error is reported anyway
+    if let Err(e) = term.show_cursor() {
+        log::debug!("Failure showing the cursor: {e}");
+    }
 }
 
 fn get_term_theme(use_simple_theme: bool) -> (Term, Box<dyn Theme>) {
@@ -1078,5 +1081,21 @@ fn ui_get_singlesig_wallet_description(
     match SinglesigJsonWalletDescriptionV0::validate_same(json_wallet_description, &w, secp)? {
         Ok(()) => Ok(w),
         Err(e) => bail!("Validation error: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use super::*;
+
+    #[test]
+    fn test_reset_terminal_survives_write_errors() -> anyhow::Result<()> {
+        // Writing to a read-only handle fails, like a closed or broken stderr
+        let term = Term::read_write_pair(File::open("/dev/null")?, File::open("/dev/null")?);
+        assert!(term.show_cursor().is_err());
+        reset_terminal(&term);
+        Ok(())
     }
 }
