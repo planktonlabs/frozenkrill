@@ -104,18 +104,19 @@ CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu cargo kani -p frozenkrill-core -Z st
 ```
 
 The [harnesses](../frozenkrill-core/src/psbt/policy/checks.rs) use `u8` tokens
-for IDs and scripts, like the Lean model. Each verified within 16 GiB:
+for IDs and scripts, like the Lean model. Each verified within 16 GiB, at most
+12 GB, in the solver time shown:
 
 | Harness | Bound | Time |
 | --- | --- | --- |
-| `compact_size_is_the_minimal_encoding` | every prefix of 9 bytes | 4 s |
-| `read_item_frames` | every input of up to 8 bytes | 6 s |
-| `read_map_round_trips` | every input of up to 8 bytes (two pairs) | 567 s |
-| `read_map_reads_encoded_pairs` | 2 pairs, keys of 1 to 3 bytes, values of 0 or 1 | 331 s |
-| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts | 220 s |
-| `signing_refuses_default_off_taproot` | 4 inputs, 4 outputs, all amounts | 275 s |
-| `sighash_types_that_commit` | 4 input maps, all values | 3 s |
-| [`record_flags`](../frozenkrill-core/src/psbt/v2/checks.rs) | every flag byte | 44 s |
+| `compact_size_is_the_minimal_encoding` | every prefix of 9 bytes | 2 s |
+| `read_item_frames` | every input of up to 8 bytes | 4 s |
+| `read_map_round_trips` | every input of up to 8 bytes (two pairs) | 411 s |
+| `read_map_reads_encoded_pairs` | 2 pairs, keys of 1 to 3 bytes, values of 0 or 1 | 86 s |
+| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts | 178 s |
+| `signing_refuses_default_off_taproot` | 4 inputs, 4 outputs, all amounts | 219 s |
+| `sighash_types_that_commit` | 4 input maps, all values | 2 s |
+| [`record_flags`](../frozenkrill-core/src/psbt/v2/checks.rs) | every flag byte | 34 s |
 
 They check that CompactSize decoding is exactly the minimal encoding; that an
 item takes its stated length or nothing; that an accepted map re-encodes to
