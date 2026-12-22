@@ -167,30 +167,31 @@ pub(crate) fn scripts_match<T, S: PartialEq>(
 /// an input, spends a distinct output and agrees with the full previous transaction, and that
 /// the amounts fit in 64 bits. When `signing`, DEFAULT is refused on non-Taproot inputs.
 ///
-/// `tx_inputs` counts the inputs of the unsigned transaction, and `spends` pairs them with the
-/// input maps. `earlier_spender(index)` returns the first earlier spend with the same outpoint.
+/// `spend` prepares a transaction input and its map once the counts and outpoint are checked.
+/// `earlier_spender(index)` returns the first earlier spend with the same outpoint.
 pub(crate) fn fee<T: PartialEq + Copy, S: PartialEq>(
-    spends: &[Spend<T, S>],
     tx_inputs: usize,
     maps: usize,
-    outputs: &[u64],
+    mut outputs: impl ExactSizeIterator<Item = u64>,
     signing: bool,
+    mut spend: impl FnMut(usize) -> Spend<T, S>,
     mut earlier_spender: impl FnMut(usize) -> Option<usize>,
 ) -> Result<u64, Refusal<T>> {
-    if outputs.is_empty() {
+    if outputs.len() == 0 {
         return Err(Refusal::NoOutputs);
     }
     if maps != tx_inputs {
         return Err(Refusal::MapCount);
     }
     let mut spent_total = 0u64;
-    for (index, spend) in spends.iter().enumerate() {
+    for index in 0..tx_inputs {
         if let Some(earlier) = earlier_spender(index) {
             return Err(Refusal::Duplicate { index, earlier });
         }
+        let spend = spend(index);
         let spent =
-            verified_spent(spend).map_err(|problem| Refusal::Previous { index, problem })?;
-        scripts_match(spend, &spent.coin.script, index)?;
+            verified_spent(&spend).map_err(|problem| Refusal::Previous { index, problem })?;
+        scripts_match(&spend, &spent.coin.script, index)?;
         if signing && spend.sighash == Some(SIGHASH_DEFAULT) && !spent.taproot {
             return Err(Refusal::DefaultNotTaproot { index });
         }
@@ -199,8 +200,7 @@ pub(crate) fn fee<T: PartialEq + Copy, S: PartialEq>(
             .ok_or(Refusal::InputOverflow)?;
     }
     let sent = outputs
-        .iter()
-        .try_fold(0u64, |sum, &sats| sum.checked_add(sats))
+        .try_fold(0u64, u64::checked_add)
         .ok_or(Refusal::OutputOverflow)?;
     spent_total.checked_sub(sent).ok_or(Refusal::Overspend {
         sent,
@@ -307,6 +307,49 @@ mod checks;
 mod tests {
     use super::*;
     use bitcoin::{VarInt, consensus::deserialize_partial};
+
+    #[test]
+    fn fee_checks_counts_and_duplicates_before_preparing_inputs() {
+        let spend = |_| -> Spend<u8, u8> { panic!("prepared an input before refusing") };
+        let first_input = |_| None;
+        assert_eq!(
+            fee(1, 1, [].into_iter(), false, spend, first_input),
+            Err(Refusal::NoOutputs)
+        );
+        assert_eq!(
+            fee(1, 0, [0].into_iter(), false, spend, first_input),
+            Err(Refusal::MapCount)
+        );
+        let prepare = |index| {
+            assert_eq!(index, 0);
+            Spend {
+                txid: 0u8,
+                sighash: None,
+                previous: Some(Previous {
+                    txid: 0,
+                    outputs: 1,
+                    spent: Some(Spent {
+                        coin: Coin {
+                            sats: 0,
+                            script: 0u8,
+                        },
+                        taproot: false,
+                    }),
+                }),
+                witness: None,
+                redeem: None,
+                witness_program: None,
+            }
+        };
+        assert_eq!(
+            fee(2, 2, [0].into_iter(), false, prepare, |index| (index == 1)
+                .then_some(0)),
+            Err(Refusal::Duplicate {
+                index: 1,
+                earlier: 0
+            })
+        );
+    }
 
     fn agrees_with_bitcoin(bytes: &[u8]) {
         let expected = deserialize_partial::<VarInt>(bytes)

@@ -298,11 +298,11 @@ impl Request {
     fn fee(&self, signing: bool) -> Result<u64, Refusal<u8>> {
         let points = &self.points[..self.paired()];
         fee(
-            &self.spends[..self.paired()],
             self.tx_inputs,
             self.maps,
-            &self.outputs[..self.output_count],
+            self.outputs[..self.output_count].iter().copied(),
             signing,
+            |index| self.spends[index],
             |index| points[..index].iter().position(|p| *p == points[index]),
         )
     }
@@ -331,7 +331,7 @@ impl Request {
     /// Whether every spend that requests DEFAULT spends a Taproot output.
     fn default_on_taproot(&self) -> bool {
         self.spends[..self.paired()].iter().all(|spend| {
-            spend.sighash != Some(SIGHASH_DEFAULT)
+            spend.sighash != Some(0)
                 || spend
                     .previous
                     .and_then(|previous| previous.spent)

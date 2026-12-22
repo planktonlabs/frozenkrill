@@ -189,24 +189,18 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
 
 fn check_fee(psbt: &Psbt, signing: bool) -> anyhow::Result<Amount> {
     let tx_inputs = &psbt.unsigned_tx.input;
-    let spends: Vec<_> = tx_inputs
-        .iter()
-        .zip(&psbt.inputs)
-        .map(|(tx_input, input)| spend(input, tx_input.previous_output))
-        .collect();
-    let outputs: Vec<u64> = psbt
+    let outputs = psbt
         .unsigned_tx
         .output
         .iter()
-        .map(|output| output.value.to_sat())
-        .collect();
+        .map(|output| output.value.to_sat());
     let mut first_spender = HashMap::new();
     policy::fee(
-        &spends,
         tx_inputs.len(),
         psbt.inputs.len(),
-        &outputs,
+        outputs,
         signing,
+        |index| spend(&psbt.inputs[index], tx_inputs[index].previous_output),
         |index| first_spender.insert(tx_inputs[index].previous_output, index),
     )
     .map(Amount::from_sat)
