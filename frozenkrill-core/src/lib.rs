@@ -1,3 +1,5 @@
+// Kani's fee check stubs a HashMap method, which names the allocator parameter.
+#![cfg_attr(kani, feature(allocator_api))]
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, bail, ensure};

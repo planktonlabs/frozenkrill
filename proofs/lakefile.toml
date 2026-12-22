@@ -1,0 +1,16 @@
+name = "frozenkrill"
+defaultTargets = ["Audit", "frozenkrill_oracle"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Frozenkrill"
+globs = ["Frozenkrill.+"]
+
+[[lean_lib]]
+name = "Audit"
+
+[[lean_exe]]
+name = "frozenkrill_oracle"
+root = "Frozenkrill.Oracle"
