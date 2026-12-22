@@ -16,7 +16,7 @@ impl Case {
     fn request(&self) -> anyhow::Result<Psbt> {
         let witness = ScriptBuf::from_bytes(vec![0x51]);
         let program = witness.to_p2wsh();
-        let script = if self.fault == "native" {
+        let script = if matches!(self.fault.as_str(), "native" | "unwrapped") {
             program.clone()
         } else {
             program.to_p2sh()
@@ -34,7 +34,7 @@ impl Case {
         i.redeem_script = Some(program);
         let tx = &mut p.unsigned_tx.input;
         match self.fault.as_str() {
-            "none" => {}
+            "none" | "unwrapped" => {}
             "missing" => i.non_witness_utxo = None,
             "txid" => tx[1].previous_output.txid = OutPoint::null().txid,
             "vout" => tx[1].previous_output.vout = 1,
@@ -47,6 +47,10 @@ impl Case {
             "redeem" => i.redeem_script = Some(foreign_script(2).to_p2wsh()),
             "witness" => i.witness_script = Some(foreign_script(2)),
             "native" | "implicit" => i.redeem_script = None,
+            "bareWitness" => {
+                i.redeem_script = None;
+                i.witness_script = Some(foreign_script(2));
+            }
             "noWitness" => i.witness_utxo = None,
             "short" => p.inputs.truncate(1),
             other => panic!("unknown mutation {other}"),
@@ -63,7 +67,7 @@ impl Case {
 #[test]
 fn signing_guard_matches_oracle() -> anyhow::Result<()> {
     let cases: Vec<Case> = serde_json::from_str(include_str!("../data/guard.json"))?;
-    assert_eq!(cases.len(), 3490);
+    assert_eq!(cases.len(), 128);
     for case in cases {
         let p = case.request()?;
         if case.fault == "short" {

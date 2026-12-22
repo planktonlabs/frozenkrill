@@ -17,7 +17,8 @@ structure GuardCase where
 
 def request (v : GuardCase) : Psbt := Id.run do
   let a : Output := ⟨v.first, 2⟩
-  let b : Output := ⟨v.second, if v.fault == "native" then 11 else 111⟩
+  let native := v.fault == "native" || v.fault == "unwrapped"
+  let b : Output := ⟨v.second, if native then 11 else 111⟩
   let i : Input := { previous := some ⟨0, [a]⟩, witness := some a }
   let j : Input := {
     previous := some ⟨1, [b]⟩
@@ -37,6 +38,7 @@ def request (v : GuardCase) : Psbt := Id.run do
   | "redeem" => replace { j with redeemScript := some 12 }
   | "witness" => replace { j with witnessScript := some 2 }
   | "native" | "implicit" => replace { j with redeemScript := none }
+  | "bareWitness" => replace { j with redeemScript := none, witnessScript := some 2 }
   | "noWitness" => replace { j with witness := none }
   | "short" => { p with inputs := [i] }
   | _ => p
@@ -72,18 +74,21 @@ def main (args : List String) : IO Unit := do
   if args == ["v2"] then
     IO.println (toJson v2Cases).pretty
     return
+  -- Each fault alone (sighash omitted) isolates one check of the guard.
   let faults := ["none", "missing", "txid", "vout", "duplicate", "amount", "script",
-                 "redeem", "witness", "native", "implicit", "noWitness", "short"]
+                 "redeem", "unwrapped", "witness", "bareWitness", "native", "implicit",
+                 "noWitness", "short"]
   let modes := [none, some 0, some 1, some 2, some 3, some 129, some 130, some 131]
+  let (a, b) := (1037, 511)
   let mut cases := #[]
-  for n in [:32] do
-    let a := 1000 + n * 37
-    let b := 500 + n * 11
-    for fault in faults do
-      for mode in modes do
-        cases := cases.push (exampleJson ⟨a, b, [a, n], mode, fault, none⟩)
-    for payments in [[], [0], [a+b], [a+b+1], [2^63-1, 2^63-1, 2]] do
-      cases := cases.push (exampleJson ⟨a, b, payments, none, "none", none⟩)
-  for b in [1, 2] do
-    cases := cases.push (exampleJson ⟨2^64-2, b, [0], none, "none", none⟩)
+  for fault in faults do
+    for mode in modes do
+      -- The first coin alone covers these payments, so dropping the second map is caught.
+      cases := cases.push (exampleJson ⟨a, b, [1000, 1], mode, fault, none⟩)
+  for payments in [[], [0], [a+b], [a+b+1], [2^63-1, 2^63-1, 2]] do
+    cases := cases.push (exampleJson ⟨a, b, payments, none, "none", none⟩)
+  -- Inputs at and past the 64-bit limit, then outputs past it with inputs at it.
+  -- Version 2 output amounts are signed, so each output stays below 2^63.
+  for (second, payments) in [(1, [0]), (2, [0]), (1, [2^63-1, 2^63-1, 2])] do
+    cases := cases.push (exampleJson ⟨2^64-2, second, payments, none, "none", none⟩)
   IO.println ("[\n" ++ String.intercalate ",\n" cases.toList ++ "\n]")
