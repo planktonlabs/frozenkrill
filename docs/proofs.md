@@ -57,11 +57,14 @@ Taproot and other spent outputs; absent, DEFAULT, ALL, NONE, SINGLE,
 ANYONECANPAY and arbitrary sighash values; amounts at zero and near the signed
 and unsigned 64-bit limits; required height and time locktimes, valid or not;
 fallback locktimes and modifiable flags. A long-running
-`frozenkrill_oracle fuzz` decides each case: the review fee
-(`ensure_sighash_all` and `verified_fee`), the signing fee
-(`validate_for_signing`), the v2 locktime and the flags after signing. Rust
-checks each case in memory, as PSBT v0 and as v2, then signs with a test wallet
-and expects one signature per wallet input exactly when signing is allowed.
+`frozenkrill_oracle fuzz` returns the fees for review and signing (or a refusal),
+the v2 locktime and the flags after signing. Rust checks review with
+`ensure_sighash_all` and `verified_fee`. It checks signing acceptance with
+`validate_for_signing`, which returns unit, and compares the accepted fee using
+`verified_fee`. Both checks run in memory and after decoding v0 and accepted v2
+requests. The test wallet then signs the decoded requests, or the in-memory
+request when the input/map counts differ. The test checks the signature count
+and the v2 flags.
 
 ```sh
 (cd proofs && lake build)
@@ -85,7 +88,7 @@ within 1,100 cases: removing any one of the 15 checks of the guard and
 signing rule, and nine changed rules (ANYONECANPAY masked, the nested witness
 program or implicit nesting, Taproot detection, DEFAULT refused in review,
 duplicates by txid, the v2 locktime choice, the time threshold and the flag
-update). The replayed cases alone catch every one of them.
+update). The review suite with the replayed cases catches all 24 faults.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with multisig wallets, Taproot keys, existing
@@ -118,21 +121,15 @@ for IDs and scripts, like the Lean model. Each verified within 16 GiB, at most
 | `sighash_types_that_commit` | 4 input maps, all values | 2 s |
 | [`record_flags`](../frozenkrill-core/src/psbt/v2/checks.rs) | every flag byte | 34 s |
 
-They check that CompactSize decoding is exactly the minimal encoding; that an
-item takes its stated length or nothing; that an accepted map re-encodes to
-the bytes it consumed with valid key types, proprietary identifiers and
-subtypes and no repeated key, and that encoded pairs are read back or refused
-when keys repeat; that the fee equals the Lean model's `admit`, written out
-again in the harness; that signing adds only the DEFAULT rule; and which
-sighash values pass. Each of 25 deliberate faults in the pure module made a
-harness fail: removing any of the 11 fee checks that compare tokens or amounts,
-the DEFAULT rule or the sighash check; the nested and implicit P2WSH changes,
-DEFAULT refused in review and ANYONECANPAY masked; any CompactSize minimality
-bound or item truncation; and removing the map reader's key type, proprietary
-identifier, subtype or repeated-key check. Over 10 bytes the round-trip
-harness ran out of memory.
+The map round trip checks the bytes consumed by each accepted map. The
+encoded-pair check also asserts that valid pairs are accepted. Both use the
+CompactSize decoder for key classification, which has its own encoding check.
+The fee harness compares against a Rust transcription of the Lean fee guard
+using 128-bit arithmetic. A separate harness checks which sighash values pass.
+Each of 25 deliberate faults in the pure module made a harness fail. The
+round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
 
-Left unchecked: the callers' hashing, lookups and error text (covered by the
-fuzzer and the tests); map insertion, which the harnesses model with a small
-array and the code does with `BTreeMap` and `HashMap`; the v2 field decoding
-and locktime choice (covered by the fuzzer); larger maps and requests.
+Kani leaves caller hashing, lookups and error formatting unchecked. The
+harnesses use a small array in place of `BTreeMap` and `HashMap`. The fuzzer
+exercises the v2 field decoding and locktime choice within the generator's
+scope. Larger maps and requests are outside the Kani bounds.

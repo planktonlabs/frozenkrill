@@ -58,7 +58,7 @@ struct InputMap {
     time: Option<u32>,
 }
 
-/// A signing request in the oracle's terms. Scripts are numbers: see `Scripts::script`.
+/// A signing request in the oracle's terms. Scripts are numbers: see `Harness::script`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Case {
     txs: Vec<Tx>,
@@ -560,15 +560,14 @@ impl Harness {
 
     /// Checks one case against the oracle's verdict in memory, as PSBT version 0 and as
     /// version 2, then signs.
-    fn check(&self, case: &Case, verdict: &Verdict) -> Result<(), String> {
+    fn check(&self, case: &Case, verdict: &Verdict) -> Result<bool, String> {
         let (psbt, owned) = self.build(case).map_err(|e| format!("building: {e:#}"))?;
         compare("in memory", &psbt, verdict)?;
-        let mut signed = psbt.clone();
-        let result = self.wallet.sign_psbt(&mut signed, &self.secp);
-        signs("in memory", result, verdict, owned)?;
         if case.points.len() != case.inputs.len() {
             // The wire format has exactly one input map per input.
-            return Ok(());
+            let mut psbt = psbt;
+            let result = self.wallet.sign_psbt(&mut psbt, &self.secp);
+            return signs("in memory", result, verdict, owned).map(|signed| signed > 0);
         }
         let v0 = SigningPsbt::from_bytes(&psbt.serialize())
             .map_err(|e| format!("version 0 refused: {e:#}"))?;
@@ -576,12 +575,12 @@ impl Harness {
             return Err("version 0 decoded as another version".into());
         }
         compare("version 0", v0.as_psbt(), verdict)?;
-        self.sign(v0, verdict, owned, None)?;
+        let signed = self.sign(v0, verdict, owned, None)?;
         let bytes = self
             .v2(case, &psbt)
             .map_err(|e| format!("encoding: {e:#}"))?;
         match (SigningPsbt::from_bytes(&bytes), verdict.lock) {
-            (Err(_), None) => Ok(()),
+            (Err(_), None) => Ok(signed),
             (Err(e), Some(_)) => Err(format!("version 2 refused: {e:#}")),
             (Ok(_), None) => Err("version 2 decoded, but the oracle refuses it".into()),
             (Ok(v2), Some(lock)) => {
@@ -590,7 +589,8 @@ impl Harness {
                     return Err(format!("version 2 locktime {actual}, oracle {lock}"));
                 }
                 compare("version 2", v2.as_psbt(), verdict)?;
-                self.sign(v2, verdict, owned, Some(case.flags))
+                self.sign(v2, verdict, owned, Some(case.flags))?;
+                Ok(signed)
             }
         }
     }
@@ -603,7 +603,7 @@ impl Harness {
         verdict: &Verdict,
         owned: usize,
         flags: Option<Option<u8>>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let before = request.serialize();
         let label = format!("version {}", request.version());
         let result = request.sign(&self.wallet, &self.secp);
@@ -619,7 +619,7 @@ impl Harness {
                 return Err(format!("{label}: flags {actual:?}, expected {expected:?}"));
             }
         }
-        Ok(())
+        Ok(signed > 0)
     }
 }
 
@@ -635,14 +635,16 @@ fn compare(label: &str, psbt: &Psbt, verdict: &Verdict) -> Result<(), String> {
         ));
     }
     let signing = validate_for_signing(psbt);
-    if signing.is_ok() != verdict.signing.is_some() {
+    // The public signing guard returns unit. Once it accepts, its fee is the verified fee.
+    let signing_fee_matches = verdict.signing.is_none_or(|expected| fee == Some(expected));
+    if signing.is_ok() != verdict.signing.is_some() || !signing_fee_matches {
         let error = signing
             .as_ref()
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         return Err(format!(
-            "{label}: signing allowed {}, oracle {:?} {error}",
+            "{label}: signing allowed {}, verified fee {fee:?}, oracle signing fee {:?} {error}",
             signing.is_ok(),
             verdict.signing
         ));
@@ -848,25 +850,27 @@ fn oracle_fuzz() -> anyhow::Result<()> {
         let case_seed = seed.wrapping_add(counts.cases);
         let case = generate(case_seed);
         let verdict = oracle.verdict(&case)?;
-        if let Err(problem) = harness.check(&case, &verdict) {
-            let (small, small_verdict) = shrink(&harness, &mut oracle, case, verdict)?;
-            let reason = harness.check(&small, &small_verdict).unwrap_err();
-            panic!(
-                "case seed {case_seed} disagrees with the oracle: {problem}\n\
+        let signed = match harness.check(&case, &verdict) {
+            Ok(signed) => signed,
+            Err(problem) => {
+                let (small, small_verdict) = shrink(&harness, &mut oracle, case, verdict)?;
+                let reason = harness.check(&small, &small_verdict).unwrap_err();
+                panic!(
+                    "case seed {case_seed} disagrees with the oracle: {problem}\n\
                  Rerun with FROZENKRILL_FUZZ_SEED={case_seed} FROZENKRILL_FUZZ_CASES=1.\n\
                  Minimized ({reason}):\n{}\nOracle verdict: {}",
-                serde_json::to_string(&small)?,
-                serde_json::to_string(&small_verdict)?
-            );
-        }
+                    serde_json::to_string(&small)?,
+                    serde_json::to_string(&small_verdict)?
+                );
+            }
+        };
         counts.cases += 1;
         counts.review_accepted += u64::from(verdict.review.is_some());
         counts.signing_accepted += u64::from(verdict.signing.is_some());
         counts.refused_only_for_signing +=
             u64::from(verdict.review.is_some() && verdict.signing.is_none());
         counts.v2_refused += u64::from(verdict.lock.is_none());
-        let owned = harness.build(&case)?.1;
-        counts.signed += u64::from(verdict.signing.is_some() && owned > 0);
+        counts.signed += u64::from(signed);
     }
     println!("{counts:?} in {:.1} s", start.elapsed().as_secs_f64());
     if counts.cases >= 10_000 {
