@@ -291,3 +291,6 @@ fn write_map(map: &Map, bytes: &mut Vec<u8>, include: impl Fn(u8) -> bool) {
     }
     bytes.push(0);
 }
+
+#[cfg(kani)]
+mod checks;
