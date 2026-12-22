@@ -1,4 +1,4 @@
-import Frozenkrill.V2
+import Frozenkrill.Fuzz
 import Lean.Data.Json
 
 open Frozenkrill Lean
@@ -73,6 +73,12 @@ def v2Cases : List Json := Id.run do
 def main (args : List String) : IO Unit := do
   if args == ["v2"] then
     IO.println (toJson v2Cases).pretty
+    return
+  if args == ["fuzz"] then
+    Fuzz.serve Fuzz.answer
+    return
+  if args == ["replay"] then
+    Fuzz.serve Fuzz.replay
     return
   -- Each fault alone (sighash omitted) isolates one check of the guard.
   let faults := ["none", "missing", "txid", "vout", "duplicate", "amount", "script",
