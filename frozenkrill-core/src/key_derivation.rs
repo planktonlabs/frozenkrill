@@ -168,15 +168,19 @@ pub fn default_derive_key(
         .context("failure deriving key, check if you have enough memory, perhaps try with a easier difficulty param")
 }
 
-fn copy_wide(mut reader: impl Read, hasher: &mut blake3::Hasher) -> io::Result<u64> {
-    let mut buffer = vec![0; 10 * 1024 * 1024];
-    let mut total = 0;
+/// Size of the buffer keyfiles are read through, reused for all of them
+const KEYFILE_BUFFER_SIZE: usize = 1024 * 1024;
+
+fn copy_wide(
+    mut reader: impl Read,
+    hasher: &mut blake3::Hasher,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return Ok(total),
+        match reader.read(buffer) {
+            Ok(0) => return Ok(()),
             Ok(n) => {
                 hasher.update_rayon(&buffer[..n]);
-                total += n as u64;
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -189,14 +193,21 @@ fn generate_password_with_keyfiles(
     salt: &[u8],
     keyfiles: &[PathBuf],
 ) -> anyhow::Result<SecretBox<Vec<u8>>> {
+    if keyfiles.is_empty() {
+        return Ok(Secret::from(Box::new(
+            password.expose_secret().as_bytes().to_vec(),
+        )));
+    }
     let mut hashes = Vec::with_capacity(keyfiles.len());
+    // Wiped on drop as it holds keyfile contents
+    let mut buffer = Zeroizing::new(vec![0; KEYFILE_BUFFER_SIZE]);
     for keyfile in keyfiles {
         let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(KEYFILES_CONTEXT));
         let f = OpenOptions::new()
             .read(true)
             .open(keyfile)
             .with_context(|| format!("failure opening keyfile {}", keyfile.display()))?;
-        copy_wide(f, &mut hasher)
+        copy_wide(f, &mut hasher, &mut buffer)
             .with_context(|| format!("failure reading keyfile {}", keyfile.display()))?;
         hasher.update(password.expose_secret().as_bytes());
         hasher.update(salt);
