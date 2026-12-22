@@ -38,13 +38,10 @@ fn read_item_frames() {
     let mut bytes = raw.as_slice();
     let result = read_item(&mut bytes);
     let len = usize::from(raw[0]);
-    match &result {
-        Ok(item) => {
-            assert!(len <= 2);
-            assert_eq!(*item, &raw[1..1 + len]);
-            assert_eq!(bytes, &raw[1 + len..]);
-        }
-        Err(_) => assert!(len > 2),
+    assert_eq!(result.is_ok(), len <= 2);
+    if let Ok(item) = &result {
+        assert_eq!(*item, &raw[1..1 + len]);
+        assert_eq!(bytes, &raw[1 + len..]);
     }
     forget(result);
 }
