@@ -6,7 +6,7 @@ warningAsError = true
 
 [[lean_lib]]
 name = "Frozenkrill"
-roots = ["Frozenkrill.Proofs"]
+globs = ["Frozenkrill.+"]
 
 [[lean_lib]]
 name = "Audit"

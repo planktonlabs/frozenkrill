@@ -1,5 +1,5 @@
 import Lean
-import Frozenkrill.Proofs
+import Frozenkrill.V2
 
 open Lean in
 run_cmd do
