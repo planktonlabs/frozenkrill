@@ -8,7 +8,9 @@ use std::{
 
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
-    anyhow, log,
+    anyhow,
+    bitcoin::psbt::{Input, PsbtSighashType},
+    log,
     psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
     utils::create_file,
     wallet_export::{MultisigJsonWalletPublicExportV0, SinglesigJsonWalletPublicExportV0},
@@ -651,10 +653,6 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
 #[cfg(feature = "cli_tests")]
 fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
-    let unproven_path = temp.path().join("unproven.psbt");
-    let mut unproven = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
-    unproven.inputs[0].non_witness_utxo = None;
-    save_psbt_file(&unproven, &unproven_path)?;
     let signed_path = temp.path().join("signed.psbt");
     let sign = |input: &str, output: &std::path::Path| {
         run_cli(&[
@@ -671,13 +669,30 @@ fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
     };
 
     // Refused without waiting for a password: nothing is typed here
-    let mut s = sign(&unproven_path.display().to_string(), &signed_path)?;
-    let refusal = s.expect("full previous transactions included")?;
-    let screen = String::from_utf8_lossy(refusal.before()).into_owned();
-    assert!(screen.contains("Input 0 ("), "{screen}");
-    assert!(!screen.contains("Password"), "{screen}");
-    s.expect(Eof)?;
-    assert!(!signed_path.exists());
+    type Refusal = (fn(&mut Input), &'static str);
+    let refusals: [Refusal; 2] = [
+        (
+            |i| i.non_witness_utxo = None,
+            "full previous transactions included",
+        ),
+        (
+            |i| i.sighash_type = Some(PsbtSighashType::from_u32(0)),
+            "accepts only on Taproot inputs",
+        ),
+    ];
+    for (n, (defect, says)) in refusals.into_iter().enumerate() {
+        let path = temp.path().join(format!("refused-{n}.psbt"));
+        let mut psbt = open_psbt_file("docs/examples/unsigned.psbt".as_ref())?;
+        defect(&mut psbt.inputs[0]);
+        save_psbt_file(&psbt, &path)?;
+        let mut s = sign(&path.display().to_string(), &signed_path)?;
+        let refusal = s.expect(says)?;
+        let screen = String::from_utf8_lossy(refusal.before()).into_owned();
+        assert!(screen.contains("Input 0 ("), "{screen}");
+        assert!(!screen.contains("Password"), "{screen}");
+        s.expect(Eof)?;
+        assert!(!signed_path.exists());
+    }
 
     let expected = fs::read("docs/examples/signed.psbt")?;
     for (version, input) in [
