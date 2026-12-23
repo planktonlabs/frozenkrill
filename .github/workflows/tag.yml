@@ -17,11 +17,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Nix
-        uses: cachix/install-nix-action@7ac1ec25491415c381d9b62f0657c7a028df52a7 # v24
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -35,7 +35,11 @@ jobs:
         run: rustup run "$RUST_VERSION" rustc --version
       - name: Update versions
         run: |
-          export VERSION_SHA="${{ github.ref_name }}:${{ github.sha }}"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._+@-]*$ ]] || ! git check-ref-format "refs/tags/$GITHUB_REF_NAME"; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+          export VERSION_SHA="${GITHUB_REF_NAME}:${GITHUB_SHA}"
           sed -i "s/\"0.0.0\"/\"${VERSION_SHA}\"/g" src/main.rs
       - name: Install cross
         run: |
