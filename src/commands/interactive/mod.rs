@@ -384,12 +384,12 @@ fn ask_user_generated_seed(theme: &dyn Theme, term: &Term) -> anyhow::Result<boo
         == 1)
 }
 
-fn ask_network(theme: &dyn Theme, term: &Term, default: Network) -> anyhow::Result<Network> {
+fn ask_network(theme: &dyn Theme, term: &Term) -> anyhow::Result<Network> {
     let items = ["Bitcoin mainnet (recommended)", "Bitcoin testnet"];
     if dialoguer::Select::with_theme(theme)
         .with_prompt("Pick a network")
         .items(items)
-        .default(usize::from(default == Network::Testnet))
+        .default(0)
         .interact_on(term)?
         == 0
     {

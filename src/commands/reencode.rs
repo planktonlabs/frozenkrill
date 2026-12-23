@@ -38,11 +38,14 @@ use super::common::from_input_to_reencoded;
 
 type Secret<T> = SecretBox<T>;
 
-/// Reencoding keeps the wallet's network: a different one would derive other keys and addresses
+/// Reencoding keeps the wallet's network and addresses
 fn reencode_network(requested: Option<Network>, wallet: Network) -> anyhow::Result<Network> {
     match requested {
+        Some(Network::Testnet) if wallet != Network::Testnet => bail!(
+            "The wallet is on {wallet}, not testnet. Reencoding keeps the wallet's network, so drop --use-testnet"
+        ),
         Some(requested) if requested != wallet => bail!(
-            "The wallet is on {wallet}, not {requested}. Reencoding keeps the wallet's network, so don't ask for another one (drop --use-testnet or pick {wallet})"
+            "The wallet is on {wallet}, not {requested}. Reencoding keeps the wallet's network"
         ),
         _ => Ok(wallet),
     }
@@ -319,7 +322,17 @@ mod tests {
         use Network::{Bitcoin, Testnet};
         assert_eq!(reencode_network(None, Testnet).unwrap(), Testnet);
         assert_eq!(reencode_network(Some(Testnet), Testnet).unwrap(), Testnet);
-        assert!(reencode_network(Some(Testnet), Bitcoin).is_err());
-        assert!(reencode_network(Some(Bitcoin), Testnet).is_err());
+        let testnet_err = reencode_network(Some(Testnet), Bitcoin)
+            .unwrap_err()
+            .to_string();
+        assert!(testnet_err.contains("drop --use-testnet"), "{testnet_err}");
+        let mainnet_err = reencode_network(Some(Bitcoin), Testnet)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mainnet_err.contains("Reencoding keeps the wallet's network"),
+            "{mainnet_err}"
+        );
+        assert!(!mainnet_err.contains("--use-testnet"), "{mainnet_err}");
     }
 }
