@@ -21,12 +21,20 @@ use expectrl::{Eof, Regex, Session};
 
 #[cfg(feature = "cli_tests")]
 fn run_cli(args: &[&str]) -> anyhow::Result<Session> {
+    run_cli_in(None, args)
+}
+
+#[cfg(feature = "cli_tests")]
+fn run_cli_in(dir: Option<&std::path::Path>, args: &[&str]) -> anyhow::Result<Session> {
     // Sessions start with echo off. Turn it on so send_password can see a prompt disable it.
     let mut command = Command::new("sh");
     command
         .args(["-c", "stty echo && exec \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_frozenkrill"))
         .args(args);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
     log::info!("Running with args: {args:?}");
     let mut session = Session::spawn(command)?;
     session.set_expect_timeout(Some(Duration::from_secs(600)));
@@ -724,5 +732,92 @@ fn test_sign_psbt_docs_example() -> anyhow::Result<()> {
             assert_eq!(signed.as_psbt().serialize(), expected);
         }
     }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()> {
+    use pretty_assertions::assert_eq;
+
+    let temp = tempfile::tempdir()?;
+    fs::copy("docs/examples/wallet.fk", temp.path().join("wallet.fk"))?;
+    let reencoded_path = temp.path().join("wallet_reencoded");
+    let new_password = "Super11Ultra&ReencodeTest!";
+
+    let mut s = run_cli_in(
+        Some(temp.path()),
+        &[
+            "--disable-internet-check",
+            "--use-simple-theme",
+            "interactive",
+            "--difficulty",
+            "easy",
+        ],
+    )?;
+    s.expect("Pick an option")?;
+    send_line(&mut s, "jj")?;
+    s.expect("Select")?;
+    send_line(&mut s, "j")?;
+    s.expect("Have you used a keyfile when generating this wallet?")?;
+    send(&mut s, "n")?;
+    s.expect("Enable duress feature for this wallet?")?;
+    send(&mut s, "n")?;
+    s.expect("Password:")?;
+    send_password(&mut s, "Public-Frozenkrill-Example-42!")?;
+    s.expect("Confirm password:")?;
+    send_password(&mut s, "Public-Frozenkrill-Example-42!")?;
+    s.expect("Pick an option")?;
+    send_line(&mut s, "jjjj")?;
+    s.expect("Do you want to pick one or more keyfiles?")?;
+    send(&mut s, "n")?;
+    s.expect("Continue without a keyfile?")?;
+    send(&mut s, "y")?;
+    s.expect("What's the type of the encrypted file?")?;
+    send_line(&mut s, "")?;
+    s.expect("Where to save the reencoded wallet?")?;
+    send_line(&mut s, "")?;
+    s.expect("Select one (leave the default if unsure)")?;
+    dialoguer_up_enter(&mut s)?;
+    let prompt = s.expect(Regex(
+        "Pick a network|Enter a new password to encrypt the wallet",
+    ))?;
+    assert_eq!(
+        prompt.get(0),
+        Some(b"Enter a new password to encrypt the wallet".as_slice()),
+        "unexpected network prompt during interactive reencode"
+    );
+    s.expect("Password:")?;
+    send_password(&mut s, new_password)?;
+    s.expect("Confirm password:")?;
+    send_password(&mut s, new_password)?;
+    s.expect("Wallet saved to")?;
+    s.expect("Select another action?")?;
+    send(&mut s, "n")?;
+    s.expect(Eof)?;
+    assert!(reencoded_path.exists());
+
+    let exported_path = temp.path().join("public.json");
+    let mut s = run_cli(&[
+        "--disable-internet-check",
+        "--use-simple-theme",
+        "singlesig-open",
+        "--difficulty",
+        "easy",
+        reencoded_path.display().to_string().as_str(),
+        "export-public-info",
+        "--quantity",
+        "1",
+        exported_path.display().to_string().as_str(),
+    ])?;
+    s.expect("Password:")?;
+    send_password(&mut s, new_password)?;
+    s.expect("Confirm password:")?;
+    send_password(&mut s, new_password)?;
+    s.expect(Eof)?;
+    let expected =
+        SinglesigJsonWalletPublicExportV0::from_path("docs/examples/public.json".as_ref())?;
+    let actual = SinglesigJsonWalletPublicExportV0::from_path(&exported_path)?;
+    assert_eq!(actual.to_string_pretty()?, expected.to_string_pretty()?);
     Ok(())
 }
