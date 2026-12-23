@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow, ensure};
 use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt, absolute,
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
     psbt::raw::Key,
 };
+
+use super::policy::{self, ItemError, MapError};
 
 pub(super) const MAGIC: &[u8] = b"psbt\xff";
 
@@ -241,36 +243,45 @@ fn tx_output(map: &Map) -> anyhow::Result<TxOut> {
 
 fn read_map(bytes: &mut &[u8]) -> anyhow::Result<Map> {
     let mut map = Map::new();
-    loop {
-        let key = read_item(bytes)?;
-        let Some((&type_value, data)) = key.split_first() else {
-            return Ok(map);
-        };
-        deserialize_partial::<VarInt>(key).context("invalid CompactSize key type")?;
-        if type_value == PROPRIETARY {
-            let mut data = data;
-            read_item(&mut data).context("invalid proprietary identifier")?;
-            deserialize_partial::<VarInt>(data).context("invalid proprietary subtype")?;
-        }
-        let value = read_item(bytes)?;
+    policy::read_map(bytes, |pair| {
         let key = Key {
-            type_value,
-            key: data.to_vec(),
+            type_value: pair.type_value,
+            key: pair.key.to_vec(),
         };
-        ensure!(
-            map.insert(key, value.to_vec()).is_none(),
-            "duplicate PSBT key"
-        );
+        map.insert(key, pair.value.to_vec()).is_none()
+    })
+    .map_err(|error| match error {
+        MapError::Item(error, at) => item_error(error, at),
+        MapError::KeyType(key) => compact_size_error(key).context("invalid CompactSize key type"),
+        MapError::ProprietaryIdentifier(error, at) => {
+            item_error(error, at).context("invalid proprietary identifier")
+        }
+        MapError::ProprietarySubtype(at) => {
+            compact_size_error(at).context("invalid proprietary subtype")
+        }
+        MapError::Duplicate => anyhow!("duplicate PSBT key"),
+    })?;
+    Ok(map)
+}
+
+fn item_error(error: ItemError, at: &[u8]) -> anyhow::Error {
+    match error {
+        ItemError::Length => compact_size_error(at).context("invalid PSBT item length"),
+        ItemError::Range(len) => match usize::try_from(len) {
+            Err(error) => error.into(),
+            Ok(_) => anyhow!("PSBT item length {len} refused"),
+        },
+        ItemError::Truncated => anyhow!("truncated PSBT item"),
     }
 }
 
-fn read_item<'a>(bytes: &mut &'a [u8]) -> anyhow::Result<&'a [u8]> {
-    let (VarInt(len), prefix) = deserialize_partial(bytes).context("invalid PSBT item length")?;
-    let (item, rest) = bytes[prefix..]
-        .split_at_checked(usize::try_from(len)?)
-        .context("truncated PSBT item")?;
-    *bytes = rest;
-    Ok(item)
+/// The consensus decoder's error for a CompactSize that the policy refused. The unit tests
+/// check that both decoders agree.
+fn compact_size_error(at: &[u8]) -> anyhow::Error {
+    match deserialize_partial::<VarInt>(at) {
+        Err(error) => error.into(),
+        Ok((VarInt(n), _)) => anyhow!("CompactSize {n} refused"),
+    }
 }
 
 fn write_pair(key: &Key, value: &[u8], bytes: &mut Vec<u8>) {

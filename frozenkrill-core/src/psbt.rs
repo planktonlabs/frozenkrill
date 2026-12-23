@@ -2,7 +2,7 @@ use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Secp256k1};
 use bitcoin::{
-    Amount, EcdsaSighashType, OutPoint, Psbt, PublicKey, TapSighashType, Transaction, TxOut, ecdsa,
+    Amount, OutPoint, Psbt, PublicKey, Script, Transaction, TxOut, Txid, ecdsa,
     psbt::{
         IndexOutOfBoundsError, Input, OutputType, PsbtSighashType, SignError, SigningAlgorithm,
     },
@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 type Secret<T> = SecretBox<T>;
 type KeyGroup<'a> = &'a [&'a Secret<WExtendedPrivKey>];
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     collections::{BTreeSet, HashMap},
     fs::OpenOptions,
     io::Read,
@@ -29,6 +29,7 @@ use crate::{
     },
 };
 
+mod policy;
 mod v2;
 
 pub(crate) mod sealed {
@@ -152,21 +153,18 @@ pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Pat
 ///
 /// With SIGHASH_NONE, SIGHASH_SINGLE or ANYONECANPAY the signature leaves some outputs or
 /// inputs uncommitted, so whoever holds the signed PSBT can change them after the user
-/// approved the outputs shown on screen.
+/// approved the outputs shown on screen. Taproot's default commits to the whole transaction
+/// just like SIGHASH_ALL; `validate_for_signing` checks that its input spends a Taproot output.
 pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
-    let allowed = [
-        PsbtSighashType::from(EcdsaSighashType::All),
-        // Taproot's default commits to the whole transaction just like SIGHASH_ALL.
-        // `validate_for_signing` checks that its input spends a Taproot output.
-        PsbtSighashType::from(TapSighashType::Default),
-    ];
-    for (index, input) in psbt.inputs.iter().enumerate() {
-        if let Some(sighash_type) = input.sighash_type {
-            anyhow::ensure!(
-                allowed.contains(&sighash_type),
-                "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL is supported because other types allow the transaction to be changed after it is signed"
-            );
-        }
+    let sighashes = psbt
+        .inputs
+        .iter()
+        .map(|input| input.sighash_type.map(PsbtSighashType::to_u32));
+    if let Some((index, sighash_type)) = policy::uncommitted_sighash(sighashes) {
+        let sighash_type = PsbtSighashType::from_u32(sighash_type);
+        anyhow::bail!(
+            "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL is supported because other types allow the transaction to be changed after it is signed"
+        );
     }
     Ok(())
 }
@@ -189,101 +187,131 @@ pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
     check_fee(psbt, false)
 }
 
-fn check_fee(psbt: &Psbt, for_signing: bool) -> anyhow::Result<Amount> {
-    anyhow::ensure!(
-        !psbt.unsigned_tx.output.is_empty(),
-        "The PSBT has no outputs, better avoid signing that"
-    );
+fn check_fee(psbt: &Psbt, signing: bool) -> anyhow::Result<Amount> {
     let tx_inputs = &psbt.unsigned_tx.input;
-    anyhow::ensure!(
-        psbt.inputs.len() == tx_inputs.len(),
-        "The PSBT describes {} inputs but its transaction has {}, refusing to sign",
-        psbt.inputs.len(),
-        tx_inputs.len()
-    );
-    let mut spent = Amount::ZERO;
-    let mut first_spender = HashMap::new();
-    for (index, (tx_input, input)) in tx_inputs.iter().zip(&psbt.inputs).enumerate() {
-        let outpoint = tx_input.previous_output;
-        if let Some(earlier) = first_spender.insert(outpoint, index) {
-            anyhow::bail!(
-                "Input {index} ({outpoint}) spends the same output as input {earlier}, refusing to sign"
-            );
-        }
-        let output = verified_previous_output(input, outpoint).map_err(|problem| {
-            anyhow::anyhow!(
-                "Input {index} ({outpoint}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included"
-            )
-        })?;
-        if let Some(redeem_script) = &input.redeem_script {
-            anyhow::ensure!(
-                output.script_pubkey == redeem_script.to_p2sh(),
-                "Input {index} ({outpoint}) has a redeem_script that doesn't match the previous output, refusing to sign"
-            );
-        }
-        if let Some(witness_script) = &input.witness_script {
-            let witness_program = witness_script.to_p2wsh();
-            let matches = match &input.redeem_script {
-                Some(redeem_script) => *redeem_script == witness_program,
-                None => {
-                    output.script_pubkey == witness_program
-                        || output.script_pubkey == witness_program.to_p2sh()
-                }
-            };
-            anyhow::ensure!(
-                matches,
-                "Input {index} ({outpoint}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign"
-            );
-        }
-        anyhow::ensure!(
-            !for_signing
-                || input.sighash_type != Some(TapSighashType::Default.into())
-                || output.script_pubkey.is_p2tr(),
-            "Input {index} ({outpoint}) requests sighash type 0x00 (SIGHASH_DEFAULT), which frozenkrill accepts only on Taproot inputs, refusing to sign"
-        );
-        spent = spent
-            .checked_add(output.value)
-            .context("The sum of the PSBT input amounts overflows, refusing to sign")?;
-    }
-    let sent = psbt
+    let outputs = psbt
         .unsigned_tx
         .output
         .iter()
-        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
-        .context("The sum of the PSBT output amounts overflows, refusing to sign")?;
-    spent.checked_sub(sent).with_context(|| {
-        format!("The PSBT outputs ({sent}) are above its inputs ({spent}), refusing to sign")
-    })
+        .map(|output| output.value.to_sat());
+    let mut first_spender = HashMap::new();
+    policy::fee(
+        tx_inputs.len(),
+        psbt.inputs.len(),
+        outputs,
+        signing,
+        |index| spend(&psbt.inputs[index], tx_inputs[index].previous_output),
+        |index| first_spender.insert(tx_inputs[index].previous_output, index),
+    )
+    .map(Amount::from_sat)
+    .map_err(|refusal| refusal_error(psbt, refusal))
 }
 
-/// The output being spent, or what is wrong with the information about it.
-fn verified_previous_output(input: &Input, outpoint: OutPoint) -> Result<&TxOut, String> {
-    let previous = input
-        .non_witness_utxo
-        .as_ref()
-        .ok_or("doesn't include its full previous transaction (non_witness_utxo)")?;
-    let txid = previous.compute_txid();
-    if txid != outpoint.txid {
-        return Err(format!("includes the wrong previous transaction ({txid})"));
+/// What an input map says about the output it spends, with transaction IDs and script
+/// commitments computed for the policy.
+fn spend(input: &Input, outpoint: OutPoint) -> policy::Spend<Txid, Cow<'_, Script>> {
+    fn coin(output: &TxOut) -> policy::Coin<Cow<'_, Script>> {
+        policy::Coin {
+            sats: output.value.to_sat(),
+            script: Cow::Borrowed(output.script_pubkey.as_script()),
+        }
     }
-    let output = usize::try_from(outpoint.vout)
-        .ok()
-        .and_then(|vout| previous.output.get(vout))
-        .ok_or_else(|| {
-            format!(
-                "spends an output that doesn't exist, its previous transaction has only {}",
-                previous.output.len()
-            )
-        })?;
-    match &input.witness_utxo {
-        Some(claimed) if claimed.value != output.value => Err(format!(
-            "claims an amount of {} in witness_utxo, but its previous transaction says {}",
-            claimed.value, output.value
-        )),
-        Some(claimed) if claimed.script_pubkey != output.script_pubkey => Err(
-            "has a script in witness_utxo that differs from its previous transaction".to_string(),
+    let previous = input.non_witness_utxo.as_ref().map(|tx| policy::Previous {
+        txid: tx.compute_txid(),
+        outputs: tx.output.len(),
+        spent: usize::try_from(outpoint.vout)
+            .ok()
+            .and_then(|vout| tx.output.get(vout))
+            .map(|output| policy::Spent {
+                coin: coin(output),
+                taproot: output.script_pubkey.is_p2tr(),
+            }),
+    });
+    policy::Spend {
+        txid: outpoint.txid,
+        sighash: input.sighash_type.map(PsbtSighashType::to_u32),
+        previous,
+        witness: input.witness_utxo.as_ref().map(coin),
+        redeem: input
+            .redeem_script
+            .as_ref()
+            .map(|script| policy::Committed {
+                script: Cow::Borrowed(script.as_script()),
+                commitment: Cow::Owned(script.to_p2sh()),
+            }),
+        witness_program: input.witness_script.as_ref().map(|script| {
+            let program = script.to_p2wsh();
+            policy::Committed {
+                commitment: Cow::Owned(program.to_p2sh()),
+                script: Cow::Owned(program),
+            }
+        }),
+    }
+}
+
+fn refusal_error(psbt: &Psbt, refusal: policy::Refusal<Txid>) -> anyhow::Error {
+    use policy::{PreviousProblem, Refusal};
+    let outpoint = |index: usize| psbt.unsigned_tx.input[index].previous_output;
+    match refusal {
+        Refusal::NoOutputs => anyhow::anyhow!("The PSBT has no outputs, better avoid signing that"),
+        Refusal::MapCount => anyhow::anyhow!(
+            "The PSBT describes {} inputs but its transaction has {}, refusing to sign",
+            psbt.inputs.len(),
+            psbt.unsigned_tx.input.len()
         ),
-        _ => Ok(output),
+        Refusal::Duplicate { index, earlier } => anyhow::anyhow!(
+            "Input {index} ({}) spends the same output as input {earlier}, refusing to sign",
+            outpoint(index)
+        ),
+        Refusal::Previous { index, problem } => {
+            let problem = match problem {
+                PreviousProblem::Missing => {
+                    "doesn't include its full previous transaction (non_witness_utxo)".to_string()
+                }
+                PreviousProblem::WrongTxid(txid) => {
+                    format!("includes the wrong previous transaction ({txid})")
+                }
+                PreviousProblem::NoSuchOutput { outputs } => format!(
+                    "spends an output that doesn't exist, its previous transaction has only {outputs}"
+                ),
+                PreviousProblem::WitnessAmount { claimed, actual } => format!(
+                    "claims an amount of {} in witness_utxo, but its previous transaction says {}",
+                    Amount::from_sat(claimed),
+                    Amount::from_sat(actual)
+                ),
+                PreviousProblem::WitnessScript => {
+                    "has a script in witness_utxo that differs from its previous transaction"
+                        .to_string()
+                }
+            };
+            anyhow::anyhow!(
+                "Input {index} ({}) {problem}. Refusing to sign because the fee can't be verified: export the PSBT again with full previous transactions included",
+                outpoint(index)
+            )
+        }
+        Refusal::RedeemScript { index } => anyhow::anyhow!(
+            "Input {index} ({}) has a redeem_script that doesn't match the previous output, refusing to sign",
+            outpoint(index)
+        ),
+        Refusal::WitnessScript { index } => anyhow::anyhow!(
+            "Input {index} ({}) has a witness_script that doesn't match its P2WSH commitment, refusing to sign",
+            outpoint(index)
+        ),
+        Refusal::DefaultNotTaproot { index } => anyhow::anyhow!(
+            "Input {index} ({}) requests sighash type 0x00 (SIGHASH_DEFAULT), which frozenkrill accepts only on Taproot inputs, refusing to sign",
+            outpoint(index)
+        ),
+        Refusal::InputOverflow => {
+            anyhow::anyhow!("The sum of the PSBT input amounts overflows, refusing to sign")
+        }
+        Refusal::OutputOverflow => {
+            anyhow::anyhow!("The sum of the PSBT output amounts overflows, refusing to sign")
+        }
+        Refusal::Overspend { sent, spent } => anyhow::anyhow!(
+            "The PSBT outputs ({}) are above its inputs ({}), refusing to sign",
+            Amount::from_sat(sent),
+            Amount::from_sat(spent)
+        ),
     }
 }
 
@@ -518,7 +546,7 @@ impl PsbtExt for Psbt {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::bip32::Xpriv;
+    use bitcoin::{EcdsaSighashType, bip32::Xpriv};
 
     use super::*;
     use crate::{custom_logger, random_generation_utils::get_secp, slip132::FromSlip132};
