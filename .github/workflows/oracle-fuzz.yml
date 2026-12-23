@@ -43,10 +43,10 @@ jobs:
           key: frozenkrill-ci-fuzz-${{ env.CARGO_CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.GNU_TARGET }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
       # Lean 4.35.0 from the flake's pinned nixpkgs; the build includes the axiom audit.
       - name: Build the proofs and the oracle
-        run: nix shell --inputs-from . nixpkgs#lean4 -c sh -c 'cd proofs && lake build'
+        run: nix shell --inputs-from . nixpkgs#lean4 nixpkgs#stdenv.cc -c sh -c 'cd proofs && lake build'
       - name: Check the oracle fixtures
         run: |
-          nix shell --inputs-from . nixpkgs#lean4 -c proofs/regenerate.sh
+          nix shell --inputs-from . nixpkgs#lean4 nixpkgs#stdenv.cc -c proofs/regenerate.sh
           git diff --exit-code -- frozenkrill-core/tests/data
       - name: Fuzz the signing guard against the oracle
         env:
