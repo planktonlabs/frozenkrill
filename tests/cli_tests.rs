@@ -1086,6 +1086,99 @@ fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<()> {
+    const KEYS: [&str; 3] = [
+        "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8",
+        "xpub661MyMwAqRbcFW31YEwpkMuc5THy2PSt5bDMsktWQcFF8syAmRUapSCGu8ED9W6oDMSgv6Zz8idoc4a6mr8BDzTJY47LJhkJ8UB7WEGuduB",
+        "xpub661MyMwAqRbcEZVB4dScxMAdx6d4nFc9nvyvH3v4gJL378CSRZiYmhRoP7mBy6gSPSCYk6SzXPTf3ND1cZAceL7SfJ1Z3GC8vBgp2epUt13",
+    ];
+    const PASSWORD: &str = "Super11Ultra&Taproot!";
+    const SIGNER_PASSWORD: &str = "Public-Frozenkrill-Example-42!";
+    let temp = tempfile::tempdir()?;
+    for (n, key) in KEYS.iter().enumerate() {
+        let key = format!("[0000000{n}/48'/0'/0'/3']{key}/<0;1>/*");
+        create_file(key.as_bytes(), &temp.path().join(format!("{n}.txt")))?;
+    }
+    for (from, to) in [("public.json", "3.json"), ("wallet.fk", "4")] {
+        fs::copy(format!("docs/examples/{from}"), temp.path().join(to))?;
+    }
+    let run = |answers: &[(&str, &str)]| -> anyhow::Result<Session> {
+        let args = ["--disable-internet-check", "--use-simple-theme"];
+        let interactive = [
+            "interactive",
+            "--difficulty",
+            "easy",
+            "--password",
+            PASSWORD,
+        ];
+        let mut s = run_cli_in(Some(temp.path()), &[&args[..], &interactive].concat())?;
+        for (prompt, keys) in answers {
+            s.expect(prompt)?;
+            if prompt.ends_with("assword:") {
+                send_password(&mut s, keys)?;
+            } else {
+                send(&mut s, keys)?;
+            }
+        }
+        Ok(s)
+    };
+
+    // The script type comes before the signers, so a wrong one can be replaced
+    run(&[
+        ("Pick an option", "j\n"),
+        ("Other", "\n"),
+        ("Pick an address type", "j\n"),
+        ("(1/3)", "jjjj\n"),
+        ("is the public info of a segwit-native wallet", ""),
+        ("try to open another file?", "y"),
+        ("(1/3)", "j\n"),
+        ("(2/3)", "jj\n"),
+        ("(3/3)", "jjj\n"),
+        ("Where to save the encrypted output file?", "\n"),
+        ("Do you want to pick one or more keyfiles?", "n"),
+        ("Continue without a keyfile?", "y"),
+        ("Where to save the public info json?", "\n"),
+        ("How many receiving addresses", "\n"),
+        ("Pick a network", "\n"),
+        ("What's the type of the encrypted file?", "\n"),
+    ])?
+    .expect(Eof)?;
+    let public = fs::read_dir(temp.path())?
+        .map(|f| Ok(f?.path()))
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|f| f.to_string_lossy().ends_with("_pub.json"))
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(&public)?)?;
+    assert_eq!(info["script_type"], "taproot");
+    // The order of the keys in the text doesn't matter to the addresses, which come from
+    // Bitcoin Core (see output_descriptor.rs, where the origins differ)
+    assert_eq!(
+        info["receiving_addresses"][0]["address"],
+        "bc1pvw34kmc35yh42yxeyew396m2vn3fh72ey3yrn95ftfdq8wshxmuqlsev6m"
+    );
+
+    // The files are now 0.txt to 2.txt, 3.json, 4, the wallet and its public info
+    let mut s = run(&[
+        ("Pick an option", "jjj\n"),
+        ("Select", "jjjjjjj\n"),
+        ("How many signers", "1\n"),
+        ("Select", "jjjjj\n"),
+        ("Have you used a keyfile when generating this wallet?", "n"),
+        ("Select one (leave the default if unsure)", "k\n"),
+        ("Enable duress feature for this wallet?", "n"),
+        ("Password:", SIGNER_PASSWORD),
+        ("Confirm password:", SIGNER_PASSWORD),
+        ("is a segwit-native wallet, but the multisig is taproot", ""),
+        ("try to open another file?", "n"),
+    ])?;
+    s.expect("Aborting because we couldn't open all desired signers")?;
+    s.expect(Eof)?;
+    Ok(())
+}
+
 /// A version 0 PSBT with one input and one output as version 2.
 #[cfg(feature = "cli_tests")]
 fn v2_of(psbt: &Psbt) -> anyhow::Result<Vec<u8>> {
