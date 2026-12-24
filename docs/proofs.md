@@ -62,9 +62,10 @@ missing, mismatched and shared previous transactions; wrong txids and vouts;
 duplicate outpoints; witness UTXOs that disagree in amount or script; native,
 nested and implicit P2WSH, nested P2WPKH and P2SH wrappers with wrong scripts;
 Taproot and other spent outputs, with a fifth of the cases mostly Taproot;
-absent, DEFAULT, ALL, NONE, SINGLE, ANYONECANPAY and arbitrary sighash values; amounts at zero and near the signed
-and unsigned 64-bit limits; required height and time locktimes, valid or not;
-fallback locktimes and modifiable flags. A long-running
+absent, DEFAULT, ALL, NONE, SINGLE, ANYONECANPAY and arbitrary sighash values;
+amounts at zero and near the signed and unsigned 64-bit limits; required height
+and time locktimes, valid or not; fallback locktimes and modifiable flags. A
+long-running
 `frozenkrill_oracle fuzz` returns the fees for review and signing (or a refusal),
 the v2 locktime and the flags after signing. Rust checks review with
 `ensure_sighash_all` and `verified_fee`. It checks signing acceptance with
@@ -143,6 +144,9 @@ using 128-bit arithmetic. Another states the all-Taproot rule without that model
 and a third checks which sighash values pass. Each of 25 deliberate faults in the
 pure module made a harness fail, as did four later ones in the all-Taproot
 rule. The round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
+
+`record_flags` covers an update without signatures; the review suite checks
+those that Rust stores.
 
 Kani leaves caller hashing, lookups and error formatting unchecked. The
 harnesses use a small array in place of `BTreeMap` and `HashMap`. The fuzzer
