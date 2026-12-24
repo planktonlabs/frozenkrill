@@ -33,12 +33,20 @@ const SEEDS: [&str; 3] = [
 ];
 
 fn wallet(seed: &str, secp: &Secp256k1<All>) -> anyhow::Result<SingleSigWalletDescriptionV0> {
+    wallet_of(seed, ScriptType::SegwitNative, secp)
+}
+
+fn wallet_of(
+    seed: &str,
+    script_type: ScriptType,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<SingleSigWalletDescriptionV0> {
     let mnemonic = SecretBox::from(Box::new(bip39::Mnemonic::from_str(seed)?));
     SingleSigWalletDescriptionV0::generate(
         Arc::new(mnemonic),
         &None,
         Network::Testnet,
-        ScriptType::SegwitNative,
+        script_type,
         secp,
     )
 }
@@ -187,7 +195,7 @@ fn v2_with(psbt: &Psbt, flags: Option<u8>) -> anyhow::Result<Vec<u8>> {
 fn signed_inputs(psbt: &Psbt) -> Vec<bool> {
     psbt.inputs
         .iter()
-        .map(|i| !i.partial_sigs.is_empty())
+        .map(|i| !i.partial_sigs.is_empty() || i.tap_key_sig.is_some())
         .collect()
 }
 
@@ -361,6 +369,197 @@ fn test_accepts_sighash_default_only_on_taproot_inputs() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether miniscript, which computes the sighashes itself, accepts every signature for the
+/// outputs that the PSBT says it spends.
+fn verifies(mut psbt: Psbt, secp: &Secp256k1<All>) -> bool {
+    psbt.finalize_mut(secp).is_ok() && psbt.extract(secp).is_ok()
+}
+
+#[test]
+fn taproot_key_path_signs_v0_and_v2() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
+    let mut unsigned = two_coins(&wallet, &secp)?;
+    // Without previous transactions, and with both sighash types that commit to everything
+    for input in &mut unsigned.inputs {
+        input.non_witness_utxo = None;
+    }
+    unsigned.inputs[1].sighash_type = Some(bitcoin::TapSighashType::All.into());
+    let change = wallet.change_singlesig_output_descriptor()?;
+    unsigned.unsigned_tx.output[0].script_pubkey = change.at_derivation_index(3)?.script_pubkey();
+    unsigned.update_output_with_descriptor(0, &change.at_derivation_index(3)?)?;
+
+    let mut v0 = unsigned.clone();
+    assert_eq!(wallet.sign_psbt(&mut v0, &secp)?, 2);
+    let sizes = v0
+        .inputs
+        .iter()
+        .map(|i| i.tap_key_sig.unwrap().to_vec().len());
+    assert_eq!(sizes.collect::<Vec<_>>(), [64, 65]);
+    assert!(verifies(v0.clone(), &secp));
+    // The rule for witness-only inputs rests on this: a false amount for one input invalidates the
+    // signatures of both.
+    let mut lied_to = unsigned.clone();
+    lied_to.inputs[1].witness_utxo.as_mut().unwrap().value += Amount::ONE_SAT;
+    assert_eq!(wallet.sign_psbt(&mut lied_to, &secp)?, 2);
+    for lied in 0..2 {
+        let mut psbt = v0.clone();
+        psbt.inputs[lied].tap_key_sig = lied_to.inputs[lied].tap_key_sig;
+        assert!(!verifies(psbt, &secp), "input {lied}");
+    }
+
+    // Signing again replaces the signatures without counting additions
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&unsigned, 0xff)?)?;
+    for _ in 0..2 {
+        assert_eq!(v2.sign(&wallet, &secp)?, 2);
+        let reread = SigningPsbt::from_bytes(&v2.serialize())?;
+        assert_eq!(reread.version(), 2);
+        assert_eq!(&reread.as_psbt().inputs, &v2.as_psbt().inputs);
+        assert!(verifies(reread.as_psbt().clone(), &secp));
+        // Everything but the signatures and the locked flags survives
+        let mut stripped = reread.as_psbt().clone();
+        for input in &mut stripped.inputs {
+            input.tap_key_sig = None;
+        }
+        assert_eq!(stripped, unsigned);
+    }
+    assert_eq!(wallet.sign_psbt(&mut v0, &secp)?, 0);
+    Ok(())
+}
+
+#[test]
+fn v2_keeps_every_taproot_field() -> anyhow::Result<()> {
+    use bitcoin::taproot::{LeafVersion, TaprootBuilder};
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    let mut signed = psbt.clone();
+    wallet.sign_psbt(&mut signed, &secp)?;
+    // The second input is somebody else's script path, already signed
+    let signature = signed.inputs[1].tap_key_sig.unwrap();
+    let input = &mut psbt.inputs[1];
+    let key = input.tap_internal_key.unwrap();
+    let script = ScriptBuf::builder().push_int(1).into_script();
+    let tree = TaprootBuilder::new().add_leaf(0, script.clone())?;
+    let spend_info = tree.clone().finalize(&secp, key).unwrap();
+    let leaf = (script.clone(), LeafVersion::TapScript);
+    let hash = script.tapscript_leaf_hash();
+    input.tap_key_sig = Some(signature);
+    input.tap_script_sigs.insert((key, hash), signature);
+    let control = spend_info.control_block(&leaf).unwrap();
+    input.tap_scripts.insert(control, leaf);
+    input.tap_key_origins.get_mut(&key).unwrap().0 = vec![hash];
+    input.tap_merkle_root = spend_info.merkle_root();
+    let origins = input.tap_key_origins.clone();
+    psbt.outputs[0].tap_internal_key = Some(key);
+    psbt.outputs[0].tap_tree = Some(tree.try_into()?);
+    psbt.outputs[0].tap_key_origins = origins;
+
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&psbt, 0)?)?;
+    assert_eq!(v2.sign(&wallet, &secp)?, 1);
+    let reread = SigningPsbt::from_bytes(&v2.serialize())?;
+    assert_eq!(reread.as_psbt().inputs[1], psbt.inputs[1]);
+    assert_eq!(reread.as_psbt().outputs, psbt.outputs);
+    assert!(reread.as_psbt().inputs[0].tap_key_sig.is_some());
+    Ok(())
+}
+
+#[test]
+fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
+    use bitcoin::{TapNodeHash, hashes::Hash, taproot::TapLeafHash};
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
+    let honest = two_coins(&wallet, &secp)?;
+    let theirs = two_coins(&wallet_of(SEEDS[1], ScriptType::Taproot, &secp)?, &secp)?;
+    let ours_at_0 = honest.inputs[0].clone();
+    let theirs = theirs.inputs[1].clone();
+    let use_origins_of = |input: &mut Input, other: &Input| {
+        input.tap_internal_key = other.tap_internal_key;
+        input.tap_key_origins = other.tap_key_origins.clone();
+    };
+    type Lie<'a> = (&'static str, Box<dyn Fn(&mut Input) + 'a>);
+    let lies: [Lie; 8] = [
+        (
+            "another of our keys",
+            Box::new(|i| use_origins_of(i, &ours_at_0)),
+        ),
+        (
+            "a foreign key claimed as ours",
+            Box::new(|i| {
+                let origin = i.tap_key_origins.values().next().unwrap().clone();
+                use_origins_of(i, &theirs);
+                *i.tap_key_origins.values_mut().next().unwrap() = origin;
+            }),
+        ),
+        (
+            "our key at another path",
+            Box::new(|i| {
+                let other = ours_at_0.tap_key_origins.values().next().unwrap().clone();
+                *i.tap_key_origins.values_mut().next().unwrap() = other;
+            }),
+        ),
+        (
+            "a merkle root",
+            Box::new(|i| i.tap_merkle_root = Some(TapNodeHash::all_zeros())),
+        ),
+        (
+            "a script-path key",
+            Box::new(|i| {
+                let (leaves, _) = i.tap_key_origins.values_mut().next().unwrap();
+                leaves.push(TapLeafHash::all_zeros());
+            }),
+        ),
+        ("no internal key", Box::new(|i| i.tap_internal_key = None)),
+        ("no key origin", Box::new(|i| i.tap_key_origins.clear())),
+        (
+            "a path too deep to derive",
+            Box::new(|i| {
+                let (_, (_, path)) = i.tap_key_origins.values_mut().next().unwrap();
+                *path = vec![bitcoin::bip32::ChildNumber::from(0); 256].into();
+            }),
+        ),
+    ];
+    for (name, lie) in lies {
+        let mut psbt = honest.clone();
+        lie(&mut psbt.inputs[1]);
+        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 1, "{name}");
+        assert_eq!(signed_inputs(&psbt), [true, false], "{name}");
+    }
+
+    // A foreign output with our key data: the signature would be for a key that isn't in the output
+    let mut psbt = honest.clone();
+    let previous = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
+    previous.output[0].script_pubkey = foreign_taproot();
+    psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+    psbt.inputs[1].witness_utxo = Some(previous.output[0].clone());
+    wallet.sign_psbt(&mut psbt, &secp)?;
+    assert_eq!(signed_inputs(&psbt), [true, false]);
+    Ok(())
+}
+
+#[test]
+fn taproot_and_segwit_inputs_need_every_previous_transaction() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let segwit = wallet(SEEDS[0], &secp)?;
+    let taproot = two_coins(&wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?, &secp)?;
+    let mut mixed = two_coins(&segwit, &secp)?;
+    mixed.unsigned_tx.input[1] = taproot.unsigned_tx.input[1].clone();
+    mixed.inputs[1] = taproot.inputs[1].clone();
+    for index in 0..2 {
+        let mut psbt = mixed.clone();
+        psbt.inputs[index].non_witness_utxo = None;
+        let input = format!("Input {index} (");
+        let problem = "doesn't include its full previous transaction";
+        assert_refused(&mut psbt, &segwit, &secp, &[&input, problem]);
+    }
+    // One seed owns both inputs, and each gets the kind of signature it needs
+    assert_eq!(segwit.sign_psbt(&mut mixed, &secp)?, 2);
+    assert_eq!(mixed.inputs[0].partial_sigs.len(), 1);
+    assert!(mixed.inputs[1].tap_key_sig.is_some());
+    assert!(verifies(mixed, &secp));
+    Ok(())
+}
+
 // Each session claims that the other input is worth nothing, so both would show a fee of 0.1 BTC.
 // The signatures for the honest inputs are valid together in a transaction that pays 1.1 BTC.
 #[test]
@@ -427,8 +626,9 @@ fn change_candidates(
     for (output, index) in [(1, 150), (2, 151)] {
         psbt.update_output_with_descriptor(output, &change.at_derivation_index(index)?)?;
     }
-    psbt.outputs[4].bip32_derivation = psbt.outputs[1].bip32_derivation.clone();
-    psbt.outputs[5].bip32_derivation = psbt.outputs[2].bip32_derivation.clone();
+    for (liar, honest) in [(4, 1), (5, 2)] {
+        psbt.outputs[liar] = psbt.outputs[honest].clone();
+    }
     Ok(psbt)
 }
 
@@ -437,19 +637,29 @@ const PROVEN: [Option<u32>; 6] = [Some(5), Some(150), Some(151), None, None, Non
 #[test]
 fn test_singlesig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let wallet = wallet(SEEDS[0], &secp)?;
-    let mut psbt = change_candidates(
-        &wallet.change_singlesig_output_descriptor()?,
-        &wallet.receiving_singlesig_output_descriptor()?,
-    )?;
-    let account = wallet.get_singlesig_pub_fingerprint();
-    for (output, path) in [(2, "1/151"), (5, "1/151")] {
-        for origin in psbt.outputs[output].bip32_derivation.values_mut() {
-            assert_eq!(origin.0, wallet.master_fingerprint);
-            *origin = (account, DerivationPath::from_str(path)?);
+    for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
+        let wallet = wallet_of(SEEDS[0], script_type, &secp)?;
+        let mut psbt = change_candidates(
+            &wallet.change_singlesig_output_descriptor()?,
+            &wallet.receiving_singlesig_output_descriptor()?,
+        )?;
+        let account = wallet.get_singlesig_pub_fingerprint();
+        for (output, path) in [(2, "1/151"), (5, "1/151")] {
+            let output = &mut psbt.outputs[output];
+            let taproot = output.tap_key_origins.values_mut().map(|(_, o)| o);
+            let origins: Vec<_> = output
+                .bip32_derivation
+                .values_mut()
+                .chain(taproot)
+                .collect();
+            assert_eq!(origins.len(), 1);
+            for origin in origins {
+                assert_eq!(origin.0, wallet.master_fingerprint);
+                *origin = (account, DerivationPath::from_str(path)?);
+            }
         }
+        assert_eq!(wallet.find_change_indexes(&psbt, &secp)?, PROVEN);
     }
-    assert_eq!(wallet.find_change_indexes(&psbt, &secp)?, PROVEN);
     Ok(())
 }
 

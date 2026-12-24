@@ -6,6 +6,7 @@ use bitcoin::{
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
     psbt::raw::Key,
+    taproot,
 };
 
 use super::policy::{self, ItemError, MapError};
@@ -27,6 +28,7 @@ const OUTPUT_INDEX: u8 = 0x0f;
 const SEQUENCE: u8 = 0x10;
 const REQUIRED_TIME: u8 = 0x11;
 const REQUIRED_HEIGHT: u8 = 0x12;
+const TAP_KEY_SIG: u8 = 0x13;
 
 const AMOUNT: u8 = 0x03;
 const SCRIPT: u8 = 0x04;
@@ -159,6 +161,13 @@ impl V2 {
                     .and_then(|old| ecdsa::Signature::from_slice(old).ok())
                     != Some(*sig)
                 {
+                    map.insert(key, sig.to_vec());
+                }
+            }
+            if let Some(sig) = input.tap_key_sig {
+                let key = unkeyed(TAP_KEY_SIG);
+                let old = map.get(&key).map(|old| taproot::Signature::from_slice(old));
+                if !matches!(old, Some(Ok(old)) if old == sig) {
                     map.insert(key, sig.to_vec());
                 }
             }

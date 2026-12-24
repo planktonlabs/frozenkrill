@@ -5,7 +5,6 @@
 //! `frozenkrill_oracle`; see docs/proofs.md. `fuzz_regressions_match_oracle` replays the
 //! checked-in cases and their oracle verdicts in every test run, without Lean.
 use std::{
-    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
@@ -14,7 +13,6 @@ use std::{
 use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, WPubkeyHash,
     absolute::LockTime,
-    bip32::{DerivationPath, Fingerprint},
     consensus::Decodable,
     hashes::Hash,
     psbt::{Input, PsbtSighashType, raw::Key},
@@ -27,7 +25,7 @@ use frozenkrill_core::{
 use miniscript::psbt::PsbtExt;
 use serde::{Deserialize, Serialize};
 
-use super::{SEEDS, get_secp, transaction, v2_with, wallet};
+use super::{SEEDS, ScriptType, get_secp, transaction, v2_with, wallet, wallet_of};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct Coin {
@@ -79,7 +77,8 @@ struct Verdict {
     locked: Option<u8>,
 }
 
-/// The receiving addresses of the test wallet that cases can spend from.
+/// The receiving addresses of the test wallet that cases can spend from, as many again for its
+/// seed's Taproot account.
 const OWN: u64 = 4;
 
 /// splitmix64: a small generator whose sequence doesn't depend on any crate version.
@@ -129,9 +128,14 @@ fn taproot(k: u64) -> u64 {
     6 * k + 3
 }
 
-/// The test wallet's address index for a script, if it is one of its receiving addresses.
+/// The position in `Harness::own` of a script, if the test wallet has its key.
 fn own_index(script: u64) -> Option<usize> {
-    (script.is_multiple_of(6) && script / 6 < OWN).then_some((script / 6) as usize)
+    let k = script / 6;
+    match script % 6 {
+        0 if k < OWN => Some(k as usize),
+        3 if k < OWN => Some((OWN + k) as usize),
+        _ => None,
+    }
 }
 
 /// Mostly small amounts, sometimes zero or near the limits of signed and unsigned 64 bits.
@@ -178,7 +182,7 @@ fn shape(rng: &mut Rng) -> (u64, Option<u64>, Option<u64>) {
     match rng.below(9) {
         0 | 1 => (key(rng.below(OWN)), None, None),
         2 => (key(OWN + rng.below(4)), None, None),
-        3 => (taproot(rng.below(4)), None, None),
+        3 => (taproot(rng.below(OWN + 4)), None, None),
         4 => (p2wsh(w), None, Some(w)),
         5 => (p2sh(p2wsh(w)), Some(p2wsh(w)), Some(w)),
         // Nested P2WSH without the redeem script, which the guard accepts.
@@ -358,7 +362,7 @@ fn generate(seed: u64) -> Case {
     let mostly_taproot = rng.chance(20);
     for _ in 0..1 + rng.below(8) {
         let (script, redeem, witness_script) = if mostly_taproot && rng.chance(95) {
-            (taproot(rng.below(8)), None, None)
+            (taproot(rng.below(OWN + 4)), None, None)
         } else {
             shape(&mut rng)
         };
@@ -410,39 +414,36 @@ fn generate(seed: u64) -> Case {
 struct Harness {
     secp: Secp256k1<All>,
     wallet: SingleSigWalletDescriptionV0,
-    own: Vec<ScriptBuf>,
-    origins: Vec<BTreeMap<bitcoin::secp256k1::PublicKey, (Fingerprint, DerivationPath)>>,
+    /// Scripts the wallet can sign for, each with an input map holding its key origin.
+    own: Vec<(ScriptBuf, Input)>,
 }
 
 impl Harness {
     fn new() -> anyhow::Result<Self> {
         let secp = get_secp(&mut rand::rng());
         let wallet = wallet(SEEDS[0], &secp)?;
-        let descriptor = wallet.receiving_singlesig_output_descriptor()?;
+        // Its root key signs for the Taproot account too.
+        let taproot = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
         let mut own = vec![];
-        let mut origins = vec![];
-        for index in 0..OWN as u32 {
-            let script = wallet
-                .derive_receiving_address(index, &secp)?
-                .script_pubkey();
-            let mut psbt = Psbt::from_unsigned_tx(transaction(
-                vec![TxIn::default()],
-                vec![(script.clone(), 1)],
-            ))?;
-            psbt.inputs[0].witness_utxo = Some(TxOut {
-                value: Amount::ONE_SAT,
-                script_pubkey: script.clone(),
-            });
-            psbt.update_input_with_descriptor(0, &descriptor.at_derivation_index(index)?)?;
-            origins.push(psbt.inputs[0].bip32_derivation.clone());
-            own.push(script);
+        for account in [&wallet, &taproot] {
+            let descriptor = account.receiving_singlesig_output_descriptor()?;
+            for index in 0..OWN as u32 {
+                let script = account
+                    .derive_receiving_address(index, &secp)?
+                    .script_pubkey();
+                let mut psbt = Psbt::from_unsigned_tx(transaction(
+                    vec![TxIn::default()],
+                    vec![(script.clone(), 1)],
+                ))?;
+                psbt.inputs[0].witness_utxo = Some(TxOut {
+                    value: Amount::ONE_SAT,
+                    script_pubkey: script.clone(),
+                });
+                psbt.update_input_with_descriptor(0, &descriptor.at_derivation_index(index)?)?;
+                own.push((script, psbt.inputs.remove(0)));
+            }
         }
-        Ok(Self {
-            secp,
-            wallet,
-            own,
-            origins,
-        })
+        Ok(Self { secp, wallet, own })
     }
 
     fn script(&self, n: u64) -> ScriptBuf {
@@ -456,10 +457,10 @@ impl Harness {
             2 => self.script(n / 3).to_p2wsh(),
             _ => {
                 let k = n / 6;
-                if n / 3 % 2 == 1 {
+                if let Some(own) = own_index(n) {
+                    self.own[own].0.clone()
+                } else if n / 3 % 2 == 1 {
                     ScriptBuf::from_bytes([&[0x51, 0x20][..], &padded(k, 32)].concat())
-                } else if let Some(own) = own_index(n) {
-                    self.own[own].clone()
                 } else {
                     let hash = padded(k, 20).try_into().expect("20 bytes");
                     ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(hash))
@@ -527,12 +528,12 @@ impl Harness {
                     let tx = case.txs.get(map.previous? as usize)?;
                     Some(tx.outputs.get(point.vout as usize)?.script)
                 });
-                let bip32_derivation = match spent.and_then(own_index) {
+                let origin = match spent.and_then(own_index) {
                     Some(own) => {
                         owned += 1;
-                        self.origins[own].clone()
+                        self.own[own].1.clone()
                     }
-                    None => BTreeMap::new(),
+                    None => Input::default(),
                 };
                 Input {
                     non_witness_utxo,
@@ -540,8 +541,7 @@ impl Harness {
                     redeem_script: map.redeem.map(|n| self.script(n)),
                     witness_script: map.witness_script.map(|n| self.script(n)),
                     sighash_type: map.sighash.map(PsbtSighashType::from_u32),
-                    bip32_derivation,
-                    ..Default::default()
+                    ..origin
                 }
             })
             .collect();

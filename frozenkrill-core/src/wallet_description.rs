@@ -1383,7 +1383,8 @@ impl MultisigJsonWalletDescriptionV0 {
 }
 
 pub trait PsbtWallet {
-    /// Returns the number of new (input, public key) pairs added to partial signatures.
+    /// Returns the number of new signatures: (input, public key) pairs added to partial signatures,
+    /// and inputs that gained a Taproot key-path signature.
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize>;
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint>;
