@@ -16,6 +16,7 @@ use frozenkrill_core::{
     },
     log,
     miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt},
+    output_descriptor::OutputDescriptor,
     psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
     serde_json,
     utils::create_file,
@@ -942,4 +943,182 @@ fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
         s.expect(Eof)?;
     }
     Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
+    const PASSWORD: &str = "Super11Ultra&Taproot!";
+    let temp = tempfile::tempdir()?;
+    let run = |command: &str, args: &[&str]| {
+        let global = ["--disable-internet-check", "--use-simple-theme", command];
+        let common = ["--difficulty", "easy", "--password", PASSWORD];
+        run_cli_in(Some(temp.path()), &[&global, &common[..], args].concat())
+    };
+    let taproot = ["--script-type", "taproot"];
+    let sessions = ["a", "b", "c"].map(|name| {
+        let json = format!("{name}.json");
+        let mut s = run(
+            "singlesig-generate",
+            &[&taproot[..], &[name, &json]].concat(),
+        )?;
+        s.expect("continue without keyfiles?")?;
+        send(&mut s, "y")?;
+        anyhow::Ok(s)
+    });
+    for s in sessions {
+        s?.expect(Eof)?;
+    }
+    for (from, to) in [("wallet.fk", "segwit"), ("public.json", "segwit.json")] {
+        fs::copy(format!("docs/examples/{from}"), temp.path().join(to))?;
+    }
+
+    let generate = |script_type, inputs: [&str; 3]| {
+        let output = ["--encrypted-wallet-output-file", "multisig"];
+        let json = ["--json-output-file", "multisig.json", "2-of-3"];
+        let args = ["--keyfile", "a.json", "--script-type", script_type];
+        run(
+            "multisig-generate",
+            &[&args[..], &output, &json, &inputs].concat(),
+        )
+    };
+    let mut s = generate("taproot", ["a.json", "b.json", "segwit.json"])?;
+    s.expect("is the public info of a segwit-native wallet")?;
+    s.expect(Eof)?;
+    assert!(!temp.path().join("multisig").exists());
+    generate("taproot", ["a.json", "b.json", "c.json"])?.expect(Eof)?;
+    let info_text = fs::read_to_string(temp.path().join("multisig.json"))?;
+    let info: serde_json::Value = serde_json::from_str(&info_text)?;
+    assert_eq!(info["script_type"], "taproot");
+    let descriptor = |name: &str, index| -> anyhow::Result<_> {
+        let descriptor = OutputDescriptor::from_str(info[name].as_str().unwrap())?;
+        descriptor.at_derivation_index(index)
+    };
+    let coin = descriptor("receiving_output_descriptor", 7)?;
+    let change = descriptor("change_output_descriptor", 2)?;
+
+    // Opens with some signers, whose passwords aren't arguments
+    let open = |wallet: &str, signers: &[&str], action: &[&str]| -> anyhow::Result<_> {
+        println!("---> Opening {wallet} with signers {signers:?} for {action:?}");
+        let wallet = ["--keyfile", "a.json", wallet];
+        let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
+        let mut s = run("multisig-open", &[&wallet, &inputs[..], action].concat())?;
+        for signer in signers {
+            let password = match *signer {
+                "segwit" => "Public-Frozenkrill-Example-42!",
+                _ => PASSWORD,
+            };
+            s.expect("Have you used a keyfile when generating this wallet?")?;
+            send(&mut s, "n")?;
+            s.expect("Select one (leave the default if unsure)")?;
+            dialoguer_up_enter(&mut s)?;
+            s.expect("Password:")?;
+            send_password(&mut s, password)?;
+            s.expect("Confirm password:")?;
+            send_password(&mut s, password)?;
+            s.expect("Enable duress feature for this wallet?")?;
+            send(&mut s, "n")?;
+        }
+        Ok(s)
+    };
+    // To the compact format and back, the exported wallet stays the same
+    let mut wallet = "multisig";
+    for (format, new) in [("compact", "small"), ("standard", "full")] {
+        let options = ["reencode", "--difficulty", "easy", "--password", PASSWORD];
+        let action = ["--keyfile", "a.json", "--wallet-file-type", format, new];
+        open(wallet, &[], &[&options[..], &action].concat())?.expect(Eof)?;
+        let json = format!("{new}.json");
+        open(new, &[], &["export-public-info", &json])?.expect(Eof)?;
+        assert_eq!(fs::read_to_string(temp.path().join(json))?, info_text);
+        wallet = new;
+    }
+    let refused = ["export-public-info", "refused.json"];
+    let mut s = open("small", &["segwit"], &refused)?;
+    s.expect("is a segwit-native wallet, but the multisig is taproot")?;
+    s.expect(Eof)?;
+    assert!(!temp.path().join("refused.json").exists());
+
+    // Spend a coin to change without its previous transaction
+    let txout = |sats, script_pubkey| TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey,
+    };
+    let mut unsigned = Psbt::from_unsigned_tx(Transaction {
+        version: transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn::default()],
+        output: vec![txout(9_000, change.script_pubkey())],
+    })?;
+    unsigned.inputs[0].witness_utxo = Some(txout(10_000, coin.script_pubkey()));
+    unsigned.update_input_with_descriptor(0, &coin)?;
+    unsigned.update_output_with_descriptor(0, &change)?;
+    save_psbt_file(&unsigned, &temp.path().join("0-v0.psbt"))?;
+    fs::write(temp.path().join("0-v2.psbt"), v2_of(&unsigned)?)?;
+    let secp = Secp256k1::new();
+    // One signer after the other, and two at once
+    for (version, wallet, sessions) in [
+        (0, "multisig.json", &[&["a"][..], &["c"]][..]),
+        (2, "small", &[&["b", "c"]]),
+    ] {
+        let mut from = format!("0-v{version}.psbt");
+        for signers in sessions {
+            let to = format!("{}{from}", signers.join(""));
+            let mut s = open(wallet, signers, &["sign-psbt", &from, &to])?;
+            s.expect("Change (index 2) bc1p")?;
+            s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+            s.expect("Sign the transaction with the above outputs?")?;
+            send(&mut s, "y")?;
+            s.expect(format!("Added {} new signatures", signers.len()))?;
+            s.expect(Eof)?;
+            from = to;
+        }
+        let signed = SigningPsbt::from_bytes(&fs::read(temp.path().join(from))?)?;
+        assert_eq!(signed.version(), version);
+        let mut signed = signed.as_psbt().clone();
+        signed
+            .finalize_mut(&secp)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Extracting checks the signatures. The witness also has an empty one, the script and its
+        // control block.
+        let tx = signed.extract(&secp)?;
+        assert_eq!(tx.input[0].witness.len(), 5);
+    }
+    Ok(())
+}
+
+/// A version 0 PSBT with one input and one output as version 2.
+#[cfg(feature = "cli_tests")]
+fn v2_of(psbt: &Psbt) -> anyhow::Result<Vec<u8>> {
+    use frozenkrill_core::bitcoin::consensus::{Decodable, serialize};
+
+    let field = |key: u8, value: Vec<u8>| [vec![1, key], serialize(&value)].concat();
+    let tx = &psbt.unsigned_tx;
+    let (input, output) = (&tx.input[0], &tx.output[0]);
+    let v0 = psbt.serialize();
+    // Skip the magic and the transaction, the only record of the global map
+    let mut maps = &v0[5..];
+    Vec::<u8>::consensus_decode(&mut maps)?;
+    Vec::<u8>::consensus_decode(&mut maps)?;
+    maps = &maps[1..];
+    let mut rest = maps;
+    while !Vec::<u8>::consensus_decode(&mut rest)?.is_empty() {
+        Vec::<u8>::consensus_decode(&mut rest)?;
+    }
+    let input_map = &maps[..maps.len() - rest.len()];
+    Ok([
+        b"psbt\xff".to_vec(),
+        field(0x02, serialize(&tx.version)),
+        field(0x04, vec![1]),
+        field(0x05, vec![1]),
+        field(0xfb, serialize(&2u32)),
+        vec![0],
+        field(0x0e, serialize(&input.previous_output.txid)),
+        field(0x0f, serialize(&input.previous_output.vout)),
+        field(0x10, serialize(&input.sequence)),
+        input_map.to_vec(),
+        field(0x03, serialize(&output.value.to_sat())),
+        field(0x04, output.script_pubkey.to_bytes()),
+        rest.to_vec(),
+    ]
+    .concat())
 }

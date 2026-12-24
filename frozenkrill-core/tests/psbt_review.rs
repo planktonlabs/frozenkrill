@@ -650,6 +650,288 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Signs with some of the signers of the Taproot multisig, and returns the number of signatures.
+fn sign_with(
+    psbt: &mut SigningPsbt,
+    loaded: &[usize],
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<usize> {
+    psbt.sign(&multisig_of(ScriptType::Taproot, loaded, secp)?, secp)
+}
+
+#[test]
+fn taproot_multisig_signs_by_script_path_in_v0_and_v2() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let watch_only = multisig_of(ScriptType::Taproot, &[], &secp)?;
+    let mut unsigned = two_coins_of(&watch_only.receiving_descriptor)?;
+    for input in &mut unsigned.inputs {
+        input.non_witness_utxo = None;
+    }
+    unsigned.inputs[1].sighash_type = Some(bitcoin::TapSighashType::All.into());
+    for bytes in [unsigned.serialize(), v2_for(&unsigned, 0xff)?] {
+        // Two signers one after the other, two at once, and a signer's own wallet at the end
+        for sessions in [&[&[0][..], &[2]][..], &[&[1, 2]], &[&[0]]] {
+            let mut psbt = SigningPsbt::from_bytes(&bytes)?;
+            let mut signers = 0;
+            for loaded in sessions {
+                assert!(!verifies(psbt.as_psbt().clone(), &secp));
+                // Signing again replaces the signatures and adds none
+                for _ in 0..2 {
+                    assert_eq!(sign_with(&mut psbt, loaded, &secp)?, 2 * loaded.len());
+                    psbt = SigningPsbt::from_bytes(&psbt.serialize())?;
+                }
+                signers += loaded.len();
+                for input in &psbt.as_psbt().inputs {
+                    assert_eq!(input.tap_script_sigs.len(), signers);
+                    assert_eq!(input.tap_key_sig, None);
+                }
+            }
+            if signers == 1 {
+                let alone = wallet_of(SEEDS[1], ScriptType::Taproot, &secp)?;
+                assert_eq!(psbt.sign(&alone, &secp)?, 2);
+            }
+            // Everything but the signatures survives
+            let mut stripped = psbt.as_psbt().clone();
+            for input in &mut stripped.inputs {
+                input.tap_script_sigs.clear();
+            }
+            assert_eq!(stripped, unsigned);
+
+            // The finalizer builds the witness, and extracting checks its signatures
+            let mut signed = psbt.as_psbt().clone();
+            signed
+                .finalize_mut(&secp)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let tx = signed.extract(&secp)?;
+            for ((input, original), size) in tx.input.iter().zip(&unsigned.inputs).zip([64, 65]) {
+                let (control, (script, _)) = original.tap_scripts.first_key_value().unwrap();
+                let witness = input.witness.to_vec();
+                let [signatures @ .., witness_script, witness_control] = &witness[..] else {
+                    panic!("short witness");
+                };
+                assert_eq!(witness_script, script.as_bytes());
+                assert_eq!(*witness_control, control.serialize());
+                let mut sizes: Vec<_> = signatures.iter().map(Vec::len).collect();
+                sizes.sort();
+                assert_eq!(sizes, [0, size, size]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_rewrites_only_the_script_path_signatures_it_makes() -> anyhow::Result<()> {
+    use bitcoin::hashes::Hash;
+    let secp = get_secp(&mut rand::rng());
+    let watch_only = multisig_of(ScriptType::Taproot, &[], &secp)?;
+    let unsigned = two_coins_of(&watch_only.receiving_descriptor)?;
+    let mut signed = SigningPsbt::from_bytes(&unsigned.serialize())?;
+    assert_eq!(sign_with(&mut signed, &[0, 1], &secp)?, 4);
+    // Every signature is already there with a forbidden 65th byte
+    let mut psbt = unsigned.clone();
+    for (input, signed) in psbt.inputs.iter_mut().zip(&signed.as_psbt().inputs) {
+        for ((public_key, leaf), signature) in &signed.tap_script_sigs {
+            let key = [public_key.serialize(), leaf.to_byte_array()].concat();
+            let malformed = [&signature.to_vec()[..], &[0]].concat();
+            let type_value = 0x14;
+            input.unknown.insert(Key { type_value, key }, malformed);
+        }
+    }
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&psbt, 0)?)?;
+    assert_eq!(sign_with(&mut v2, &[0], &secp)?, 2);
+    let bytes = v2.serialize();
+    let count = |record: &[u8]| bytes.windows(record.len()).filter(|w| *w == record).count();
+    let (mut ours, mut theirs) = (0, 0);
+    let before = signed.as_psbt().inputs.iter();
+    for (before, after) in before.zip(&v2.as_psbt().inputs) {
+        for ((public_key, leaf), old) in &before.tap_script_sigs {
+            let new = after.tap_script_sigs[&(*public_key, *leaf)].to_vec();
+            let key = [
+                &[65, 0x14],
+                &public_key.serialize()[..],
+                &leaf.to_byte_array(),
+            ]
+            .concat();
+            let malformed = [&key, &[65][..], &old.to_vec(), &[0]].concat();
+            let valid = [&key, &[64][..], &new].concat();
+            assert_eq!(count(&key), 1);
+            if new == old.to_vec() {
+                theirs += count(&malformed);
+            } else {
+                ours += count(&valid);
+            }
+        }
+    }
+    assert_eq!((ours, theirs), (2, 2));
+    Ok(())
+}
+
+#[test]
+fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
+    use bitcoin::{
+        TapNodeHash, XOnlyPublicKey,
+        hashes::Hash,
+        opcodes::all::OP_CHECKSIG,
+        taproot::{LeafVersion, TapLeafHash, TaprootBuilder},
+    };
+    let secp = get_secp(&mut rand::rng());
+    let watch_only = multisig_of(ScriptType::Taproot, &[], &secp)?;
+    let honest = two_coins_of(&watch_only.receiving_descriptor)?;
+    let sign = |psbt: &Psbt| -> anyhow::Result<(usize, Psbt)> {
+        let mut v0 = SigningPsbt::from_bytes(&psbt.serialize())?;
+        let mut v2 = SigningPsbt::from_bytes(&v2_for(psbt, 0)?)?;
+        let made = sign_with(&mut v0, &[0], &secp)?;
+        assert_eq!(sign_with(&mut v2, &[0], &secp)?, made);
+        Ok((made, v0.as_psbt().clone()))
+    };
+    let (made, signed) = sign(&honest)?;
+    assert_eq!(made, 2);
+    let (ours, leaf) = *signed.inputs[1].tap_script_sigs.keys().next().unwrap();
+    let theirs = *honest.inputs[1]
+        .tap_key_origins
+        .iter()
+        .find(|(key, (leaves, _))| **key != ours && !leaves.is_empty())
+        .unwrap()
+        .0;
+
+    let change_control = |i: &mut Input, change: &dyn Fn(&mut bitcoin::taproot::ControlBlock)| {
+        let (mut control, script) = i.tap_scripts.pop_first().unwrap();
+        change(&mut control);
+        i.tap_scripts.insert(control, script);
+    };
+    type Lie<'a> = (&'static str, Box<dyn Fn(&mut Input) + 'a>);
+    let lies: [Lie; 8] = [
+        (
+            "a forged merkle proof",
+            Box::new(|i| {
+                change_control(i, &|control| {
+                    control.merkle_branch = vec![TapNodeHash::all_zeros()].try_into().unwrap()
+                })
+            }),
+        ),
+        (
+            "a forged internal key",
+            Box::new(|i| {
+                i.tap_internal_key = Some(ours);
+                change_control(i, &|control| control.internal_key = ours)
+            }),
+        ),
+        (
+            "another internal key in the input",
+            Box::new(|i| i.tap_internal_key = Some(ours)),
+        ),
+        (
+            "a forged parity",
+            Box::new(|i| {
+                change_control(i, &|control| {
+                    control.output_key_parity =
+                        control.output_key_parity ^ bitcoin::secp256k1::Parity::Odd
+                })
+            }),
+        ),
+        ("no script", Box::new(|i| i.tap_scripts.clear())),
+        (
+            "an unknown script",
+            Box::new(|i| {
+                i.tap_key_origins.get_mut(&ours).unwrap().0 = vec![TapLeafHash::all_zeros()]
+            }),
+        ),
+        (
+            "no script for our key",
+            Box::new(|i| i.tap_key_origins.get_mut(&ours).unwrap().0.clear()),
+        ),
+        (
+            "another signer's key claimed as ours",
+            Box::new(|i| {
+                let origin = i.tap_key_origins.remove(&ours).unwrap();
+                i.tap_key_origins.insert(theirs, origin);
+            }),
+        ),
+    ];
+    for (name, lie) in lies {
+        let mut psbt = honest.clone();
+        lie(&mut psbt.inputs[1]);
+        let (made, signed) = sign(&psbt)?;
+        assert_eq!(made, 1, "{name}");
+        assert_eq!(signed_inputs(&signed), [true, false], "{name}");
+    }
+
+    // A forged script doesn't stop the real one
+    let mut psbt = honest.clone();
+    let origin = psbt.inputs[1].tap_key_origins.get_mut(&ours).unwrap();
+    origin.0 = vec![TapLeafHash::all_zeros(), leaf, leaf];
+    let (made, signed) = sign(&psbt)?;
+    assert_eq!(made, 2);
+    assert_eq!(signed.inputs[1].tap_script_sigs.len(), 1);
+
+    // Real coins with other scripts, all named in our key's origin
+    let nums = honest.inputs[1].tap_internal_key.unwrap();
+    let check = |key: XOnlyPublicKey| {
+        ScriptBuf::builder()
+            .push_x_only_key(&key)
+            .push_opcode(OP_CHECKSIG)
+            .into_script()
+    };
+    let tapscript = LeafVersion::TapScript;
+    let two_checks =
+        ScriptBuf::from_bytes([check(theirs).as_bytes(), check(ours).as_bytes()].concat());
+    // Our key's bytes inside a longer push aren't a use of the key
+    let hidden = [&[33, 32], &ours.serialize()[..], &[0xac]].concat();
+    for (name, internal, leaves, expected) in [
+        ("ours", nums, vec![(check(ours), tapscript)], 1),
+        (
+            "both ours",
+            nums,
+            vec![(check(ours), tapscript), (two_checks, tapscript)],
+            2,
+        ),
+        (
+            "an unknown leaf version",
+            nums,
+            vec![(check(ours), LeafVersion::from_consensus(0xc2)?)],
+            0,
+        ),
+        ("without our key", nums, vec![(check(theirs), tapscript)], 0),
+        (
+            "our key only as data",
+            nums,
+            vec![(ScriptBuf::from_bytes(hidden), tapscript)],
+            0,
+        ),
+        // Only the script path was asked for, so the key path stays unsigned
+        ("ours twice", ours, vec![(check(ours), tapscript)], 1),
+    ] {
+        let mut psbt = honest.clone();
+        let mut builder = TaprootBuilder::new();
+        for leaf in &leaves {
+            builder = builder.add_leaf_with_ver(leaves.len() as u8 - 1, leaf.0.clone(), leaf.1)?;
+        }
+        let spend_info = builder.finalize(&secp, internal).unwrap();
+        let input = &mut psbt.inputs[1];
+        let previous = input.non_witness_utxo.as_mut().unwrap();
+        previous.output[0].script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+        input.witness_utxo = Some(previous.output[0].clone());
+        input.tap_internal_key = Some(internal);
+        input.tap_merkle_root = spend_info.merkle_root();
+        input.tap_scripts = leaves
+            .iter()
+            .map(|leaf| (spend_info.control_block(leaf).unwrap(), leaf.clone()))
+            .collect();
+        let hashes = leaves
+            .iter()
+            .map(|(script, version)| TapLeafHash::from_script(script, *version));
+        let origin = &input.tap_key_origins[&ours].1;
+        input.tap_key_origins = [(ours, (hashes.collect(), origin.clone()))].into();
+        let (made, signed) = sign(&psbt)?;
+        assert_eq!(made, 1 + expected, "{name}");
+        assert_eq!(signed.inputs[1].tap_script_sigs.len(), expected, "{name}");
+        assert_eq!(signed.inputs[1].tap_key_sig, None, "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn taproot_and_segwit_inputs_need_every_previous_transaction() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());

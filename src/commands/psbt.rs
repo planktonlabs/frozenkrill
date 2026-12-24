@@ -94,7 +94,11 @@ pub(super) fn sign_core(
     let signature_count = |psbt: &Psbt| {
         psbt.inputs
             .iter()
-            .map(|i| i.partial_sigs.len() + usize::from(i.tap_key_sig.is_some()))
+            .map(|i| {
+                i.partial_sigs.len()
+                    + usize::from(i.tap_key_sig.is_some())
+                    + i.tap_script_sigs.len()
+            })
             .sum::<usize>()
     };
     let partial_sigs_count_before = signature_count(psbt.as_psbt());
