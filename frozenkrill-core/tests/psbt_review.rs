@@ -369,6 +369,30 @@ fn test_accepts_sighash_default_only_on_taproot_inputs() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn fee_of_claimed_taproot_coins_needs_signatures_that_commit_to_them() -> anyhow::Result<()> {
+    use bitcoin::TapSighashType as Type;
+    let coin = || (foreign_taproot(), 1000);
+    let mut psbt = spend(vec![coin(), coin()], vec![(foreign_script(1), 1500)])?;
+    for input in &mut psbt.inputs {
+        input.non_witness_utxo = None;
+    }
+    // Two coins with the same transaction ID would be a duplicate
+    psbt.unsigned_tx.input[1].previous_output.vout = 1;
+    for sighash_type in [None, Some(Type::Default), Some(Type::All)] {
+        psbt.inputs[1].sighash_type = sighash_type.map(Into::into);
+        assert_eq!(verified_fee(&psbt)?, Amount::from_sat(500));
+    }
+    for sighash_type in [Type::AllPlusAnyoneCanPay, Type::None, Type::Single] {
+        psbt.inputs[1].sighash_type = Some(sighash_type.into());
+        let error = verified_fee(&psbt)
+            .expect_err("must be refused")
+            .to_string();
+        assert!(error.contains("Input 1 requests sighash type"), "{error}");
+    }
+    Ok(())
+}
+
 /// Whether miniscript, which computes the sighashes itself, accepts every signature for the
 /// outputs that the PSBT says it spends.
 fn verifies(mut psbt: Psbt, secp: &Secp256k1<All>) -> bool {

@@ -19,7 +19,7 @@ use bitcoin::{
     secp256k1::{All, Secp256k1},
 };
 use frozenkrill_core::{
-    psbt::{SigningPsbt, ensure_sighash_all, validate_for_signing, verified_fee},
+    psbt::{SigningPsbt, validate_for_signing, verified_fee},
     wallet_description::{PsbtWallet, SingleSigWalletDescriptionV0},
 };
 use miniscript::psbt::PsbtExt;
@@ -630,9 +630,9 @@ impl Harness {
     }
 }
 
-/// The review verdict (sighash, then fee) and the signing verdict of the Rust guard.
+/// The review verdict and the signing verdict of the Rust guard.
 fn compare(label: &str, psbt: &Psbt, verdict: &Verdict) -> Result<(), String> {
-    let review = ensure_sighash_all(psbt).and_then(|()| verified_fee(psbt));
+    let review = verified_fee(psbt);
     let fee = review.as_ref().ok().map(|fee| fee.to_sat());
     if fee != verdict.review {
         let error = review.err().map(|e| e.to_string()).unwrap_or_default();

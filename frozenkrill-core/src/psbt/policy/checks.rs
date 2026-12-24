@@ -267,6 +267,11 @@ fn lookup(spend: &Spend<u8, u8>) -> Option<Spent<u8>> {
     }
 }
 
+/// The Lean model's `commitsAll`.
+fn model_commits_all(sighash: Option<u32>) -> bool {
+    matches!(sighash, None | Some(0 | 1))
+}
+
 /// The checks of one spend, written as in the Lean model's `valid`.
 fn valid(spend: &Spend<u8, u8>) -> Option<u64> {
     let o = lookup(spend)?.coin;
@@ -277,7 +282,8 @@ fn valid(spend: &Spend<u8, u8>) -> Option<u64> {
         Some(r) => r.script == w.script,
         None => o.script == w.script || o.script == w.commitment,
     });
-    (txid_agrees && witness_agrees && redeem_agrees && program_agrees).then_some(o.sats)
+    let agrees = txid_agrees && witness_agrees && redeem_agrees && program_agrees;
+    (model_commits_all(spend.sighash) && agrees).then_some(o.sats)
 }
 
 struct Request {
@@ -316,6 +322,15 @@ impl Request {
             |index| self.spends[index],
             |index| points[..index].iter().position(|p| *p == points[index]),
         )
+    }
+
+    /// The checks of `verified_fee`: the sighash type of every input map, then the fee.
+    fn review(&self) -> Option<u64> {
+        let sighashes = self.spends[..self.maps].iter().map(|spend| spend.sighash);
+        match uncommitted_sighash(sighashes) {
+            Some(_) => None,
+            None => self.fee(false).ok(),
+        }
     }
 
     /// The Lean model's `admit`, with sums in 128 bits.
@@ -360,17 +375,18 @@ impl Request {
 #[kani::proof]
 #[kani::unwind(5)]
 fn fee_matches_the_model() {
-    // Up to four inputs and four outputs over all 64-bit amounts and token values: the guard
-    // returns exactly the model's fee, and refuses whatever the model refuses.
+    // Up to four inputs and four outputs over all 64-bit amounts, sighash types and token values:
+    // the guard returns exactly the model's fee, and refuses whatever the model refuses.
     let request = Request::any();
-    assert_eq!(request.fee(false).ok(), request.admit());
+    assert_eq!(request.review(), request.admit());
 }
 
 #[kani::proof]
 #[kani::unwind(5)]
 fn signing_refuses_default_off_taproot() {
     // Signing admits exactly what the guard admits when every DEFAULT input spends Taproot,
-    // like the Lean theorem `psbt_signing_rule_exact`.
+    // like the Lean theorem `psbt_signing_rule_exact`. Both run the same sighash check first, so
+    // it is left out here and the rule holds whatever the other types are.
     let request = Request::any();
     let review = request.fee(false).ok();
     let signing = request.fee(true).ok();
@@ -406,7 +422,7 @@ fn missing_previous_needs_all_taproot() {
 fn sighash_types_that_commit() {
     // Only an absent type, DEFAULT and ALL pass, and the first other one is reported.
     let sighashes: [Option<u32>; INPUTS] = kani::any();
-    let allowed = |s: &Option<u32>| matches!(s, None | Some(0) | Some(1));
+    let allowed = |s: &Option<u32>| model_commits_all(*s);
     match uncommitted_sighash(sighashes) {
         None => {
             assert!(sighashes.iter().all(allowed));

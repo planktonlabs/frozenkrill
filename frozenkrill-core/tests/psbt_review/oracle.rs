@@ -1,6 +1,6 @@
 use super::{foreign_script, foreign_taproot, spend, v2_for};
 use bitcoin::{Amount, OutPoint, Psbt, ScriptBuf, psbt::PsbtSighashType};
-use frozenkrill_core::psbt::{SigningPsbt, ensure_sighash_all, verified_fee};
+use frozenkrill_core::psbt::{SigningPsbt, verified_fee};
 
 #[derive(serde::Deserialize, Debug)]
 struct Case {
@@ -74,8 +74,11 @@ impl Case {
     }
 
     fn check(&self, p: &Psbt) {
-        let fee = ensure_sighash_all(p).and_then(|()| verified_fee(p));
-        assert_eq!(fee.ok().map(Amount::to_sat), self.fee, "{self:?}");
+        assert_eq!(
+            verified_fee(p).ok().map(Amount::to_sat),
+            self.fee,
+            "{self:?}"
+        );
     }
 }
 

@@ -191,8 +191,10 @@ pub fn validate_for_signing(psbt: &Psbt) -> anyhow::Result<()> {
 /// The exception is a transaction whose inputs all spend Taproot outputs: `witness_utxo` is
 /// enough there, because a Taproot signature commits to the amounts and scripts of all inputs
 /// (BIP 341) and is invalid if any of them was a lie. That holds only for the sighash types that
-/// `ensure_sighash_all` accepts. A previous transaction supplied anyway is still checked.
+/// `ensure_sighash_all` accepts, so any other type is refused here too. A previous transaction
+/// supplied anyway is still checked.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    ensure_sighash_all(psbt)?;
     check_fee(psbt, false)
 }
 

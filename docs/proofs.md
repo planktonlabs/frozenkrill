@@ -69,7 +69,7 @@ and time locktimes, valid or not; fallback locktimes and modifiable flags. A
 long-running
 `frozenkrill_oracle fuzz` returns the fees for review and signing (or a refusal),
 the v2 locktime and the flags after signing. Rust checks review with
-`ensure_sighash_all` and `verified_fee`. It checks signing acceptance with
+`verified_fee`. It checks signing acceptance with
 `validate_for_signing`, which returns unit, and compares the accepted fee using
 `verified_fee`. Both checks run in memory and after decoding v0 and accepted v2
 requests. The test wallet then signs the decoded requests, or the in-memory
@@ -141,8 +141,9 @@ for IDs and scripts, like the Lean model. Each verified within 16 GiB, at most
 The map round trip checks the bytes consumed by each accepted map. The
 encoded-pair check also asserts that valid pairs are accepted. Both use the
 CompactSize decoder for key classification, which has its own encoding check.
-The fee harness compares against a Rust transcription of the Lean fee guard
-using 128-bit arithmetic. Another states the all-Taproot rule without that model,
+The fee harness runs the sighash check and then the fee check, like
+`verified_fee`, and compares the result against a Rust transcription of the
+Lean guard using 128-bit arithmetic. Another states the all-Taproot rule without that model,
 and a third checks which sighash values pass. Each of 25 deliberate faults in the
 pure module made a harness fail, as did four later ones in the all-Taproot
 rule. The round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
