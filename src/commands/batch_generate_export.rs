@@ -431,7 +431,7 @@ pub(crate) fn batch_generate_export(
     } else {
         Network::Bitcoin
     };
-    let script_type = ScriptType::SegwitNative;
+    let script_type = args.script_type;
     let password = args
         .common
         .password

@@ -175,6 +175,7 @@ pub(crate) fn parse_multisig_input(
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
                 let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
+                v.script_type()?.ensure_multisig_supported()?;
                 receiving_descriptors.insert(v.receiving_multisig_public_descriptor()?);
                 change_descriptors.insert(v.change_multisig_public_descriptor()?);
             }
@@ -215,6 +216,7 @@ pub(crate) fn parse_multisig_input(
                                     }
                                 }
                             };
+                            v.script_type.ensure_multisig_supported()?;
                             receiving_descriptors.insert(v.receiving_multisig_public_descriptor());
                             change_descriptors.insert(v.change_multisig_public_descriptor());
                             signers.push(v);

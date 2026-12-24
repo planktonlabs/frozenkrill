@@ -15,7 +15,7 @@ use frozenkrill_core::{
     parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::SecretString,
-    wallet_description::WordCount,
+    wallet_description::{ScriptType, WordCount},
 };
 
 use crate::{InteractiveArgs, InternetChecker, WalletFileType, handle_output_path};
@@ -382,6 +382,20 @@ fn ask_user_generated_seed(theme: &dyn Theme, term: &Term) -> anyhow::Result<boo
         .default(0)
         .interact_on(term)?
         == 1)
+}
+
+fn ask_script_type(theme: &dyn Theme, term: &Term) -> anyhow::Result<ScriptType> {
+    let items = ["Native SegWit (bech32, recommended)", "Taproot (bech32m)"];
+    let item = dialoguer::Select::with_theme(theme)
+        .with_prompt("Pick an address type")
+        .items(items)
+        .default(0)
+        .interact_on(term)?;
+    if item == 0 {
+        Ok(ScriptType::SegwitNative)
+    } else {
+        Ok(ScriptType::Taproot)
+    }
 }
 
 fn ask_network(theme: &dyn Theme, term: &Term) -> anyhow::Result<Network> {

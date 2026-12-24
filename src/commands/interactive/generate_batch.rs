@@ -10,7 +10,6 @@ use frozenkrill_core::{
     key_derivation::KeyDerivationDifficulty,
     rand_core::CryptoRng,
     secrecy::SecretString,
-    wallet_description::ScriptType,
 };
 use path_absolutize::Absolutize;
 
@@ -18,7 +17,7 @@ use crate::{InternetChecker, commands::batch_generate_export::CoreBatchGenerateE
 
 use super::{
     ask_addresses_quantity, ask_for_keyfiles_generate, ask_network, ask_non_duress_wallet_generate,
-    ask_wallet_file_type, ask_word_count, get_ask_difficulty,
+    ask_script_type, ask_wallet_file_type, ask_word_count, get_ask_difficulty,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -50,7 +49,7 @@ pub(super) fn interactive_generate_batch(
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
     let network = ask_network(theme, term)?;
-    let script_type = ScriptType::SegwitNative;
+    let script_type = ask_script_type(theme, term)?;
     let args = CoreBatchGenerateExportArgs {
         password,
         keyfiles: &keyfiles,
