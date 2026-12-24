@@ -11,8 +11,9 @@ Rust wallet and its release builds have no dependency on these tools.
   a signature.
 - If any input spends something other than Taproot, every input has its full
   previous transaction (`psbt_mixed_inputs_all_verified`). Inputs that are all
-  Taproot may give only a witness UTXO, because each Taproot signature commits
-  to the amount and script of every spent output (BIP 341). If a signature made
+  Taproot may give only a witness UTXO, because under SIGHASH_DEFAULT
+  or SIGHASH_ALL each Taproot signature commits to the amount and script of
+  every spent output (BIP 341). If a signature made
   for the claimed outputs commits to the real ones, the reviewed fee is the fee
   paid (`taproot_signature_binds_reviewed_fee`).
 - Signing admits exactly what the guard admits when every input that requests

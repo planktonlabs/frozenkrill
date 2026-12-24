@@ -60,7 +60,7 @@ Before you confirm, frozenkrill shows every output and the fee. Only outputs who
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
 
-The exception is a PSBT whose inputs all spend Taproot outputs, which can give just the spent outputs (`witness_utxo`). A Taproot signature covers the amounts of all inputs, so a lie about any of them makes the signature invalid. Any full previous transaction included is still checked, and a PSBT that mixes Taproot with other inputs needs all of them.
+The exception is a PSBT whose inputs all spend Taproot outputs, which can give just the spent outputs (`witness_utxo`). Under SIGHASH_DEFAULT or SIGHASH_ALL (the only sighash types frozenkrill signs), a Taproot signature covers the amounts and scripts of all inputs, so a lie about any of them makes the signature invalid. Any full previous transaction included is still checked, and a PSBT that mixes Taproot with other inputs needs all of them.
 
 Frozenkrill reads PSBT versions 0 and 2 in binary or base64 and saves a binary file in the same PSBT version. Electrum includes full previous transactions for segwit v0 inputs when available. Sparrow's file export keeps them when present, though some hardware wallet profiles and QR exports omit them. Bitcoin Core's wallet can add previous transactions it knows. Since Core 26, `utxoupdatepsbt` can fetch them from the mempool or, with `-txindex`, the blockchain.
 
