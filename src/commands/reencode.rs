@@ -6,7 +6,7 @@ use std::{
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     PaddingParams,
-    anyhow::{self, Context, bail},
+    anyhow::{self, Context, bail, ensure},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
@@ -168,6 +168,8 @@ pub(crate) fn singlesig_core_reencode(
         secp,
     )?
     .context("failure checking generated wallet")?;
+    SinglesigJsonWalletDescriptionV0::validate_same(&read_json_wallet_description, wallet, secp)?
+        .context("the reencoded wallet differs from the original")?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
@@ -302,14 +304,88 @@ pub(crate) fn multisig_core_reencode(
         secp,
     )?
     .context("failure checking generated wallet")?;
+    ensure_same_multisig(wallet, &read_wallet_description, secp)
+        .context("the reencoded wallet differs from the original")?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
 }
 
+/// Whether two multisig wallets have the same keys, rules and addresses. The order of the keys in
+/// the descriptors doesn't matter: they are sorted for each address, and reencoding sorts them.
+fn ensure_same_multisig(
+    original: &MultiSigWalletDescriptionV0,
+    reencoded: &MultiSigWalletDescriptionV0,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<()> {
+    ensure!(
+        original.network == reencoded.network,
+        "Networks don't match"
+    );
+    ensure!(
+        original.script_type == reencoded.script_type,
+        "Script types don't match"
+    );
+    ensure!(
+        original.configuration == reencoded.configuration,
+        "Configurations don't match"
+    );
+    ensure!(
+        original.inputs.receiving_descriptors == reencoded.inputs.receiving_descriptors
+            && original.inputs.change_descriptors == reencoded.inputs.change_descriptors,
+        "Public keys don't match"
+    );
+    ensure!(
+        original.first_receiving_address(secp)?.address
+            == reencoded.first_receiving_address(secp)?.address,
+        "First addresses don't match"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use frozenkrill_core::{
+        miniscript::{Descriptor, DescriptorPublicKey},
+        rand,
+        wallet_description::{MultisigType, ScriptType},
+    };
+
     use super::*;
+
+    #[test]
+    fn reencoded_multisig_is_compared_with_the_original() -> anyhow::Result<()> {
+        const KEYS: [&str; 2] = [
+            "[7f4d5c70/48'/1'/0'/2']tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz",
+            "[98d0d15a/48'/1'/0'/2']tpubDF83NP8zFt9V85eg5zWKNHu5R17i6kAwEocvLcEGFctCB1VJrqupjvGDwepLTDVNTDZkPjzwTNgvVijmvKhsDreMjGLbAadaUCaDoXDoMeB",
+        ];
+        let secp = get_secp(&mut rand::rng());
+        let wallet = |required, [a, b]: [&str; 2], change, network| {
+            let descriptor = |branch| {
+                Descriptor::<DescriptorPublicKey>::from_str(&format!(
+                    "wsh(sortedmulti({required},{a}/{branch}/*,{b}/{branch}/*))"
+                ))
+            };
+            MultiSigWalletDescriptionV0::generate_from_ddpks(
+                vec![],
+                descriptor(0)?,
+                descriptor(change)?,
+                MultisigType::new(required, 2)?,
+                network,
+                ScriptType::SegwitNative,
+            )
+        };
+        let [a, b] = KEYS;
+        let original = wallet(1, [a, b], 1, Network::Testnet)?;
+        let same = |other| ensure_same_multisig(&original, &other, &secp).is_ok();
+        assert!(same(wallet(1, [b, a], 1, Network::Testnet)?));
+        assert!(!same(wallet(2, [a, b], 1, Network::Testnet)?));
+        assert!(!same(wallet(1, [a, b], 2, Network::Testnet)?));
+        assert!(!same(wallet(1, [a, b], 1, Network::Signet)?));
+        Ok(())
+    }
 
     #[test]
     fn test_reencode_keeps_network() {
