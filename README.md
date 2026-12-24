@@ -10,7 +10,7 @@ Loved both by whales 🐋 and small fish 🐟
   - Minimum 20 seconds/512MB of RAM to derive a key using a modern CPU on default `--difficulty normal`, up to 40 minutes/2GB RAM on `--difficulty veryhard`
 - Safe [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed generation with the option for the user to **input 12/24 words** (complete seed) or **11/23 words** (automatically generation of the last word/checksum)
 - Also implements the following wallet standards:
-  -  [BIP-84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki) for singlesig
+  -  [BIP-84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki) and [BIP-86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki) (Taproot) for singlesig
   -  [BIP-48](https://github.com/bitcoin/bips/blob/master/bip-0048.mediawiki) for multisig
   -  [Output Descriptors](https://github.com/bitcoin/bitcoin/blob/master/doc/descriptors.md) for future-proof compatibility
 - Support for any number of [keyfiles](./docs/keyfiles.md), including large ones
@@ -111,7 +111,7 @@ This generates `wallet_1-00aacc123_signed.psbt`, which you can load in a wallet 
 Before you confirm, frozenkrill shows every output and the fee. Only outputs matching the wallet's change branch are labelled **Change**, with their index. An unusually high index deserves a second look. All other outputs, including unrecognised change, are labelled **Output**. See [the full walkthrough](./docs/usage.md#signing-a-psbt-partially-signed-bitcoin-transaction) or [try it with a public example wallet](./docs/examples/README.md).
 
 ### Full previous transactions are required
-Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one. [Which wallets include them](./docs/usage.md#full-previous-transactions-are-required).
+Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one. Only PSBTs whose inputs are all Taproot can leave them out. [Which wallets include them](./docs/usage.md#full-previous-transactions-are-required).
 
 # Contributions/Donations
 All testing and feedback is welcome, see below for contact information.

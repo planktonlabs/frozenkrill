@@ -140,7 +140,7 @@ impl SinglesigJsonWalletPublicExportV0 {
         })
     }
 
-    fn script_type(&self) -> anyhow::Result<ScriptType> {
+    pub fn script_type(&self) -> anyhow::Result<ScriptType> {
         ScriptType::from_str(&self.script_type)
     }
 
@@ -183,6 +183,7 @@ impl SinglesigJsonWalletPublicExportV0 {
     fn multisig_xpub(&self) -> anyhow::Result<Xpub> {
         match self.script_type()? {
             ScriptType::SegwitNative => slip132_decode_pub(&self.multisig_xpub),
+            ScriptType::Taproot => Ok(Xpub::from_str(&self.multisig_xpub)?),
         }
     }
 
@@ -199,7 +200,7 @@ impl SinglesigJsonWalletPublicExportV0 {
         child: ChildNumber,
     ) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative => Ok(DescriptorPublicKey::XPub(
+            ScriptType::SegwitNative | ScriptType::Taproot => Ok(DescriptorPublicKey::XPub(
                 miniscript::descriptor::DescriptorXKey {
                     origin: Some((self.master_fingerprint()?, self.multisig_derivation_path()?)),
                     xkey: self.multisig_xpub()?,
@@ -212,7 +213,7 @@ impl SinglesigJsonWalletPublicExportV0 {
 
     pub fn receiving_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative => {
+            ScriptType::SegwitNative | ScriptType::Taproot => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 0 })
             }
         }
@@ -220,7 +221,7 @@ impl SinglesigJsonWalletPublicExportV0 {
 
     pub fn change_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative => {
+            ScriptType::SegwitNative | ScriptType::Taproot => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 1 })
             }
         }

@@ -6,7 +6,7 @@ use std::{
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     PaddingParams,
-    anyhow::{self, Context, bail},
+    anyhow::{self, Context, bail, ensure},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
@@ -18,8 +18,8 @@ use frozenkrill_core::{
     secrecy::{ExposeSecret, SecretBox, SecretString},
     utils::create_file,
     wallet_description::{
-        MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, ScriptType,
-        SingleSigWalletDescriptionV0, SinglesigJsonWalletDescriptionV0, read_decode_wallet,
+        MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, SingleSigWalletDescriptionV0,
+        SinglesigJsonWalletDescriptionV0, read_decode_wallet,
     },
 };
 use frozenkrill_core::{key_derivation::default_derive_key, random_generation_utils::*};
@@ -38,7 +38,7 @@ use super::common::from_input_to_reencoded;
 
 type Secret<T> = SecretBox<T>;
 
-/// Reencoding keeps the wallet's network and addresses
+/// Reencoding keeps the wallet's network, script type and addresses
 fn reencode_network(requested: Option<Network>, wallet: Network) -> anyhow::Result<Network> {
     match requested {
         Some(Network::Testnet) if wallet != Network::Testnet => bail!(
@@ -62,7 +62,6 @@ pub(crate) fn singlesig_reencode_parse_args(
     let output_file_path = handle_output_path(&output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
-    let script_type = ScriptType::SegwitNative;
     let password = args
         .common
         .password
@@ -73,7 +72,6 @@ pub(crate) fn singlesig_reencode_parse_args(
         password,
         output_file_path,
         keyfiles,
-        script_type,
         network,
         difficulty: args.common.difficulty,
         padding_params: PaddingParams::new(
@@ -89,7 +87,6 @@ pub(crate) struct SinglesigCoreReencodeArgs {
     pub(crate) password: Option<Arc<SecretString>>,
     pub(crate) output_file_path: PathBuf,
     pub(crate) keyfiles: Vec<PathBuf>,
-    pub(crate) script_type: ScriptType,
     /// The network asked for, refused if it isn't the wallet's
     pub(crate) network: Option<Network>,
     pub(crate) difficulty: KeyDerivationDifficulty,
@@ -109,7 +106,7 @@ pub(crate) fn singlesig_core_reencode(
     let network = reencode_network(args.network, wallet.network)?;
     let encrypted_wallet_version = args
         .wallet_file_type
-        .to_encrypted_wallet_version(network, args.script_type)?;
+        .to_encrypted_wallet_version(network, wallet.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");
@@ -134,7 +131,7 @@ pub(crate) fn singlesig_core_reencode(
         nonce,
         header_nonce,
         padder,
-        args.script_type,
+        wallet.script_type,
         network,
         encrypted_wallet_version,
         secp,
@@ -171,6 +168,8 @@ pub(crate) fn singlesig_core_reencode(
         secp,
     )?
     .context("failure checking generated wallet")?;
+    SinglesigJsonWalletDescriptionV0::validate_same(&read_json_wallet_description, wallet, secp)?
+        .context("the reencoded wallet differs from the original")?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
@@ -180,7 +179,6 @@ pub(crate) struct MultisigCoreReencodeArgs {
     pub(crate) password: Option<Arc<SecretString>>,
     pub(crate) output_file_path: PathBuf,
     pub(crate) keyfiles: Vec<PathBuf>,
-    pub(crate) script_type: ScriptType,
     /// The network asked for, refused if it isn't the wallet's
     pub(crate) network: Option<Network>,
     pub(crate) difficulty: KeyDerivationDifficulty,
@@ -199,7 +197,6 @@ pub(crate) fn multisig_reencode_parse_args(
     let output_file_path = handle_output_path(&output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
-    let script_type = ScriptType::SegwitNative;
     let password = args
         .common
         .password
@@ -210,7 +207,6 @@ pub(crate) fn multisig_reencode_parse_args(
         password,
         output_file_path,
         keyfiles,
-        script_type,
         network,
         difficulty: args.common.difficulty,
         padding_params: PaddingParams::new(
@@ -234,7 +230,7 @@ pub(crate) fn multisig_core_reencode(
     let network = reencode_network(args.network, wallet.network)?;
     let encrypted_wallet_version = args
         .wallet_file_type
-        .to_encrypted_wallet_version(network, args.script_type)?;
+        .to_encrypted_wallet_version(network, wallet.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path_encrypted = &args.output_file_path;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
@@ -257,7 +253,7 @@ pub(crate) fn multisig_core_reencode(
         nonce,
         header_nonce,
         padder,
-        args.script_type,
+        wallet.script_type,
         network,
         encrypted_wallet_version,
         secp,
@@ -308,14 +304,88 @@ pub(crate) fn multisig_core_reencode(
         secp,
     )?
     .context("failure checking generated wallet")?;
+    ensure_same_multisig(wallet, &read_wallet_description, secp)
+        .context("the reencoded wallet differs from the original")?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
 }
 
+/// Whether two multisig wallets have the same keys, rules and addresses. The order of the keys in
+/// the descriptors doesn't matter: they are sorted for each address, and reencoding sorts them.
+fn ensure_same_multisig(
+    original: &MultiSigWalletDescriptionV0,
+    reencoded: &MultiSigWalletDescriptionV0,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<()> {
+    ensure!(
+        original.network == reencoded.network,
+        "Networks don't match"
+    );
+    ensure!(
+        original.script_type == reencoded.script_type,
+        "Script types don't match"
+    );
+    ensure!(
+        original.configuration == reencoded.configuration,
+        "Configurations don't match"
+    );
+    ensure!(
+        original.inputs.receiving_descriptors == reencoded.inputs.receiving_descriptors
+            && original.inputs.change_descriptors == reencoded.inputs.change_descriptors,
+        "Public keys don't match"
+    );
+    ensure!(
+        original.first_receiving_address(secp)?.address
+            == reencoded.first_receiving_address(secp)?.address,
+        "First addresses don't match"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use frozenkrill_core::{
+        miniscript::{Descriptor, DescriptorPublicKey},
+        rand,
+        wallet_description::{MultisigType, ScriptType},
+    };
+
     use super::*;
+
+    #[test]
+    fn reencoded_multisig_is_compared_with_the_original() -> anyhow::Result<()> {
+        const KEYS: [&str; 2] = [
+            "[7f4d5c70/48'/1'/0'/2']tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz",
+            "[98d0d15a/48'/1'/0'/2']tpubDF83NP8zFt9V85eg5zWKNHu5R17i6kAwEocvLcEGFctCB1VJrqupjvGDwepLTDVNTDZkPjzwTNgvVijmvKhsDreMjGLbAadaUCaDoXDoMeB",
+        ];
+        let secp = get_secp(&mut rand::rng());
+        let wallet = |required, [a, b]: [&str; 2], change, network| {
+            let descriptor = |branch| {
+                Descriptor::<DescriptorPublicKey>::from_str(&format!(
+                    "wsh(sortedmulti({required},{a}/{branch}/*,{b}/{branch}/*))"
+                ))
+            };
+            MultiSigWalletDescriptionV0::generate_from_ddpks(
+                vec![],
+                descriptor(0)?,
+                descriptor(change)?,
+                MultisigType::new(required, 2)?,
+                network,
+                ScriptType::SegwitNative,
+            )
+        };
+        let [a, b] = KEYS;
+        let original = wallet(1, [a, b], 1, Network::Testnet)?;
+        let same = |other| ensure_same_multisig(&original, &other, &secp).is_ok();
+        assert!(same(wallet(1, [b, a], 1, Network::Testnet)?));
+        assert!(!same(wallet(2, [a, b], 1, Network::Testnet)?));
+        assert!(!same(wallet(1, [a, b], 2, Network::Testnet)?));
+        assert!(!same(wallet(1, [a, b], 1, Network::Signet)?));
+        Ok(())
+    }
 
     #[test]
     fn test_reencode_keeps_network() {

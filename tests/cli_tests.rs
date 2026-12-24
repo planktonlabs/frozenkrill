@@ -2,6 +2,7 @@
 use std::{
     fs,
     process::Command,
+    str::FromStr,
     thread,
     time::{Duration, Instant},
 };
@@ -9,9 +10,14 @@ use std::{
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
     anyhow,
-    bitcoin::TapSighashType,
+    bitcoin::{
+        Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut, absolute::LockTime,
+        secp256k1::Secp256k1, transaction,
+    },
     log,
+    miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt},
     psbt::{SigningPsbt, open_psbt_file, save_psbt_file},
+    serde_json,
     utils::create_file,
     wallet_export::{MultisigJsonWalletPublicExportV0, SinglesigJsonWalletPublicExportV0},
 };
@@ -819,5 +825,121 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
         SinglesigJsonWalletPublicExportV0::from_path("docs/examples/public.json".as_ref())?;
     let actual = SinglesigJsonWalletPublicExportV0::from_path(&exported_path)?;
     assert_eq!(actual.to_string_pretty()?, expected.to_string_pretty()?);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
+    const PASSWORD: &str = "Super11Ultra&Taproot!";
+    let secp = Secp256k1::new();
+    let common = ["--difficulty", "easy", "--password", PASSWORD];
+    let flags = ["--script-type", "taproot", "--wallet-file-type"];
+    let single = [&["singlesig-generate"], &common[..], &flags, &["compact"]].concat();
+    let batch = ["singlesig-batch-generate-export", "--wallets-quantity", "1"];
+    let batch = [&batch, &common[..], &flags, &["standard"]].concat();
+    let interactive = [&["interactive"], &common[..]].concat();
+    // What the interactive mode asks for, and the keys to answer with
+    let answers = [
+        ("Pick an option", "\n"),
+        ("Where to save the encrypted output file?", "\n"),
+        ("continue without keyfiles?", "y"),
+        ("Where to save the public info json?", "\n"),
+        ("How many receiving addresses", "\n"),
+        ("How many words for the seed?", "\n"),
+        ("What's the type of the encrypted file?", "\n"),
+        ("Pick an option", "\n"),
+        ("Pick a network", "\n"),
+        ("Pick an address type", "j\n"),
+        ("Pick an option", "\n"),
+    ];
+    let keyfiles_answer = &answers[2..3];
+    for (args, answers, reencode_to) in [
+        (interactive, &answers[..], None),
+        (batch, keyfiles_answer, Some("compact")),
+        (single, keyfiles_answer, Some("standard")),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let run = |args: &[&str]| {
+            let global = ["--disable-internet-check", "--use-simple-theme"];
+            run_cli_in(Some(temp.path()), &[&global, args].concat())
+        };
+        let mut s = run(&args)?;
+        for (prompt, keys) in answers {
+            s.expect(prompt)?;
+            send(&mut s, keys)?;
+        }
+        s.expect(Eof)?;
+        // The wallet's name is random, and its public info has the only extension
+        let files = fs::read_dir(temp.path())?
+            .map(|f| Ok(f?.file_name().into_string().unwrap()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let find = |json| files.iter().find(|f| f.ends_with(".json") == json).unwrap();
+        let (wallet, public) = (find(false), find(true));
+
+        let info_text = fs::read_to_string(temp.path().join(public))?;
+        let info: serde_json::Value = serde_json::from_str(&info_text)?;
+        assert_eq!(info["script_type"], "taproot");
+        assert_eq!(info["singlesig_derivation_path"], "86'/0'/0'");
+        let Some(reencode_to) = reencode_to else {
+            continue;
+        };
+
+        // Reencoding keeps the script type, so the exported wallet is the same
+        let open = |wallet, action: &[&str]| {
+            run(&[&["singlesig-open"], &common[..], &[wallet], action].concat())
+        };
+        let reencode = [&["reencode"], &common[..]].concat();
+        let reencode = [&reencode[..], &["--wallet-file-type", reencode_to, "new"]].concat();
+        open(wallet, &reencode)?.expect(Eof)?;
+        open("new", &["export-public-info", "new.json"])?.expect(Eof)?;
+        assert_eq!(fs::read_to_string(temp.path().join("new.json"))?, info_text);
+        if reencode_to == "compact" {
+            continue; // the other wallet does the rest
+        }
+
+        // Spend a coin to change without its previous transaction
+        let descriptor = |name: &str, index| -> anyhow::Result<_> {
+            let descriptor = info[name].as_str().unwrap();
+            let descriptor = Descriptor::<DescriptorPublicKey>::from_str(descriptor)?;
+            Ok(descriptor.at_derivation_index(index)?)
+        };
+        let coin = descriptor("singlesig_receiving_output_descriptor", 7)?;
+        let change = descriptor("singlesig_change_output_descriptor", 2)?;
+        let txout = |sats, script_pubkey| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey,
+        };
+        let mut unsigned = Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![txout(9_000, change.script_pubkey())],
+        })?;
+        unsigned.inputs[0].witness_utxo = Some(txout(10_000, coin.script_pubkey()));
+        unsigned.update_input_with_descriptor(0, &coin)?;
+        unsigned.update_output_with_descriptor(0, &change)?;
+        save_psbt_file(&unsigned, &temp.path().join("unsigned.psbt"))?;
+        let mut s = open("new", &["sign-psbt", "unsigned.psbt", "signed.psbt"])?;
+        s.expect("Change (index 2) bc1p")?;
+        s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+        s.expect("Sign the transaction with the above outputs?")?;
+        send(&mut s, "y")?;
+        s.expect("Added 1 new signatures")?;
+        s.expect(Eof)?;
+        let mut signed = open_psbt_file(&temp.path().join("signed.psbt"))?;
+        signed
+            .finalize_mut(&secp)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Extracting checks the signature
+        let tx = signed.extract(&secp)?;
+        assert_eq!(tx.input[0].witness.len(), 1);
+
+        // Its public info can't join a multisig yet
+        let multisig = [&["multisig-generate"], &common[..], &["--keyfile", public]].concat();
+        let mut s = run(&[&multisig[..], &["2-of-2", public, public]].concat())?;
+        s.expect("Taproot multisig is not supported yet")?;
+        s.expect(Eof)?;
+    }
     Ok(())
 }

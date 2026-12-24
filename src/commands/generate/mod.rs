@@ -240,7 +240,7 @@ pub(crate) fn singlesig_generate(
         non_duress_output_file_json: None,
         public_json_file_path: public_info_json_output.clone(),
     };
-    let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
+    let script_type = args.script_type;
     let password = args
         .common
         .password

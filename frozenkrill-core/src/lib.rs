@@ -20,7 +20,7 @@ use wallet_description::{
     EncryptedWalletDescription, EncryptedWalletVersion, KEY_SIZE,
     MultiSigCompactWalletDescriptionV0, MultisigType, NONCE_SIZE, SALT_SIZE, ScriptType,
     SingleSigCompactWalletDescriptionV0, SingleSigWalletDescriptionV0,
-    SinglesigJsonWalletDescriptionV0,
+    SinglesigJsonWalletDescriptionV0, TAPROOT_MULTISIG_UNSUPPORTED,
 };
 
 use crate::wallet_description::{
@@ -126,8 +126,9 @@ pub fn generate_encrypted_encoded_singlesig_wallet(
     encrypted_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    match encrypted_version {
-        EncryptedWalletVersion::V0Standard => generate_encrypted_encoded_singlesig_wallet_standard(
+    encrypted_version.ensure_matches(network, script_type)?;
+    match encrypted_version.compact_params() {
+        None => generate_encrypted_encoded_singlesig_wallet_standard(
             key,
             header_key,
             mnemonic,
@@ -140,17 +141,15 @@ pub fn generate_encrypted_encoded_singlesig_wallet(
             network,
             secp,
         ),
-        EncryptedWalletVersion::V0CompactMainnet | EncryptedWalletVersion::V0CompactTestnet => {
-            generate_encrypted_encoded_singlesig_wallet_compact(
-                key,
-                header_key,
-                mnemonic,
-                salt,
-                nonce,
-                header_nonce,
-                encrypted_version,
-            )
-        }
+        Some(_) => generate_encrypted_encoded_singlesig_wallet_compact(
+            key,
+            header_key,
+            mnemonic,
+            salt,
+            nonce,
+            header_nonce,
+            encrypted_version,
+        ),
     }
 }
 
@@ -225,6 +224,10 @@ pub fn generate_encrypted_encoded_singlesig_wallet_compact(
     header_nonce: [u8; NONCE_SIZE],
     header_version: EncryptedWalletVersion,
 ) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        header_version.compact_params().is_some(),
+        "{header_version:?} isn't a compact version, so the wallet couldn't be read back"
+    );
     let wallet_description =
         SingleSigCompactWalletDescriptionV0::new(mnemonic).context("failure generating wallet")?;
     let ciphertext = default_encrypt(&header_key, &header_nonce, &wallet_description.serialize())
@@ -260,6 +263,7 @@ pub fn ms_dpks_to_ddpk(
     script_type: ScriptType,
 ) -> anyhow::Result<Descriptor<DescriptorPublicKey>> {
     match script_type {
+        ScriptType::Taproot => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
         ScriptType::SegwitNative => Ok(miniscript::Descriptor::new_wsh_sortedmulti(
             miniscript::Threshold::new(
                 configuration.required.try_into()?,
@@ -275,6 +279,7 @@ pub fn ms_ddpk_to_dpks(
     script_type: &ScriptType,
 ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
     match script_type {
+        ScriptType::Taproot => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
         ScriptType::SegwitNative => match descriptors {
             Descriptor::Wsh(d) => match d.as_inner() {
                 miniscript::descriptor::WshInner::SortedMulti(dpks) => {
@@ -311,8 +316,14 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     encrypted_wallet_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    let serialized = match encrypted_wallet_version {
-        EncryptedWalletVersion::V0Standard => {
+    script_type.ensure_multisig_supported()?;
+    encrypted_wallet_version.ensure_matches(network, script_type)?;
+    // The compact format drops the signers, so nothing after this would notice a wrong one
+    for signer in &inputs.signers {
+        signer.ensure_multisig_signer()?;
+    }
+    let serialized = match encrypted_wallet_version.compact_params() {
+        None => {
             debug!("Creating standard wallet");
             let wallet_description = MultiSigWalletDescriptionV0::generate_from_dpks(
                 inputs,
@@ -331,7 +342,7 @@ pub fn generate_encrypted_encoded_multisig_wallet(
             };
             compress(json.expose_secret()).context("failure compressing json")?
         }
-        EncryptedWalletVersion::V0CompactMainnet | EncryptedWalletVersion::V0CompactTestnet => {
+        Some(_) => {
             debug!("Creating compact wallet");
             let wallet = MultiSigCompactWalletDescriptionV0::new(
                 configuration,
@@ -367,13 +378,9 @@ pub fn generate_encrypted_encoded_multisig_wallet(
         )
         .context("failure encrypting header")?,
     );
-    match encrypted_wallet_version {
-        EncryptedWalletVersion::V0Standard => {
-            padder.pad(&mut ciphertext)?;
-        }
-        EncryptedWalletVersion::V0CompactMainnet | EncryptedWalletVersion::V0CompactTestnet => {
-            debug!("Ignoring padder as we are are generating a compact wallet");
-        }
+    match encrypted_wallet_version.compact_params() {
+        None => padder.pad(&mut ciphertext)?,
+        Some(_) => debug!("Ignoring padder as we are are generating a compact wallet"),
     };
     EncryptedWalletDescription::new(nonce, salt, encrypted_header, ciphertext)
         .serialize()

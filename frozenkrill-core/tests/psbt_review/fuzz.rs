@@ -5,7 +5,6 @@
 //! `frozenkrill_oracle`; see docs/proofs.md. `fuzz_regressions_match_oracle` replays the
 //! checked-in cases and their oracle verdicts in every test run, without Lean.
 use std::{
-    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
@@ -14,20 +13,19 @@ use std::{
 use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Transaction, TxIn, TxOut, Txid, WPubkeyHash,
     absolute::LockTime,
-    bip32::{DerivationPath, Fingerprint},
     consensus::Decodable,
     hashes::Hash,
     psbt::{Input, PsbtSighashType, raw::Key},
     secp256k1::{All, Secp256k1},
 };
 use frozenkrill_core::{
-    psbt::{SigningPsbt, ensure_sighash_all, validate_for_signing, verified_fee},
+    psbt::{SigningPsbt, validate_for_signing, verified_fee},
     wallet_description::{PsbtWallet, SingleSigWalletDescriptionV0},
 };
 use miniscript::psbt::PsbtExt;
 use serde::{Deserialize, Serialize};
 
-use super::{SEEDS, get_secp, transaction, v2_with, wallet};
+use super::{SEEDS, ScriptType, get_secp, transaction, v2_with, wallet, wallet_of};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct Coin {
@@ -79,7 +77,8 @@ struct Verdict {
     locked: Option<u8>,
 }
 
-/// The receiving addresses of the test wallet that cases can spend from.
+/// The receiving addresses of the test wallet that cases can spend from, as many again for its
+/// seed's Taproot account.
 const OWN: u64 = 4;
 
 /// splitmix64: a small generator whose sequence doesn't depend on any crate version.
@@ -129,9 +128,14 @@ fn taproot(k: u64) -> u64 {
     6 * k + 3
 }
 
-/// The test wallet's address index for a script, if it is one of its receiving addresses.
+/// The position in `Harness::own` of a script, if the test wallet has its key.
 fn own_index(script: u64) -> Option<usize> {
-    (script.is_multiple_of(6) && script / 6 < OWN).then_some((script / 6) as usize)
+    let k = script / 6;
+    match script % 6 {
+        0 if k < OWN => Some(k as usize),
+        3 if k < OWN => Some((OWN + k) as usize),
+        _ => None,
+    }
 }
 
 /// Mostly small amounts, sometimes zero or near the limits of signed and unsigned 64 bits.
@@ -178,7 +182,7 @@ fn shape(rng: &mut Rng) -> (u64, Option<u64>, Option<u64>) {
     match rng.below(9) {
         0 | 1 => (key(rng.below(OWN)), None, None),
         2 => (key(OWN + rng.below(4)), None, None),
-        3 => (taproot(rng.below(4)), None, None),
+        3 => (taproot(rng.below(OWN + 4)), None, None),
         4 => (p2wsh(w), None, Some(w)),
         5 => (p2sh(p2wsh(w)), Some(p2wsh(w)), Some(w)),
         // Nested P2WSH without the redeem script, which the guard accepts.
@@ -336,7 +340,8 @@ fn locktimes(rng: &mut Rng, input: &mut InputMap) {
 }
 
 /// The request for one seed: 1 to 8 inputs spending outputs of up to 8 previous
-/// transactions, 0 to 8 outputs, then up to three mutations.
+/// transactions, 0 to 8 outputs, then up to three mutations. In one of five requests almost
+/// every input spends Taproot and half of them leave out the previous transaction.
 fn generate(seed: u64) -> Case {
     let mut rng = Rng(seed);
     let mut case = Case {
@@ -354,8 +359,13 @@ fn generate(seed: u64) -> Case {
         flags: rng.chance(70).then(|| rng.below(256) as u8),
     };
     let mut spent = 0u128;
+    let mostly_taproot = rng.chance(20);
     for _ in 0..1 + rng.below(8) {
-        let (script, redeem, witness_script) = shape(&mut rng);
+        let (script, redeem, witness_script) = if mostly_taproot && rng.chance(95) {
+            (taproot(rng.below(OWN + 4)), None, None)
+        } else {
+            shape(&mut rng)
+        };
         let coin = Coin {
             sats: amount(&mut rng),
             script,
@@ -379,9 +389,10 @@ fn generate(seed: u64) -> Case {
             vout: case.txs[tx].outputs.len() as u32,
         });
         case.txs[tx].outputs.push(coin);
+        let previous = (!mostly_taproot || rng.chance(50)).then_some(tx as u64);
         let mut input = InputMap {
-            previous: Some(tx as u64),
-            witness: rng.chance(80).then_some(coin),
+            previous,
+            witness: (previous.is_none() || rng.chance(80)).then_some(coin),
             redeem,
             witness_script,
             sighash: sighash(&mut rng),
@@ -403,39 +414,36 @@ fn generate(seed: u64) -> Case {
 struct Harness {
     secp: Secp256k1<All>,
     wallet: SingleSigWalletDescriptionV0,
-    own: Vec<ScriptBuf>,
-    origins: Vec<BTreeMap<bitcoin::secp256k1::PublicKey, (Fingerprint, DerivationPath)>>,
+    /// Scripts the wallet can sign for, each with an input map holding its key origin.
+    own: Vec<(ScriptBuf, Input)>,
 }
 
 impl Harness {
     fn new() -> anyhow::Result<Self> {
         let secp = get_secp(&mut rand::rng());
         let wallet = wallet(SEEDS[0], &secp)?;
-        let descriptor = wallet.receiving_singlesig_output_descriptor()?;
+        // Its root key signs for the Taproot account too.
+        let taproot = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
         let mut own = vec![];
-        let mut origins = vec![];
-        for index in 0..OWN as u32 {
-            let script = wallet
-                .derive_receiving_address(index, &secp)?
-                .script_pubkey();
-            let mut psbt = Psbt::from_unsigned_tx(transaction(
-                vec![TxIn::default()],
-                vec![(script.clone(), 1)],
-            ))?;
-            psbt.inputs[0].witness_utxo = Some(TxOut {
-                value: Amount::ONE_SAT,
-                script_pubkey: script.clone(),
-            });
-            psbt.update_input_with_descriptor(0, &descriptor.at_derivation_index(index)?)?;
-            origins.push(psbt.inputs[0].bip32_derivation.clone());
-            own.push(script);
+        for account in [&wallet, &taproot] {
+            let descriptor = account.receiving_singlesig_output_descriptor()?;
+            for index in 0..OWN as u32 {
+                let script = account
+                    .derive_receiving_address(index, &secp)?
+                    .script_pubkey();
+                let mut psbt = Psbt::from_unsigned_tx(transaction(
+                    vec![TxIn::default()],
+                    vec![(script.clone(), 1)],
+                ))?;
+                psbt.inputs[0].witness_utxo = Some(TxOut {
+                    value: Amount::ONE_SAT,
+                    script_pubkey: script.clone(),
+                });
+                psbt.update_input_with_descriptor(0, &descriptor.at_derivation_index(index)?)?;
+                own.push((script, psbt.inputs.remove(0)));
+            }
         }
-        Ok(Self {
-            secp,
-            wallet,
-            own,
-            origins,
-        })
+        Ok(Self { secp, wallet, own })
     }
 
     fn script(&self, n: u64) -> ScriptBuf {
@@ -449,10 +457,10 @@ impl Harness {
             2 => self.script(n / 3).to_p2wsh(),
             _ => {
                 let k = n / 6;
-                if n / 3 % 2 == 1 {
+                if let Some(own) = own_index(n) {
+                    self.own[own].0.clone()
+                } else if n / 3 % 2 == 1 {
                     ScriptBuf::from_bytes([&[0x51, 0x20][..], &padded(k, 32)].concat())
-                } else if let Some(own) = own_index(n) {
-                    self.own[own].clone()
                 } else {
                     let hash = padded(k, 20).try_into().expect("20 bytes");
                     ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(hash))
@@ -520,12 +528,12 @@ impl Harness {
                     let tx = case.txs.get(map.previous? as usize)?;
                     Some(tx.outputs.get(point.vout as usize)?.script)
                 });
-                let bip32_derivation = match spent.and_then(own_index) {
+                let origin = match spent.and_then(own_index) {
                     Some(own) => {
                         owned += 1;
-                        self.origins[own].clone()
+                        self.own[own].1.clone()
                     }
-                    None => BTreeMap::new(),
+                    None => Input::default(),
                 };
                 Input {
                     non_witness_utxo,
@@ -533,8 +541,7 @@ impl Harness {
                     redeem_script: map.redeem.map(|n| self.script(n)),
                     witness_script: map.witness_script.map(|n| self.script(n)),
                     sighash_type: map.sighash.map(PsbtSighashType::from_u32),
-                    bip32_derivation,
-                    ..Default::default()
+                    ..origin
                 }
             })
             .collect();
@@ -623,9 +630,9 @@ impl Harness {
     }
 }
 
-/// The review verdict (sighash, then fee) and the signing verdict of the Rust guard.
+/// The review verdict and the signing verdict of the Rust guard.
 fn compare(label: &str, psbt: &Psbt, verdict: &Verdict) -> Result<(), String> {
-    let review = ensure_sighash_all(psbt).and_then(|()| verified_fee(psbt));
+    let review = verified_fee(psbt);
     let fee = review.as_ref().ok().map(|fee| fee.to_sat());
     if fee != verdict.review {
         let error = review.err().map(|e| e.to_string()).unwrap_or_default();
@@ -831,6 +838,7 @@ struct Counts {
     refused_only_for_signing: u64,
     v2_refused: u64,
     signed: u64,
+    witness_only: u64,
 }
 
 #[test]
@@ -871,6 +879,9 @@ fn oracle_fuzz() -> anyhow::Result<()> {
             u64::from(verdict.review.is_some() && verdict.signing.is_none());
         counts.v2_refused += u64::from(verdict.lock.is_none());
         counts.signed += u64::from(signed);
+        counts.witness_only += u64::from(
+            verdict.signing.is_some() && case.inputs.iter().any(|i| i.previous.is_none()),
+        );
     }
     println!("{counts:?} in {:.1} s", start.elapsed().as_secs_f64());
     if counts.cases >= 10_000 {
@@ -880,6 +891,10 @@ fn oracle_fuzz() -> anyhow::Result<()> {
             ("refused only for signing", counts.refused_only_for_signing),
             ("version 2 refused", counts.v2_refused),
             ("signed", counts.signed),
+            (
+                "accepted without a previous transaction",
+                counts.witness_only,
+            ),
         ] {
             assert!(n * 100 >= counts.cases, "only {n} cases {name}");
         }

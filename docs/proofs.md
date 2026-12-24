@@ -1,13 +1,21 @@
 # Signing proofs
 
-The [Lean package](../proofs/) checks five properties of the signing rules. The
+The [Lean package](../proofs/) checks six properties of the signing rules. The
 Rust wallet and its release builds have no dependency on these tools.
 
 - A successful guard has outputs, equally many inputs and input maps, distinct
   outpoints, and only omitted, DEFAULT or ALL sighashes. Every spent output
-  exists in a full previous transaction with the matching ID. Supplied witness
-  data and script commitments agree. Verified inputs cover outputs plus the
-  exact fee within the unsigned 64-bit limit. Admission does not promise a signature.
+  exists in a full previous transaction with the matching ID, except as below.
+  Supplied witness data and script commitments agree. The inputs cover outputs
+  plus the exact fee within the unsigned 64-bit limit. Admission does not promise
+  a signature.
+- If any input spends something other than Taproot, every input has its full
+  previous transaction (`psbt_mixed_inputs_all_verified`). Inputs that are all
+  Taproot may give only a witness UTXO, because under SIGHASH_DEFAULT
+  or SIGHASH_ALL each Taproot signature commits to the amount and script of
+  every spent output (BIP 341). If a signature made
+  for the claimed outputs commits to the real ones, the reviewed fee is the fee
+  paid (`taproot_signature_binds_reviewed_fee`).
 - Signing admits exactly what the guard admits when every input that requests
   DEFAULT (0x00) spends a Taproot output (`psbt_signing_rule_exact`).
 - A change index implies a matching derived script, even with arbitrary hints.
@@ -41,8 +49,9 @@ cargo test --locked --release -p frozenkrill-core --test psbt_review
 
 The default build audits axiom dependencies. The oracle writes deterministic
 JSON fixtures. Rust compares guard acceptance and fee in v0 and v2, with
-short map lists checked in memory. Two of the 16 v2 cases must be rejected; the
-others are signed with a test key and checked after serialization for the
+short map lists checked in memory. The 160 guard cases include all-Taproot and
+mixed requests with witness UTXOs alone. Two of the 16 v2 cases must be
+rejected; the others are signed with a test key and checked after serialization for the
 transaction, flags, sample unknown fields and the number of partial
 signatures. Cargo reads the checked-in fixtures without invoking Lean.
 
@@ -53,18 +62,19 @@ generates signing requests from a seed: 1 to 8 inputs and 0 to 8 outputs;
 missing, mismatched and shared previous transactions; wrong txids and vouts;
 duplicate outpoints; witness UTXOs that disagree in amount or script; native,
 nested and implicit P2WSH, nested P2WPKH and P2SH wrappers with wrong scripts;
-Taproot and other spent outputs; absent, DEFAULT, ALL, NONE, SINGLE,
-ANYONECANPAY and arbitrary sighash values; amounts at zero and near the signed
-and unsigned 64-bit limits; required height and time locktimes, valid or not;
-fallback locktimes and modifiable flags. A long-running
-`frozenkrill_oracle fuzz` returns the fees for review and signing (or a refusal),
-the v2 locktime and the flags after signing. Rust checks review with
-`ensure_sighash_all` and `verified_fee`. It checks signing acceptance with
-`validate_for_signing`, which returns unit, and compares the accepted fee using
-`verified_fee`. Both checks run in memory and after decoding v0 and accepted v2
-requests. The test wallet then signs the decoded requests, or the in-memory
-request when the input/map counts differ. The test checks the signature count
-and the v2 flags.
+Taproot and other spent outputs, with a fifth of the cases mostly Taproot;
+absent, DEFAULT, ALL, NONE, SINGLE, ANYONECANPAY and arbitrary sighash values;
+amounts at zero and near the signed and unsigned 64-bit limits; required height
+and time locktimes, valid or not; fallback locktimes and modifiable flags. A
+long-running
+`frozenkrill_oracle fuzz` returns the fees for review and signing (or a
+refusal), the v2 locktime and the flags after signing. Rust checks review with
+`verified_fee`. It checks signing acceptance with `validate_for_signing`, which
+returns unit, and compares the accepted fee using `verified_fee`. Both checks
+run in memory and after decoding v0 and accepted v2 requests. The test wallet
+then signs the decoded requests, or the in-memory request when the input/map
+counts differ. It owns SegWit and Taproot coins. The test checks the signature
+count and the v2 flags.
 
 ```sh
 (cd proofs && lake build)
@@ -82,17 +92,23 @@ case with its verdict. Shrunk cases go in
 check, builds the proofs and fuzzes for five minutes on each pull request and
 daily.
 
-On one machine the fuzzer checks about 4,000 cases a second; 2,415,419 cases
-in 600 seconds found no disagreement. Each of 24 deliberate faults was found
-within 1,100 cases: removing any one of the 15 checks of the guard and
+On one machine the fuzzer checks about 8,000 cases a second; 2,487,234 cases
+in 300 seconds found no disagreement, and the wallet signed 137,326 of them.
+Before Taproot signing was added, each of 24 deliberate faults was found within
+1,100 cases: removing any one of the 15 checks of the guard and
 signing rule, and nine changed rules (ANYONECANPAY masked, the nested witness
 program or implicit nesting, Taproot detection, DEFAULT refused in review,
 duplicates by txid, the v2 locktime choice, the time threshold and the flag
 update). The review suite with the replayed cases catches all 24 faults.
 
+The review suite also catches 15 later faults: seven in the checks of Taproot
+inputs and one in the spent outputs given to the signer, which the fuzzer finds
+too, five more in the Taproot signer, one in the v2 write-back and one in change
+detection.
+
 The generator only writes well-formed maps, so map framing is left to Kani.
-It does not cover signing with multisig wallets, Taproot keys, existing
-signatures, or global extended keys.
+It does not cover signing with multisig wallets, wrong Taproot key data,
+Taproot script paths, existing signatures, or global extended keys.
 
 ## Bounded Rust checks
 
@@ -116,18 +132,27 @@ for IDs and scripts, like the Lean model. Each verified within 16 GiB, at most
 | `read_item_frames` | every input of up to 8 bytes | 4 s |
 | `read_map_round_trips` | every input of up to 8 bytes (two pairs) | 411 s |
 | `read_map_reads_encoded_pairs` | 2 pairs, keys of 1 to 3 bytes, values of 0 or 1 | 86 s |
-| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts | 178 s |
-| `signing_refuses_default_off_taproot` | 4 inputs, 4 outputs, all amounts | 219 s |
+| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts and sighash values | 182 s |
+| `signing_refuses_default_off_taproot` | 4 inputs, 4 outputs, all amounts | 156 s |
+| `missing_previous_needs_all_taproot` | 4 inputs, 4 outputs, all amounts | 78 s |
 | `sighash_types_that_commit` | 4 input maps, all values | 2 s |
 | [`record_flags`](../frozenkrill-core/src/psbt/v2/checks.rs) | every flag byte | 34 s |
 
 The map round trip checks the bytes consumed by each accepted map. The
 encoded-pair check also asserts that valid pairs are accepted. Both use the
 CompactSize decoder for key classification, which has its own encoding check.
-The fee harness compares against a Rust transcription of the Lean fee guard
-using 128-bit arithmetic. A separate harness checks which sighash values pass.
-Each of 25 deliberate faults in the pure module made a harness fail. The
-round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
+The fee harness runs the sighash check and then the fee check, like
+`verified_fee`, and compares the result against a Rust transcription of the
+Lean guard using 128-bit arithmetic. Another states the all-Taproot rule
+without that model, and a third checks which sighash values pass. Each of 25
+deliberate faults in the pure module made a harness fail, as did four later
+ones in the all-Taproot rule. The round-trip harness hit the 16 GiB memory cap
+at a 10-byte bound.
+
+`record_flags` covers an update without signatures. The harness, and only it,
+replaces the function that reads an input's Taproot signature with a stub that
+finds none (`-Z stubbing`), because the solver otherwise needs over 16 GiB. The
+stored signatures are checked by the review suite, not by Kani.
 
 Kani leaves caller hashing, lookups and error formatting unchecked. The
 harnesses use a small array in place of `BTreeMap` and `HashMap`. The fuzzer

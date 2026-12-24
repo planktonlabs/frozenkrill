@@ -15,7 +15,14 @@ fn transaction(input: Vec<TxIn>, output: Vec<TxOut>) -> Transaction {
     }
 }
 
+fn no_signature(_: &Input) -> Option<taproot::Signature> {
+    None
+}
+
+// Nothing is signed here. Without the stub the solver also explores storing a Taproot signature,
+// which needs over 16 GiB.
 #[kani::proof]
+#[kani::stub(key_path_signature, no_signature)]
 #[kani::unwind(3)]
 fn record_flags() {
     let flags: u8 = kani::any();

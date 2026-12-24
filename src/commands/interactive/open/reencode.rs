@@ -35,12 +35,10 @@ pub(super) fn singlesig_reencode(
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
-    let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
     let args = SinglesigCoreReencodeArgs {
         password: None,
         output_file_path,
         keyfiles,
-        script_type,
         network: None,
         difficulty,
         padding_params: PaddingParams::default(),
@@ -64,12 +62,10 @@ pub(super) fn multisig_reencode(
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
-    let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
     let args = MultisigCoreReencodeArgs {
         password: None,
         output_file_path,
         keyfiles,
-        script_type,
         network: None,
         difficulty,
         padding_params: PaddingParams::default(),

@@ -20,7 +20,7 @@ The `key` encrypts/decrypts the first `length` bytes of `ciphertext` using the h
 
 Once decrypted we have two options depending on `version`:
 - for version = 0, a gzipped json containing exactly what's in show in the `show-secrets` command.
-- for version = 1 or 2, the seed entropy
+- for version = 1 to 4, the seed entropy: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones
 
 By default we use [libsodium](https://doc.libsodium.org/)'s implementation of `argon2id` and `XChaCha20-Poly1305`, but there are tests cross-checking alternative libraries. So they can easily be used in future releases if necessary.
 

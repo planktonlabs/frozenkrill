@@ -5,7 +5,8 @@ use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt, absolute,
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
-    psbt::raw::Key,
+    psbt::{Input, raw::Key},
+    taproot,
 };
 
 use super::policy::{self, ItemError, MapError};
@@ -27,6 +28,7 @@ const OUTPUT_INDEX: u8 = 0x0f;
 const SEQUENCE: u8 = 0x10;
 const REQUIRED_TIME: u8 = 0x11;
 const REQUIRED_HEIGHT: u8 = 0x12;
+const TAP_KEY_SIG: u8 = 0x13;
 
 const AMOUNT: u8 = 0x03;
 const SCRIPT: u8 = 0x04;
@@ -162,6 +164,16 @@ impl V2 {
                     map.insert(key, sig.to_vec());
                 }
             }
+            if let Some(sig) = key_path_signature(input) {
+                let key = unkeyed(TAP_KEY_SIG);
+                if map
+                    .get(&key)
+                    .and_then(|old| taproot::Signature::from_slice(old).ok())
+                    != Some(sig)
+                {
+                    map.insert(key, sig.to_vec());
+                }
+            }
         }
     }
 
@@ -175,6 +187,11 @@ impl V2 {
         }
         bytes
     }
+}
+
+// A function of its own so that the `record_flags` harness can leave it out.
+fn key_path_signature(input: &Input) -> Option<taproot::Signature> {
+    input.tap_key_sig
 }
 
 fn unkeyed(type_value: u8) -> Key {

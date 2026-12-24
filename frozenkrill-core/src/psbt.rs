@@ -1,15 +1,19 @@
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bitcoin::secp256k1::{All, Secp256k1};
+use bitcoin::secp256k1::{All, Keypair, Message, Secp256k1};
 use bitcoin::{
-    Amount, OutPoint, Psbt, PublicKey, Script, Transaction, TxOut, Txid, ecdsa,
+    Amount, OutPoint, Psbt, PublicKey, Script, ScriptBuf, TapSighashType, Transaction, TxOut, Txid,
+    ecdsa,
+    key::TapTweak,
     psbt::{
         IndexOutOfBoundsError, Input, OutputType, PsbtSighashType, SignError, SigningAlgorithm,
     },
-    sighash::SighashCache,
+    sighash::{Prevouts, SighashCache},
+    taproot,
 };
 use itertools::Itertools;
 use log::{debug, warn};
+use rand::RngCore;
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::Zeroizing;
 type Secret<T> = SecretBox<T>;
@@ -52,7 +56,7 @@ pub(crate) mod sealed {
 
 use sealed::SignatureCounts;
 
-/// A built-in wallet whose signer only adds or updates partial signatures.
+/// A built-in wallet whose signer only adds or updates partial and Taproot key-path signatures.
 pub trait SigningWallet: PsbtWallet + sealed::Sealed {}
 impl SigningWallet for SingleSigWalletDescriptionV0 {}
 impl SigningWallet for MultiSigWalletDescriptionV0 {}
@@ -153,8 +157,9 @@ pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Pat
 ///
 /// With SIGHASH_NONE, SIGHASH_SINGLE or ANYONECANPAY the signature leaves some outputs or
 /// inputs uncommitted, so whoever holds the signed PSBT can change them after the user
-/// approved the outputs shown on screen. Taproot's default commits to the whole transaction
+/// approved the outputs shown on screen. Taproot's SIGHASH_DEFAULT commits to the whole transaction
 /// just like SIGHASH_ALL; `validate_for_signing` checks that its input spends a Taproot output.
+/// An absent type is accepted: it means SIGHASH_ALL for ECDSA and SIGHASH_DEFAULT for Taproot.
 pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     let sighashes = psbt
         .inputs
@@ -163,7 +168,7 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     if let Some((index, sighash_type)) = policy::uncommitted_sighash(sighashes) {
         let sighash_type = PsbtSighashType::from_u32(sighash_type);
         anyhow::bail!(
-            "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL is supported because other types allow the transaction to be changed after it is signed"
+            "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL, and SIGHASH_DEFAULT on Taproot inputs, are supported because other types allow the transaction to be changed after it is signed"
         );
     }
     Ok(())
@@ -177,13 +182,20 @@ pub fn validate_for_signing(psbt: &Psbt) -> anyhow::Result<()> {
 }
 
 /// Returns the fee after checking the transaction has outputs and the input scripts match
-/// commitments in the full previous transactions.
+/// commitments in the outputs they spend.
 ///
 /// A segwit v0 signature commits to the amount of its own input, but not to the amounts of the
 /// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
 /// signatures of two such sessions into a transaction with a huge one. So every input, ours or
 /// not, must include its full previous transaction, whose txid the signature does commit to.
+///
+/// The exception is a transaction whose inputs all spend Taproot outputs: `witness_utxo` is
+/// enough there, because a Taproot signature commits to the amounts and scripts of all inputs
+/// (BIP 341) and is invalid if any of them was a lie. That holds only for the sighash types that
+/// `ensure_sighash_all` accepts, so any other type is refused here too. A previous transaction
+/// supplied anyway is still checked.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
+    ensure_sighash_all(psbt)?;
     check_fee(psbt, false)
 }
 
@@ -210,10 +222,13 @@ fn check_fee(psbt: &Psbt, signing: bool) -> anyhow::Result<Amount> {
 /// What an input map says about the output it spends, with transaction IDs and script
 /// commitments computed for the policy.
 fn spend(input: &Input, outpoint: OutPoint) -> policy::Spend<Txid, Cow<'_, Script>> {
-    fn coin(output: &TxOut) -> policy::Coin<Cow<'_, Script>> {
-        policy::Coin {
-            sats: output.value.to_sat(),
-            script: Cow::Borrowed(output.script_pubkey.as_script()),
+    fn spent(output: &TxOut) -> policy::Spent<Cow<'_, Script>> {
+        policy::Spent {
+            coin: policy::Coin {
+                sats: output.value.to_sat(),
+                script: Cow::Borrowed(output.script_pubkey.as_script()),
+            },
+            taproot: output.script_pubkey.is_p2tr(),
         }
     }
     let previous = input.non_witness_utxo.as_ref().map(|tx| policy::Previous {
@@ -222,16 +237,13 @@ fn spend(input: &Input, outpoint: OutPoint) -> policy::Spend<Txid, Cow<'_, Scrip
         spent: usize::try_from(outpoint.vout)
             .ok()
             .and_then(|vout| tx.output.get(vout))
-            .map(|output| policy::Spent {
-                coin: coin(output),
-                taproot: output.script_pubkey.is_p2tr(),
-            }),
+            .map(spent),
     });
     policy::Spend {
         txid: outpoint.txid,
         sighash: input.sighash_type.map(PsbtSighashType::to_u32),
         previous,
-        witness: input.witness_utxo.as_ref().map(coin),
+        witness: input.witness_utxo.as_ref().map(spent),
         redeem: input
             .redeem_script
             .as_ref()
@@ -328,6 +340,31 @@ pub(super) fn sign_psbt(
     Ok(psbt.sign_partial(key_groups, secp))
 }
 
+/// A key pair erased on drop. Best effort: it is `Copy`, so libraries and the compiler can leave
+/// copies.
+struct ErasedKeypair(Keypair);
+
+impl Drop for ErasedKeypair {
+    fn drop(&mut self) {
+        self.0.non_secure_erase();
+    }
+}
+
+/// The output that each input spends, from its full previous transaction if supplied. Otherwise
+/// from `witness_utxo`, which `validate_for_signing` allows only if every input spends Taproot.
+fn spent_outputs(psbt: &Psbt) -> Option<Vec<TxOut>> {
+    let inputs = psbt.unsigned_tx.input.iter().zip(&psbt.inputs);
+    inputs
+        .map(|(tx_input, input)| match &input.non_witness_utxo {
+            Some(tx) => {
+                let vout = usize::try_from(tx_input.previous_output.vout).ok()?;
+                tx.output.get(vout).cloned()
+            }
+            None => input.witness_utxo.clone(),
+        })
+        .collect()
+}
+
 // Private: it signs without the checks in `sign_psbt`
 trait PsbtExt {
     fn sign_partial<C>(
@@ -336,7 +373,7 @@ trait PsbtExt {
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
-        C: bitcoin::secp256k1::Signing;
+        C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification;
     fn output_type(&self, input_index: usize) -> Result<OutputType, SignError>;
     fn signing_algorithm(&self, input_index: usize) -> Result<SigningAlgorithm, SignError>;
     fn check_index_is_within_bounds(&self, input_index: usize)
@@ -351,6 +388,17 @@ trait PsbtExt {
     ) -> Result<SignatureCounts, SignError>
     where
         C: bitcoin::secp256k1::Signing,
+        T: Borrow<Transaction>;
+    fn bip32_sign_schnorr<C, T>(
+        &mut self,
+        key_groups: &[KeyGroup<'_>],
+        input_index: usize,
+        prevouts: &[TxOut],
+        cache: &mut SighashCache<T>,
+        secp: &bitcoin::secp256k1::Secp256k1<C>,
+    ) -> anyhow::Result<SignatureCounts>
+    where
+        C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification,
         T: Borrow<Transaction>;
 }
 
@@ -420,6 +468,96 @@ impl PsbtExt for Psbt {
             signed: used.len(),
             added: input.partial_sigs.len() - before,
         })
+    }
+
+    /// Signs a Taproot key-path spend (BIP 341) if one of the keys derives the input's internal
+    /// key, storing the signature in `tap_key_sig`.
+    ///
+    /// The PSBT's keys are only hints. The internal key and merkle root must produce the script of
+    /// the spent output, and the private key must derive that internal key.
+    ///
+    /// # Returns
+    ///
+    /// - Ok: Counts of signatures made and newly added, zero if the input isn't ours to sign.
+    /// - Err: The signature couldn't be made or didn't verify, and the input is unchanged.
+    fn bip32_sign_schnorr<C, T>(
+        &mut self,
+        key_groups: &[KeyGroup<'_>],
+        input_index: usize,
+        prevouts: &[TxOut],
+        cache: &mut SighashCache<T>,
+        secp: &bitcoin::secp256k1::Secp256k1<C>,
+    ) -> anyhow::Result<SignatureCounts>
+    where
+        C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification,
+        T: Borrow<Transaction>,
+    {
+        let input = &mut self.inputs[input_index];
+        let origin = input
+            .tap_internal_key
+            .and_then(|key| Some((key, input.tap_key_origins.get(&key)?)));
+        let Some((internal_key, (leaf_hashes, (fingerprint, path)))) = origin else {
+            debug!("Not signing input {input_index}: no key origin for a Taproot internal key");
+            return Ok(SignatureCounts::default());
+        };
+        if !leaf_hashes.is_empty() {
+            debug!("Not signing input {input_index}: Taproot script paths are not supported yet");
+            return Ok(SignatureCounts::default());
+        }
+        let (output_key, _) = internal_key.tap_tweak(secp, input.tap_merkle_root);
+        if ScriptBuf::new_p2tr_tweaked(output_key) != prevouts[input_index].script_pubkey {
+            warn!(
+                "Not signing input {input_index}: its Taproot internal key doesn't match the output it spends"
+            );
+            return Ok(SignatureCounts::default());
+        }
+        let keys = key_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|key| &key.expose_secret().0)
+            .filter(|key| {
+                key.fingerprint(secp) == *fingerprint
+                    && path.len() <= usize::from(u8::MAX - key.depth)
+            });
+        for key in keys {
+            let Ok(derived) = key
+                .derive_priv(secp, path)
+                .map(|key| Zeroizing::new(WExtendedPrivKey(key)))
+            else {
+                continue;
+            };
+            let pair = ErasedKeypair(Keypair::from_secret_key(secp, &derived.0.private_key));
+            if pair.0.x_only_public_key().0 != internal_key {
+                continue;
+            }
+            let tweaked = ErasedKeypair(pair.0.tap_tweak(secp, input.tap_merkle_root).to_keypair());
+            let sighash_type = match input.taproot_hash_ty()? {
+                ty @ (TapSighashType::Default | TapSighashType::All) => ty,
+                other => anyhow::bail!("sighash type {other} doesn't commit to everything"),
+            };
+            let sighash = cache.taproot_key_spend_signature_hash(
+                input_index,
+                &Prevouts::All(prevouts),
+                sighash_type,
+            )?;
+            let msg = Message::from(sighash);
+            let mut aux_rand = Zeroizing::new([0u8; 32]);
+            rand::rng().fill_bytes(aux_rand.as_mut());
+            let signature = secp.sign_schnorr_with_aux_rand(&msg, &tweaked.0, &aux_rand);
+            // A faulty signature can reveal the key, so it must never leave this function
+            secp.verify_schnorr(&signature, &msg, &output_key.to_x_only_public_key())
+                .context("the new Taproot signature is invalid")?;
+            debug!("Signed input {input_index} with Taproot internal key {internal_key}");
+            let replaced = input.tap_key_sig.replace(taproot::Signature {
+                signature,
+                sighash_type,
+            });
+            return Ok(SignatureCounts {
+                signed: 1,
+                added: usize::from(replaced.is_none()),
+            });
+        }
+        Ok(SignatureCounts::default())
     }
 
     /// Gets the input at `input_index` after checking that it is a valid index.
@@ -512,10 +650,11 @@ impl PsbtExt for Psbt {
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
-        C: bitcoin::secp256k1::Signing,
+        C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification,
     {
         let tx = self.unsigned_tx.clone(); // clone because we need to mutably borrow when signing.
         let mut cache = SighashCache::new(&tx);
+        let prevouts = spent_outputs(self);
 
         let mut counts = SignatureCounts::default();
 
@@ -533,7 +672,17 @@ impl PsbtExt for Psbt {
                     }
                 }
                 Ok(SigningAlgorithm::Schnorr) => {
-                    warn!("Can't sign input {i}: Schnorr signing is not supported yet");
+                    let Some(prevouts) = &prevouts else {
+                        warn!("Can't sign input {i}: a spent output is missing");
+                        continue;
+                    };
+                    match self.bip32_sign_schnorr(key_groups, i, prevouts, &mut cache, secp) {
+                        Ok(input) => {
+                            counts.signed += input.signed;
+                            counts.added += input.added;
+                        }
+                        Err(e) => warn!("Can't sign input {i}: {e:#}"),
+                    }
                 }
                 Err(other) => {
                     warn!("Can't sign input {i}: {other}");
@@ -591,7 +740,7 @@ mod tests {
         let mut rng = rand::rng();
         let secp = get_secp(&mut rng);
         let mut p = Psbt::deserialize(&hex::decode(TEST_PSBT_HEX)?)?;
-        // An absent sighash type means SIGHASH_ALL
+        // An absent sighash type means SIGHASH_ALL for ECDSA
         p.inputs[0].sighash_type = None;
         let xpriv = test_xpriv()?;
         assert_eq!(sign_psbt(&mut p, &[&[&xpriv]], &secp)?.added, 1);

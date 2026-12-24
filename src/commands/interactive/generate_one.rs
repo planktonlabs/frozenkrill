@@ -30,8 +30,8 @@ use crate::{
 
 use super::{
     ValidateOutputFile, ask_addresses_quantity, ask_for_keyfiles_generate, ask_network,
-    ask_non_duress_wallet_generate, ask_public_info_json_output, ask_user_generated_seed,
-    ask_wallet_file_type, ask_word_count, get_ask_difficulty,
+    ask_non_duress_wallet_generate, ask_public_info_json_output, ask_script_type,
+    ask_user_generated_seed, ask_wallet_file_type, ask_word_count, get_ask_difficulty,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -72,12 +72,12 @@ pub(super) fn singlesig_interactive_generate_one(
     };
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
     let network = ask_network(theme, term)?;
+    let script_type = ask_script_type(theme, term)?;
     let duress_input_args = DuressInputArgs {
         enable_duress_wallet: enable_duress_wallet || ask_non_duress_wallet_generate(theme, term)?,
         non_duress_output_file_json: None,
         public_json_file_path: public_info_json_output.clone(),
     };
-    let script_type = ScriptType::SegwitNative;
     let args = SinglesigCoreGenerateArgs {
         password,
         output_file_path,

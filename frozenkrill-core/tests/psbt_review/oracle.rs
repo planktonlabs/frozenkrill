@@ -1,6 +1,6 @@
-use super::{foreign_script, spend, v2_for};
+use super::{foreign_script, foreign_taproot, spend, v2_for};
 use bitcoin::{Amount, OutPoint, Psbt, ScriptBuf, psbt::PsbtSighashType};
-use frozenkrill_core::psbt::{SigningPsbt, ensure_sighash_all, verified_fee};
+use frozenkrill_core::psbt::{SigningPsbt, verified_fee};
 
 #[derive(serde::Deserialize, Debug)]
 struct Case {
@@ -16,26 +16,41 @@ impl Case {
     fn request(&self) -> anyhow::Result<Psbt> {
         let witness = ScriptBuf::from_bytes(vec![0x51]);
         let program = witness.to_p2wsh();
-        let script = if matches!(self.fault.as_str(), "native" | "unwrapped") {
-            program.clone()
+        let taproot = self.fault.starts_with("taproot");
+        let script = match self.fault.as_str() {
+            "native" | "unwrapped" => program.clone(),
+            "taproot" | "taprootPartial" | "taprootUnknown" => foreign_taproot(),
+            _ => program.to_p2sh(),
+        };
+        let first = if taproot {
+            foreign_taproot()
         } else {
-            program.to_p2sh()
+            foreign_script(2)
         };
         let mut p = spend(
-            vec![(foreign_script(2), self.first), (script, self.second)],
+            vec![(first, self.first), (script.clone(), self.second)],
             self.payments
                 .iter()
                 .map(|&v| (foreign_script(3), v))
                 .collect(),
         )?;
+        if taproot && self.fault != "taprootPartial" {
+            p.inputs[0].non_witness_utxo = None;
+        }
         let i = &mut p.inputs[1];
         i.sighash_type = self.sighash.map(PsbtSighashType::from_u32);
-        i.witness_script = Some(witness);
-        i.redeem_script = Some(program);
+        if !script.is_p2tr() {
+            i.witness_script = Some(witness);
+            i.redeem_script = Some(program);
+        }
         let tx = &mut p.unsigned_tx.input;
         match self.fault.as_str() {
-            "none" | "unwrapped" => {}
-            "missing" => i.non_witness_utxo = None,
+            "none" | "unwrapped" | "taprootMixed" => {}
+            "missing" | "taproot" | "taprootPartial" => i.non_witness_utxo = None,
+            "taprootUnknown" => {
+                i.non_witness_utxo = None;
+                i.witness_utxo = None;
+            }
             "txid" => tx[1].previous_output.txid = OutPoint::null().txid,
             "vout" => tx[1].previous_output.vout = 1,
             "duplicate" => {
@@ -59,15 +74,18 @@ impl Case {
     }
 
     fn check(&self, p: &Psbt) {
-        let fee = ensure_sighash_all(p).and_then(|()| verified_fee(p));
-        assert_eq!(fee.ok().map(Amount::to_sat), self.fee, "{self:?}");
+        assert_eq!(
+            verified_fee(p).ok().map(Amount::to_sat),
+            self.fee,
+            "{self:?}"
+        );
     }
 }
 
 #[test]
 fn signing_guard_matches_oracle() -> anyhow::Result<()> {
     let cases: Vec<Case> = serde_json::from_str(include_str!("../data/guard.json"))?;
-    assert_eq!(cases.len(), 128);
+    assert_eq!(cases.len(), 160);
     for case in cases {
         let p = case.request()?;
         if case.fault == "short" {

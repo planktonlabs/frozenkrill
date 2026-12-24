@@ -12,6 +12,7 @@ use frozenkrill_core::{
     anyhow::{self, Context, bail, ensure},
     bitcoin::{
         self,
+        bip32::ChildNumber,
         secp256k1::{All, Secp256k1},
     },
     key_derivation::KeyDerivationDifficulty,
@@ -162,6 +163,20 @@ pub(crate) fn multisig_core_open(
     }
 }
 
+/// Refuses a key whose origin belongs to Taproot: a BIP 86 account, or script type 3' under
+/// BIP 48. In a SegWit multisig other wallets would look for its coins at another path.
+fn ensure_not_taproot_origin(key: &DescriptorPublicKey) -> anyhow::Result<()> {
+    let is = |step: Option<&ChildNumber>, index| step == Some(&ChildNumber::Hardened { index });
+    let taproot = key.full_derivation_paths().iter().any(|path| {
+        let path: &[ChildNumber] = path.as_ref();
+        is(path.first(), 86) || is(path.first(), 48) && is(path.get(3), 3)
+    });
+    if taproot {
+        ScriptType::Taproot.ensure_multisig_supported()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_multisig_input(
     theme: &dyn Theme,
     term: &Term,
@@ -175,6 +190,7 @@ pub(crate) fn parse_multisig_input(
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
                 let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
+                v.script_type()?.ensure_multisig_supported()?;
                 receiving_descriptors.insert(v.receiving_multisig_public_descriptor()?);
                 change_descriptors.insert(v.change_multisig_public_descriptor()?);
             }
@@ -215,6 +231,7 @@ pub(crate) fn parse_multisig_input(
                                     }
                                 }
                             };
+                            v.script_type.ensure_multisig_supported()?;
                             receiving_descriptors.insert(v.receiving_multisig_public_descriptor());
                             change_descriptors.insert(v.change_multisig_public_descriptor());
                             signers.push(v);
@@ -224,6 +241,9 @@ pub(crate) fn parse_multisig_input(
             }
         }
     };
+    for key in receiving_descriptors.iter().chain(&change_descriptors) {
+        ensure_not_taproot_origin(key)?;
+    }
     Ok(MultisigInputs {
         receiving_descriptors,
         change_descriptors,
@@ -384,7 +404,11 @@ fn ask_open_signers(
                 &difficulty,
                 ask_to_open_duress(theme, term)?,
                 None,
-            ) {
+            )
+            .and_then(|opened| {
+                opened.0.script_type.ensure_multisig_supported()?;
+                Ok(opened)
+            }) {
                 Ok(r) => break r,
                 Err(e) => {
                     eprintln!("{e:?}");
@@ -412,6 +436,43 @@ mod tests {
     use crate::get_term_theme;
 
     use super::*;
+
+    #[test]
+    fn pasted_keys_from_taproot_paths_are_refused() -> anyhow::Result<()> {
+        const XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
+        const TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let tempdir = tempfile::tempdir()?;
+        for (index, (path, key, accepted)) in [
+            ("48'/0'/0'/3'", XPUB, false),
+            ("48'/1'/0'/3'", TPUB, false),
+            ("86'/0'/0'", XPUB, false),
+            ("48'/0'/0'/2'", XPUB, true),
+            ("48'/0'/3'/2'", XPUB, true),
+            ("84'/0'/0'", XPUB, true),
+            ("45'/0'/0'/3'", XPUB, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for branch in ["0", "<0;1>"] {
+                let file = tempdir.path().join(format!("{index}{}", branch.len()));
+                create_file(
+                    format!("[7f4d5c70/{path}]{key}/{branch}/*").as_bytes(),
+                    &file,
+                )?;
+                match parse_multisig_input(theme.as_ref(), &term, &secp, &file) {
+                    Ok(_) => assert!(accepted, "{path} accepted"),
+                    Err(e) => {
+                        assert!(!accepted, "{path} refused: {e:#}");
+                        assert_eq!(e.to_string(), "Taproot multisig is not supported yet");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_parse_multisig_inputs() -> anyhow::Result<()> {

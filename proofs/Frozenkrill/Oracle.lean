@@ -3,8 +3,8 @@ import Lean.Data.Json
 
 open Frozenkrill Lean
 
--- Values are script identifiers, with disjoint ranges for each wrapper.
-def commitments : Commitments := ⟨(· + 100), (· + 10), fun _ => false⟩
+-- Values are script identifiers, with disjoint ranges for each wrapper. Script 20 is Taproot.
+def commitments : Commitments := ⟨(· + 100), (· + 10), (· == 20)⟩
 
 structure GuardCase where
   first : Nat
@@ -28,6 +28,8 @@ def request (v : GuardCase) : Psbt := Id.run do
     redeemScript := some 11 }
   let p : Psbt := ⟨[⟨0,0⟩, ⟨1,0⟩], [i, j], v.payments.map (⟨·, 3⟩)⟩
   let replace := fun x => { p with inputs := [i, x] }
+  let first : Input := { witness := some ⟨v.first, 20⟩ }
+  let second : Input := { witness := some ⟨v.second, 20⟩, sighash := v.sighash }
   return match v.fault with
   | "missing" => replace { j with previous := none }
   | "txid" => { p with points := [⟨0,0⟩, ⟨2,0⟩] }
@@ -41,6 +43,13 @@ def request (v : GuardCase) : Psbt := Id.run do
   | "bareWitness" => replace { j with redeemScript := none, witnessScript := some 2 }
   | "noWitness" => replace { j with witness := none }
   | "short" => { p with inputs := [i] }
+  -- Inputs without full previous transactions: both Taproot, one Taproot, both with one
+  -- transaction supplied, and one with neither a transaction nor a witness UTXO.
+  | "taproot" => { p with inputs := [first, second] }
+  | "taprootMixed" => { p with inputs := [first, j] }
+  | "taprootPartial" =>
+    { p with inputs := [{ first with previous := some ⟨0, [⟨v.first, 20⟩]⟩ }, second] }
+  | "taprootUnknown" => { p with inputs := [first, { second with witness := none }] }
   | _ => p
 
 def exampleJson (v : GuardCase) : String :=
@@ -83,7 +92,8 @@ def main (args : List String) : IO Unit := do
   -- Each fault alone (sighash omitted) isolates one check of the guard.
   let faults := ["none", "missing", "txid", "vout", "duplicate", "amount", "script",
                  "redeem", "unwrapped", "witness", "bareWitness", "native", "implicit",
-                 "noWitness", "short"]
+                 "noWitness", "short", "taproot", "taprootMixed", "taprootPartial",
+                 "taprootUnknown"]
   let modes := [none, some 0, some 1, some 2, some 3, some 129, some 130, some 131]
   let (a, b) := (1037, 511)
   let mut cases := #[]
