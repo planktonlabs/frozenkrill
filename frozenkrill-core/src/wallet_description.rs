@@ -30,6 +30,7 @@ use crate::{
     encoding::VarInt,
     encryption::{MAC_LENGTH, default_decrypt},
     ms_ddpk_to_dpks, ms_dpks_to_ddpk,
+    output_descriptor::OutputDescriptor,
     psbt::{
         sealed::{Sealed, SignatureCounts},
         sign_psbt,
@@ -50,8 +51,6 @@ pub const COMPACT_ENCRYPTED_MAINNET_WALLET_VERSION: HeaderVersionType = 1;
 pub const COMPACT_ENCRYPTED_TESTNET_WALLET_VERSION: HeaderVersionType = 2;
 pub const COMPACT_ENCRYPTED_MAINNET_TAPROOT_WALLET_VERSION: HeaderVersionType = 3;
 pub const COMPACT_ENCRYPTED_TESTNET_TAPROOT_WALLET_VERSION: HeaderVersionType = 4;
-
-pub(crate) const TAPROOT_MULTISIG_UNSUPPORTED: &str = "Taproot multisig is not supported yet";
 
 pub const MAX_TOTAL_SIGS_MULTISIG: u32 = 15;
 
@@ -148,16 +147,6 @@ impl FromStr for SigType {
 pub enum ScriptType {
     SegwitNative,
     Taproot,
-}
-
-impl ScriptType {
-    /// Refuses the script types that multisig wallets can't use yet.
-    pub fn ensure_multisig_supported(&self) -> anyhow::Result<()> {
-        match self {
-            Self::SegwitNative => Ok(()),
-            Self::Taproot => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
-        }
-    }
 }
 
 impl FromStr for ScriptType {
@@ -407,16 +396,15 @@ impl SingleSigWalletDescriptionV0 {
         })
     }
 
-    /// Refuses a wallet whose script type can't take part in a multisig yet.
-    pub(crate) fn ensure_multisig_signer(&self) -> anyhow::Result<()> {
-        self.script_type
-            .ensure_multisig_supported()
-            .with_context(|| {
-                format!(
-                    "Signer {} is a {} wallet",
-                    self.master_fingerprint, self.script_type
-                )
-            })
+    /// Refuses a signer of a multisig with another script type, whose keys come from another path.
+    pub fn ensure_script_type(&self, multisig: ScriptType) -> anyhow::Result<()> {
+        ensure!(
+            self.script_type == multisig,
+            "Signer {} is a {} wallet, but the multisig is {multisig}",
+            self.master_fingerprint,
+            self.script_type
+        );
+        Ok(())
     }
 
     pub fn change_seed_password(
@@ -715,7 +703,7 @@ pub struct SinglesigJsonWalletDescriptionV0 {
 fn same_descriptor(a: &str, b: &str) -> bool {
     a == b
         || matches!(
-            (Descriptor::<DescriptorPublicKey>::from_str(a), Descriptor::from_str(b)),
+            (OutputDescriptor::from_str(a), OutputDescriptor::from_str(b)),
             (Ok(a), Ok(b)) if a == b
         )
 }
@@ -928,8 +916,8 @@ impl SingleSigCompactWalletDescriptionV0 {
 
 pub struct MultiSigWalletDescriptionV0 {
     pub inputs: MultisigInputs,
-    pub receiving_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
-    pub change_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
+    pub receiving_descriptor: OutputDescriptor,
+    pub change_descriptor: OutputDescriptor,
     pub configuration: MultisigType,
     pub network: Network,
     pub script_type: ScriptType,
@@ -970,8 +958,8 @@ impl MultiSigWalletDescriptionV0 {
 
     pub fn generate_from_ddpks(
         signers: Vec<SingleSigWalletDescriptionV0>,
-        receiving_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
-        change_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
+        receiving_descriptor: OutputDescriptor,
+        change_descriptor: OutputDescriptor,
         configuration: MultisigType,
         network: bitcoin::Network,
         script_type: ScriptType,
@@ -1003,16 +991,14 @@ impl MultiSigWalletDescriptionV0 {
         &self,
         start: u32,
         quantity: u32,
-        descriptor: &miniscript::Descriptor<DescriptorPublicKey>,
+        descriptor: &OutputDescriptor,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Vec<AddressInfo>> {
         use rayon::prelude::*;
         (start..address_range_end(start, quantity)?)
             .into_par_iter()
             .map(|i| {
-                let w = descriptor.derived_descriptor(secp, i)?;
-                w.sanity_check()?;
-                let address = w.address(self.network)?;
+                let address = descriptor.derive_address(i, self.network, secp)?;
                 Ok(AddressInfo { address, index: i })
             })
             .collect()
@@ -1061,7 +1047,7 @@ impl MultiSigWalletDescriptionV0 {
     }
 
     fn validate_descriptors(
-        values: &[&miniscript::Descriptor<DescriptorPublicKey>],
+        values: &[&OutputDescriptor],
         configuration: &MultisigType,
         signers: &[SingleSigWalletDescriptionV0],
         script_type: &ScriptType,
@@ -1074,18 +1060,24 @@ impl MultiSigWalletDescriptionV0 {
         );
         let mut all_public_keys = HashSet::new();
         for v in values {
-            match (script_type, v) {
-                (ScriptType::Taproot, _) => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
-                (
-                    ScriptType::SegwitNative,
-                    d @ (miniscript::Descriptor::Bare(_)
-                    | miniscript::Descriptor::Pkh(_)
-                    | miniscript::Descriptor::Wpkh(_)
-                    | miniscript::Descriptor::Sh(_)),
-                ) => {
+            let v = match (script_type, v) {
+                (ScriptType::Taproot, v) => {
+                    all_public_keys.extend(v.taproot_multisig_keys(configuration)?);
+                    continue;
+                }
+                (ScriptType::SegwitNative, OutputDescriptor::SortedTr(_)) => {
+                    bail!("A segwit-native multisig can't have a Taproot descriptor")
+                }
+                (ScriptType::SegwitNative, OutputDescriptor::Miniscript(v)) => v,
+            };
+            match v {
+                d @ (miniscript::Descriptor::Bare(_)
+                | miniscript::Descriptor::Pkh(_)
+                | miniscript::Descriptor::Wpkh(_)
+                | miniscript::Descriptor::Sh(_)) => {
                     bail!("Descriptor type {:?} isn't supported", d.desc_type())
                 }
-                (ScriptType::SegwitNative, miniscript::Descriptor::Wsh(v)) => match v.as_inner() {
+                miniscript::Descriptor::Wsh(v) => match v.as_inner() {
                     miniscript::descriptor::WshInner::SortedMulti(v) => {
                         let required: usize = configuration.required.try_into()?;
                         anyhow::ensure!(
@@ -1094,19 +1086,19 @@ impl MultiSigWalletDescriptionV0 {
                             v.k(),
                             configuration.required
                         );
-                        all_public_keys.extend(v.pks());
+                        all_public_keys.extend(v.pks().iter().cloned());
                     }
                     miniscript::descriptor::WshInner::Ms(_) => {
                         bail!("A non sorted wsh descriptor isn't supported")
                     }
                 },
-                (ScriptType::SegwitNative, miniscript::Descriptor::Tr(_)) => {
-                    bail!("Taproot isn't currently supported")
+                miniscript::Descriptor::Tr(_) => {
+                    bail!("A segwit-native multisig can't have a Taproot descriptor")
                 }
             };
         }
         for signer in signers {
-            signer.ensure_multisig_signer()?;
+            signer.ensure_script_type(*script_type)?;
             for descriptor in [
                 signer.receiving_multisig_public_descriptor(),
                 signer.change_multisig_public_descriptor(),
@@ -1298,21 +1290,15 @@ impl MultisigJsonWalletDescriptionV0 {
         Self::script_type_from_str(&self.script_type)
     }
 
-    pub fn descriptor_from_str(
-        s: &str,
-    ) -> anyhow::Result<miniscript::descriptor::Descriptor<DescriptorPublicKey>> {
-        Ok(miniscript::descriptor::Descriptor::<DescriptorPublicKey>::from_str(s)?)
+    pub fn descriptor_from_str(s: &str) -> anyhow::Result<OutputDescriptor> {
+        OutputDescriptor::from_str(s)
     }
 
-    pub fn receiving_output_descriptor(
-        &self,
-    ) -> anyhow::Result<miniscript::descriptor::Descriptor<DescriptorPublicKey>> {
+    pub fn receiving_output_descriptor(&self) -> anyhow::Result<OutputDescriptor> {
         Self::descriptor_from_str(&self.receiving_output_descriptor)
     }
 
-    pub fn change_output_descriptor(
-        &self,
-    ) -> anyhow::Result<miniscript::descriptor::Descriptor<DescriptorPublicKey>> {
+    pub fn change_output_descriptor(&self) -> anyhow::Result<OutputDescriptor> {
         Self::descriptor_from_str(&self.change_output_descriptor)
     }
 
@@ -1388,7 +1374,8 @@ impl MultisigJsonWalletDescriptionV0 {
 
 pub trait PsbtWallet {
     /// Returns the number of new signatures: (input, public key) pairs added to partial signatures,
-    /// and inputs that gained a Taproot key-path signature.
+    /// inputs that gained a Taproot key-path signature, and (input, public key, script) triples
+    /// added to Taproot script-path signatures.
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize>;
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint>;
@@ -1709,7 +1696,6 @@ fn decrypt_wallet_multisig(
             ))
         }
         Some((network, script_type)) => {
-            script_type.ensure_multisig_supported()?;
             let uncompressed = get_uncompressed_wallet(&header, ciphertext)?;
             let reader = BufReader::new(uncompressed.expose_secret().as_slice());
             let compact = MultiSigCompactWalletDescriptionV0::deserialize(reader)?;
@@ -2159,57 +2145,248 @@ mod tests {
         Ok(())
     }
 
+    fn signer(
+        seed: u8,
+        network: Network,
+        script_type: ScriptType,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<SingleSigWalletDescriptionV0> {
+        let mnemonic = Arc::new(Secret::from(Box::new(Mnemonic::from_entropy(&[seed; 16])?)));
+        SingleSigWalletDescriptionV0::generate(mnemonic, &None, network, script_type, secp)
+    }
+
+    fn inputs_of(signers: Vec<SingleSigWalletDescriptionV0>) -> MultisigInputs {
+        let receiving = signers
+            .iter()
+            .map(|s| s.receiving_multisig_public_descriptor());
+        let change = signers
+            .iter()
+            .map(|s| s.change_multisig_public_descriptor());
+        MultisigInputs {
+            receiving_descriptors: receiving.collect(),
+            change_descriptors: change.collect(),
+            signers,
+        }
+    }
+
+    fn encrypt_multisig(
+        inputs: MultisigInputs,
+        configuration: MultisigType,
+        network: Network,
+        script_type: ScriptType,
+        version: EncryptedWalletVersion,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<EncryptedWalletDescription> {
+        let bytes = crate::generate_encrypted_encoded_multisig_wallet(
+            configuration,
+            inputs,
+            &Secret::from(Box::new([1; KEY_SIZE])),
+            Secret::from(Box::new([2; KEY_SIZE])),
+            [3; SALT_SIZE],
+            [4; NONCE_SIZE],
+            [5; NONCE_SIZE],
+            crate::get_padder(&mut rand::rng(), &crate::PaddingParams::default())?,
+            script_type,
+            network,
+            version,
+            secp,
+        )?;
+        EncryptedWalletDescription::deserialize(BufReader::new(&bytes[..]))
+    }
+
     #[test]
-    fn taproot_multisig_is_refused() -> anyhow::Result<()> {
+    fn multisig_refuses_signers_of_another_script_type() -> anyhow::Result<()> {
+        use EncryptedWalletVersion::{V0CompactMainnet, V0CompactMainnetTaproot, V0Standard};
         let secp = get_secp(&mut rand::rng());
-        let signer = |script_type| {
-            let mnemonic = Arc::new(Secret::from(Box::new(Mnemonic::from_entropy(&[0; 16])?)));
-            SingleSigWalletDescriptionV0::generate(
-                mnemonic,
-                &None,
-                Network::Bitcoin,
-                script_type,
-                &secp,
-            )
-        };
-        let taproot = signer(ScriptType::Taproot)?;
-        // As a script type, and as a signer of a SegWit multisig
-        for script_type in [ScriptType::Taproot, ScriptType::SegwitNative] {
-            let inputs = MultisigInputs {
-                receiving_descriptors: [taproot.receiving_multisig_public_descriptor()].into(),
-                change_descriptors: [taproot.change_multisig_public_descriptor()].into(),
-                signers: vec![taproot.clone()],
-            };
+        let configuration = MultisigType::new(1, 1)?;
+        for (multisig, other, compact) in [
+            (
+                ScriptType::Taproot,
+                ScriptType::SegwitNative,
+                V0CompactMainnetTaproot,
+            ),
+            (
+                ScriptType::SegwitNative,
+                ScriptType::Taproot,
+                V0CompactMainnet,
+            ),
+        ] {
+            let says = format!("is a {other} wallet, but the multisig is {multisig}");
+            let inputs = inputs_of(vec![signer(0, Network::Bitcoin, other, &secp)?]);
             let error = MultiSigWalletDescriptionV0::generate_from_dpks(
                 inputs.clone(),
-                MultisigType::new(1, 1)?,
+                configuration,
                 Network::Bitcoin,
-                script_type,
+                multisig,
             )
             .err()
-            .context("Taproot multisig accepted")?;
-            assert!(format!("{error:#}").contains(TAPROOT_MULTISIG_UNSUPPORTED));
-            for version in [
-                EncryptedWalletVersion::V0Standard,
-                EncryptedWalletVersion::V0CompactMainnet,
-            ] {
-                let error = crate::generate_encrypted_encoded_multisig_wallet(
-                    MultisigType::new(1, 1)?,
+            .context("signer accepted")?;
+            assert!(format!("{error:#}").contains(&says), "{error:#}");
+            for version in [V0Standard, compact] {
+                let error = encrypt_multisig(
                     inputs.clone(),
-                    &Secret::from(Box::new([1; KEY_SIZE])),
-                    Secret::from(Box::new([2; KEY_SIZE])),
-                    [3; SALT_SIZE],
-                    [4; NONCE_SIZE],
-                    [5; NONCE_SIZE],
-                    crate::get_padder(&mut rand::rng(), &crate::PaddingParams::default())?,
-                    script_type,
+                    configuration,
                     Network::Bitcoin,
+                    multisig,
                     version,
                     &secp,
                 )
-                .expect_err("Taproot multisig file accepted");
-                assert!(format!("{error:#}").contains(TAPROOT_MULTISIG_UNSUPPORTED));
+                .err()
+                .context("signer accepted in a file")?;
+                assert!(format!("{error:#}").contains(&says), "{error:#}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn taproot_multisig_round_trips() -> anyhow::Result<()> {
+        use EncryptedWalletVersion::*;
+        let secp = get_secp(&mut rand::rng());
+        let configuration = MultisigType::new(2, 3)?;
+        for (network, compact, path, prefix) in [
+            (
+                Network::Bitcoin,
+                V0CompactMainnetTaproot,
+                "/48'/0'/0'/3']xpub",
+                "bc1p",
+            ),
+            (
+                Network::Testnet,
+                V0CompactTestnetTaproot,
+                "/48'/1'/0'/3']tpub",
+                "tb1p",
+            ),
+        ] {
+            let signers = (0..3)
+                .map(|seed| signer(seed, network, ScriptType::Taproot, &secp))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let inputs = inputs_of(signers.clone());
+            let wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+                inputs.clone(),
+                configuration,
+                network,
+                ScriptType::Taproot,
+            )?;
+            for version in [V0Standard, compact] {
+                let file = encrypt_multisig(
+                    inputs.clone(),
+                    configuration,
+                    network,
+                    ScriptType::Taproot,
+                    version,
+                    &secp,
+                )?;
+                let json = file.decrypt_multisig(&Secret::from(Box::new([1; KEY_SIZE])), &secp)?;
+                assert!(
+                    MultisigJsonWalletDescriptionV0::validate_same(&json, &wallet, &secp)?.is_ok()
+                );
+                let json = json.expose_secret();
+                assert_eq!(json.script_type, "taproot");
+                assert!(json.first_address.starts_with(prefix));
+                let text = &json.receiving_output_descriptor;
+                assert!(text.starts_with("tr(50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0,sortedmulti_a(2,["));
+                assert_eq!(text.matches(path).count(), 3);
+                let open = |script_type| {
+                    MultiSigWalletDescriptionV0::generate_from_ddpks(
+                        signers.clone(),
+                        json.receiving_output_descriptor()?,
+                        json.change_output_descriptor()?,
+                        json.configuration()?,
+                        json.network()?,
+                        script_type,
+                    )
+                };
+                let opened = open(json.script_type()?)?;
+                assert_eq!(opened.receiving_descriptor, wallet.receiving_descriptor);
+                assert_eq!(opened.change_descriptor, wallet.change_descriptor);
+                assert!(open(ScriptType::SegwitNative).is_err());
+            }
+            for wrong in [
+                V0CompactMainnet,
+                V0CompactTestnet,
+                V0CompactMainnetTaproot,
+                V0CompactTestnetTaproot,
+            ] {
+                let file = encrypt_multisig(
+                    inputs.clone(),
+                    configuration,
+                    network,
+                    ScriptType::Taproot,
+                    wrong,
+                    &secp,
+                );
+                assert_eq!(file.is_ok(), wrong == compact, "{wrong:?} on {network}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn taproot_multisig_descriptors_are_validated_everywhere() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let configuration = MultisigType::new(2, 3)?;
+        let signers = (0..3)
+            .map(|seed| signer(seed, Network::Bitcoin, ScriptType::Taproot, &secp))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+            inputs_of(signers.clone()),
+            configuration,
+            Network::Bitcoin,
+            ScriptType::Taproot,
+        )?;
+        let (receiving, change) = (&wallet.receiving_descriptor, &wallet.change_descriptor);
+        let validate = |values: &[&OutputDescriptor], signers: &[_], script_type| {
+            MultiSigWalletDescriptionV0::validate_descriptors(
+                values,
+                &configuration,
+                signers,
+                &script_type,
+            )
+        };
+        validate(&[receiving, change], &signers, ScriptType::Taproot)?;
+        // Both branches must have the keys of every signer
+        assert!(validate(&[receiving], &signers, ScriptType::Taproot).is_err());
+        assert!(validate(&[change], &signers, ScriptType::Taproot).is_err());
+        let stranger = signer(9, Network::Bitcoin, ScriptType::Taproot, &secp)?;
+        assert!(validate(&[receiving, change], &[stranger], ScriptType::Taproot).is_err());
+
+        let text = receiving.to_string();
+        let text = text.split('#').next().unwrap();
+        let (_, script) = text.split_once(',').unwrap();
+        let script = script.strip_suffix(')').unwrap();
+        let ours = signers[0].receiving_multisig_public_descriptor();
+        let nums = &text[3..67];
+        for (bad, script_type) in [
+            (format!("tr({ours},{script})"), ScriptType::Taproot),
+            (
+                format!("tr({nums},{{{script},pk({ours})}})"),
+                ScriptType::Taproot,
+            ),
+            (
+                format!("tr({nums},{})", script.replace("sorted", "")),
+                ScriptType::Taproot,
+            ),
+            (
+                format!("wsh({})", script.replace("multi_a", "multi")),
+                ScriptType::Taproot,
+            ),
+            (text.to_string(), ScriptType::SegwitNative),
+            (format!("tr({ours})"), ScriptType::SegwitNative),
+        ] {
+            let bad = OutputDescriptor::from_str(&bad)?;
+            assert!(
+                crate::ms_ddpk_to_dpks(&bad, &configuration, &script_type).is_err(),
+                "{bad}"
+            );
+            assert!(
+                validate(&[&bad, change], &[], script_type).is_err(),
+                "{bad}"
+            );
+            assert!(
+                validate(&[change, &bad], &[], script_type).is_err(),
+                "{bad}"
+            );
         }
         Ok(())
     }

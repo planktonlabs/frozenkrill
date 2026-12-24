@@ -935,10 +935,10 @@ fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
         let tx = signed.extract(&secp)?;
         assert_eq!(tx.input[0].witness.len(), 1);
 
-        // Its public info can't join a multisig yet
+        // Its public info can't join a SegWit multisig, which is the default
         let multisig = [&["multisig-generate"], &common[..], &["--keyfile", public]].concat();
         let mut s = run(&[&multisig[..], &["2-of-2", public, public]].concat())?;
-        s.expect("Taproot multisig is not supported yet")?;
+        s.expect("is the public info of a taproot wallet")?;
         s.expect(Eof)?;
     }
     Ok(())

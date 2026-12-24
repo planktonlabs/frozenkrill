@@ -162,6 +162,7 @@ pub(crate) fn ask_create_multisig_inputs(
     term: &Term,
     secp: &mut Secp256k1<All>,
     configuration: &MultisigType,
+    script_type: ScriptType,
 ) -> anyhow::Result<MultisigInputs> {
     let mut files = fs::read_dir(".")?
         .map(|i| i.map(|i| i.path().display().to_string()))
@@ -184,8 +185,13 @@ pub(crate) fn ask_create_multisig_inputs(
                 ))
                 .items(&files)
                 .interact_on(term)?;
-            let parsed =
-                parse_multisig_input(theme, term, secp, &handle_input_path(&files[file_index])?);
+            let parsed = parse_multisig_input(
+                theme,
+                term,
+                secp,
+                Some(script_type),
+                &handle_input_path(&files[file_index])?,
+            );
             let parsed = parsed.and_then(|input| {
                     let descriptors_added = result.merge(input)?;
                     if descriptors_added != 1 {
@@ -221,8 +227,9 @@ pub(super) fn multisig_interactive_generate_single(
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let configuration = ask_multisig_configuration(theme, term)?;
+    let script_type = ask_script_type(theme, term)?;
     ic.check()?;
-    let inputs = ask_create_multisig_inputs(theme, term, secp, &configuration)?;
+    let inputs = ask_create_multisig_inputs(theme, term, secp, &configuration, script_type)?;
     let output_file_path_encrypted = ask_generate_wallet_output_file(theme, term, rng)?;
     let keyfiles = if keyfiles.is_empty() {
         ask_for_keyfiles_generate(theme, term)?
@@ -238,7 +245,6 @@ pub(super) fn multisig_interactive_generate_single(
     let difficulty = get_ask_difficulty(theme, term, difficulty)?;
     let network = ask_network(theme, term)?;
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
-    let script_type = ScriptType::SegwitNative;
     let args = MultisigCoreGenerateArgs {
         password,
         keyfiles: &keyfiles,

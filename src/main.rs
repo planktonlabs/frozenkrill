@@ -66,7 +66,8 @@ const USE_12_WORDS_HELP: &str = "Use 12 words for the seed phrase instead of the
 const USE_TESTNET_HELP: &str = "Derive addresses and keys for testnet instead of mainnet";
 const REENCODE_USE_TESTNET_HELP: &str =
     "Verify the wallet is on testnet (reencoding always keeps the wallet's network)";
-const SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...). Taproot wallets can't join a multisig yet";
+const SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...).";
+const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...) or 'taproot' (bc1p...). The signers must be wallets of the same script type";
 const ADDRESSES_QUANTITY_HELP: &str = "How many addresses to export on public info json";
 const DIFFICULTY_HELP: &str = {
     const EASY: KeyDerivationDifficulty = KeyDerivationDifficulty::Easy;
@@ -276,6 +277,12 @@ struct MultisigGenerateArgs {
         help = PUBLIC_INFO_JSON_OUTPUT_HELP
     )]
     json_output_file: Option<String>,
+    #[clap(
+        long,
+        help = MULTISIG_SCRIPT_TYPE_HELP,
+        default_value_t = ScriptType::SegwitNative
+    )]
+    script_type: ScriptType,
     #[clap(
         help = "Input wallets to use as signers/public keys. May be a encrypted wallet or just the json with public information (xpub, derivation path, etc)"
     )]

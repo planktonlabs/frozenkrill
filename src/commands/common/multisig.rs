@@ -17,7 +17,8 @@ use frozenkrill_core::{
     },
     key_derivation::KeyDerivationDifficulty,
     log::{self, debug, info},
-    miniscript::{self, DescriptorPublicKey},
+    miniscript::DescriptorPublicKey,
+    output_descriptor::OutputDescriptor,
     parse_keyfiles_paths,
     secrecy::{ExposeSecret, SecretBox, SecretString},
     serde_json,
@@ -87,7 +88,17 @@ pub(crate) fn open_multisig_wallet_non_interactive(
             }
         }
     };
-    let inputs = parse_multisig_inputs(theme, term, secp, ic, &args.input_files)?;
+    // An encrypted wallet has yet to tell its script type, and refuses other signers when it opens
+    let script_type = match &input_wallet {
+        MultisigCoreOpenWalletParam::Json(json) => {
+            let script_type = &json.expose_secret().script_type;
+            Some(MultisigJsonWalletDescriptionV0::script_type_from_str(
+                script_type,
+            )?)
+        }
+        MultisigCoreOpenWalletParam::Encrypted { .. } => None,
+    };
+    let inputs = parse_multisig_inputs(theme, term, secp, ic, script_type, &args.input_files)?;
     anyhow::ensure!(
         args.input_files.len() == inputs.signers.len(),
         "Given {} files but only {} signers found",
@@ -163,24 +174,54 @@ pub(crate) fn multisig_core_open(
     }
 }
 
-/// Refuses a key whose origin belongs to Taproot: a BIP 86 account, or script type 3' under
-/// BIP 48. In a SegWit multisig other wallets would look for its coins at another path.
-fn ensure_not_taproot_origin(key: &DescriptorPublicKey) -> anyhow::Result<()> {
-    let is = |step: Option<&ChildNumber>, index| step == Some(&ChildNumber::Hardened { index });
-    let taproot = key.full_derivation_paths().iter().any(|path| {
-        let path: &[ChildNumber] = path.as_ref();
-        is(path.first(), 86) || is(path.first(), 48) && is(path.get(3), 3)
-    });
-    if taproot {
-        ScriptType::Taproot.ensure_multisig_supported()?;
-    }
+/// Refuses a key whose origin belongs to another script type, because other wallets would look for
+/// the coins of this multisig at another path. A key without an origin can't be checked.
+///
+/// SegWit refuses the paths of Taproot: a BIP 86 account, or script type 3' under BIP 48. Taproot
+/// accepts only the latter.
+fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> anyhow::Result<()> {
+    use ChildNumber::Hardened;
+    let fits = match script_type {
+        ScriptType::SegwitNative => !key.full_derivation_paths().iter().any(|path| {
+            matches!(
+                path.as_ref(),
+                [Hardened { index: 86 }, ..]
+                    | [Hardened { index: 48 }, _, _, Hardened { index: 3 }, ..]
+            )
+        }),
+        ScriptType::Taproot => {
+            let origin = match key {
+                DescriptorPublicKey::Single(key) => &key.origin,
+                DescriptorPublicKey::XPub(key) => &key.origin,
+                DescriptorPublicKey::MultiXPub(key) => &key.origin,
+            };
+            origin.as_ref().is_none_or(|(_, path)| {
+                matches!(
+                    path.as_ref(),
+                    [
+                        Hardened { index: 48 },
+                        Hardened { .. },
+                        Hardened { .. },
+                        Hardened { index: 3 }
+                    ]
+                )
+            })
+        }
+    };
+    ensure!(
+        fits,
+        "The path of the key {key} isn't one for a {script_type} multisig"
+    );
     Ok(())
 }
 
+/// Reads the keys of one signer. Unless the script type of the multisig isn't known yet, refuses
+/// the keys of another one.
 pub(crate) fn parse_multisig_input(
     theme: &dyn Theme,
     term: &Term,
     secp: &Secp256k1<All>,
+    script_type: Option<ScriptType>,
     i: &Path,
 ) -> anyhow::Result<MultisigInputs> {
     let mut receiving_descriptors = HashSet::new();
@@ -190,7 +231,11 @@ pub(crate) fn parse_multisig_input(
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
                 let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
-                v.script_type()?.ensure_multisig_supported()?;
+                let signer = v.script_type()?;
+                ensure!(
+                    script_type.is_none_or(|multisig| multisig == signer),
+                    "{i:?} is the public info of a {signer} wallet, which can't join a multisig of another script type"
+                );
                 receiving_descriptors.insert(v.receiving_multisig_public_descriptor()?);
                 change_descriptors.insert(v.change_multisig_public_descriptor()?);
             }
@@ -210,6 +255,10 @@ pub(crate) fn parse_multisig_input(
                     debug!("Failed to parse {i:?} as a simple multisig descriptor: {e:?}");
                     match try_parse_input_as_coldcard_json(i) {
                         Ok((receiving, change)) => {
+                            ensure!(
+                                script_type != Some(ScriptType::Taproot),
+                                "{i:?} is a Coldcard export with keys for a segwit-native multisig, not for a taproot one"
+                            );
                             receiving_descriptors.extend(receiving);
                             change_descriptors.extend(change);
                         }
@@ -231,7 +280,9 @@ pub(crate) fn parse_multisig_input(
                                     }
                                 }
                             };
-                            v.script_type.ensure_multisig_supported()?;
+                            if let Some(script_type) = script_type {
+                                v.ensure_script_type(script_type)?;
+                            }
                             receiving_descriptors.insert(v.receiving_multisig_public_descriptor());
                             change_descriptors.insert(v.change_multisig_public_descriptor());
                             signers.push(v);
@@ -241,8 +292,10 @@ pub(crate) fn parse_multisig_input(
             }
         }
     };
-    for key in receiving_descriptors.iter().chain(&change_descriptors) {
-        ensure_not_taproot_origin(key)?;
+    if let Some(script_type) = script_type {
+        for key in receiving_descriptors.iter().chain(&change_descriptors) {
+            ensure_origin_fits(key, script_type)?;
+        }
     }
     Ok(MultisigInputs {
         receiving_descriptors,
@@ -306,6 +359,7 @@ pub(crate) fn parse_multisig_inputs(
     term: &Term,
     secp: &Secp256k1<All>,
     mut ic: impl InternetChecker,
+    script_type: Option<ScriptType>,
     inputs: &[String],
 ) -> anyhow::Result<MultisigInputs> {
     ic.check()?;
@@ -317,7 +371,7 @@ pub(crate) fn parse_multisig_inputs(
         .map(|i| handle_input_path(i))
         .collect::<anyhow::Result<Vec<_>>>()?;
     for i in inputs {
-        let result = parse_multisig_input(theme, term, secp, &i)?;
+        let result = parse_multisig_input(theme, term, secp, script_type, &i)?;
         receiving_descriptors.extend(result.receiving_descriptors);
         change_descriptors.extend(result.change_descriptors);
         signers.extend(result.signers);
@@ -331,8 +385,8 @@ pub(crate) fn parse_multisig_inputs(
 
 pub(crate) struct GetMultisigWalletDescriptionParams {
     signers: Option<Vec<SingleSigWalletDescriptionV0>>,
-    receiving_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
-    change_descriptor: miniscript::Descriptor<DescriptorPublicKey>,
+    receiving_descriptor: OutputDescriptor,
+    change_descriptor: OutputDescriptor,
     configuration: MultisigType,
     network: bitcoin::Network,
     script_type: ScriptType,
@@ -344,10 +398,9 @@ fn ui_get_multisig_wallet_description(
     params: GetMultisigWalletDescriptionParams,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<MultiSigWalletDescriptionV0> {
-    let signers = params
-        .signers
-        .map(Result::Ok)
-        .unwrap_or_else(|| ask_open_signers(theme, term, &params.configuration, secp))?;
+    let signers = params.signers.map(Result::Ok).unwrap_or_else(|| {
+        ask_open_signers(theme, term, &params.configuration, params.script_type, secp)
+    })?;
     let w = MultiSigWalletDescriptionV0::generate_from_ddpks(
         signers,
         params.receiving_descriptor,
@@ -363,6 +416,7 @@ fn ask_open_signers(
     theme: &dyn Theme,
     term: &Term,
     configuration: &MultisigType,
+    script_type: ScriptType,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<SingleSigWalletDescriptionV0>> {
     eprintln!("A signer is a singlesig wallet that can sign a PSBT");
@@ -406,7 +460,7 @@ fn ask_open_signers(
                 None,
             )
             .and_then(|opened| {
-                opened.0.script_type.ensure_multisig_supported()?;
+                opened.0.ensure_script_type(script_type)?;
                 Ok(opened)
             }) {
                 Ok(r) => break r,
@@ -438,35 +492,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pasted_keys_from_taproot_paths_are_refused() -> anyhow::Result<()> {
+    fn pasted_keys_need_an_origin_of_the_script_type() -> anyhow::Result<()> {
         const XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
         const TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
         let secp = get_secp(&mut rand::rng());
         let (term, theme) = get_term_theme(true);
         let tempdir = tempfile::tempdir()?;
-        for (index, (path, key, accepted)) in [
-            ("48'/0'/0'/3'", XPUB, false),
-            ("48'/1'/0'/3'", TPUB, false),
-            ("86'/0'/0'", XPUB, false),
-            ("48'/0'/0'/2'", XPUB, true),
-            ("48'/0'/3'/2'", XPUB, true),
-            ("84'/0'/0'", XPUB, true),
-            ("45'/0'/0'/3'", XPUB, true),
+        for (index, (origin, key, segwit, taproot)) in [
+            ("[7f4d5c70/48'/0'/0'/3']", XPUB, false, true),
+            ("[7f4d5c70/48'/1'/0'/3']", TPUB, false, true),
+            ("[7f4d5c70/48'/1'/5'/3']", TPUB, false, true),
+            ("[7f4d5c70/86'/0'/0']", XPUB, false, false),
+            ("[7f4d5c70/48'/0'/0'/1']", XPUB, true, false),
+            ("[7f4d5c70/48'/0'/0'/2']", XPUB, true, false),
+            ("[7f4d5c70/48'/0'/3'/2']", XPUB, true, false),
+            ("[7f4d5c70/84'/0'/0']", XPUB, true, false),
+            ("[7f4d5c70/45'/0'/0'/3']", XPUB, true, false),
+            ("[7f4d5c70/48'/0'/0'/3'/0']", XPUB, false, false),
+            ("[7f4d5c70/48'/0'/0'/3]", XPUB, true, false),
+            ("[7f4d5c70]", XPUB, true, false),
+            ("", XPUB, true, true),
         ]
         .into_iter()
         .enumerate()
         {
             for branch in ["0", "<0;1>"] {
                 let file = tempdir.path().join(format!("{index}{}", branch.len()));
-                create_file(
-                    format!("[7f4d5c70/{path}]{key}/{branch}/*").as_bytes(),
-                    &file,
-                )?;
-                match parse_multisig_input(theme.as_ref(), &term, &secp, &file) {
-                    Ok(_) => assert!(accepted, "{path} accepted"),
-                    Err(e) => {
-                        assert!(!accepted, "{path} refused: {e:#}");
-                        assert_eq!(e.to_string(), "Taproot multisig is not supported yet");
+                create_file(format!("{origin}{key}/{branch}/*").as_bytes(), &file)?;
+                for (script_type, accepted) in [
+                    (Some(ScriptType::SegwitNative), segwit),
+                    (Some(ScriptType::Taproot), taproot),
+                    (None, true),
+                ] {
+                    let label = format!("{origin} for {script_type:?}");
+                    match parse_multisig_input(theme.as_ref(), &term, &secp, script_type, &file) {
+                        Ok(_) => assert!(accepted, "{label} accepted"),
+                        Err(e) => {
+                            assert!(!accepted, "{label} refused: {e:#}");
+                            assert!(e.to_string().starts_with("The path of the key"), "{e}");
+                        }
                     }
                 }
             }
@@ -481,13 +545,14 @@ mod tests {
         let mut rng = rand::rng();
         let secp = get_secp(&mut rng);
         let (term, theme) = get_term_theme(true);
+        let segwit = Some(ScriptType::SegwitNative);
 
         // simple descriptor using /<0;1>/ syntax
         let input_file = create_file(
             r#" [7f4d5c70/48'/1'/0'/2']tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz/<0;1>/* "#.as_bytes(),
             &tempdir.path().join("descriptor1.txt"),
         )?.to_path_buf();
-        let input = parse_multisig_input(theme.as_ref(), &term, &secp, &input_file)?;
+        let input = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &input_file)?;
         assert_eq!(
             input.receiving_descriptors,
             HashSet::from([DescriptorPublicKey::from_str(
@@ -507,7 +572,7 @@ mod tests {
             r#" [7f4d5c70/48'/1'/0'/2']tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz/0/* "#.as_bytes(),
             &tempdir.path().join("descriptor2.txt"),
         )?.to_path_buf();
-        let input = parse_multisig_input(theme.as_ref(), &term, &secp, &input_file)?;
+        let input = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &input_file)?;
         assert_eq!(
             input.receiving_descriptors,
             HashSet::from([DescriptorPublicKey::from_str(
@@ -525,7 +590,12 @@ mod tests {
         // This is coldcard/sparrow json export
         let input_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/tests/73C5DA0A_coldcard-generic-export.json");
-        let input = parse_multisig_input(theme.as_ref(), &term, &secp, &input_file)?;
+        let taproot = Some(ScriptType::Taproot);
+        let error = parse_multisig_input(theme.as_ref(), &term, &secp, taproot, &input_file)
+            .err()
+            .context("Coldcard's SegWit keys accepted for Taproot")?;
+        assert!(error.to_string().contains("is a Coldcard export"));
+        let input = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &input_file)?;
         assert_eq!(
             input.receiving_descriptors,
             HashSet::from([DescriptorPublicKey::from_str(

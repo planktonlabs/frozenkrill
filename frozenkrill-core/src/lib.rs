@@ -12,6 +12,7 @@ use encryption::default_encrypt;
 use itertools::Itertools;
 use log::debug;
 use miniscript::{Descriptor, DescriptorPublicKey};
+use output_descriptor::OutputDescriptor;
 use rand_core::CryptoRng;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 type Secret<T> = SecretBox<T>;
@@ -20,7 +21,7 @@ use wallet_description::{
     EncryptedWalletDescription, EncryptedWalletVersion, KEY_SIZE,
     MultiSigCompactWalletDescriptionV0, MultisigType, NONCE_SIZE, SALT_SIZE, ScriptType,
     SingleSigCompactWalletDescriptionV0, SingleSigWalletDescriptionV0,
-    SinglesigJsonWalletDescriptionV0, TAPROOT_MULTISIG_UNSUPPORTED,
+    SinglesigJsonWalletDescriptionV0,
 };
 
 use crate::wallet_description::{
@@ -34,6 +35,7 @@ pub mod encoding;
 pub mod encryption;
 pub mod key_derivation;
 pub mod mnemonic_utils;
+pub mod output_descriptor;
 pub mod psbt;
 pub mod random_generation_utils;
 pub mod slip132;
@@ -261,27 +263,27 @@ pub fn ms_dpks_to_ddpk(
     descriptors: HashSet<DescriptorPublicKey>,
     configuration: &MultisigType,
     script_type: ScriptType,
-) -> anyhow::Result<Descriptor<DescriptorPublicKey>> {
+) -> anyhow::Result<OutputDescriptor> {
+    let required = configuration.required.try_into()?;
+    let keys = descriptors.into_iter().sorted_by(Ord::cmp).collect();
     match script_type {
-        ScriptType::Taproot => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
+        ScriptType::Taproot => OutputDescriptor::taproot_multisig(required, keys),
         ScriptType::SegwitNative => Ok(miniscript::Descriptor::new_wsh_sortedmulti(
-            miniscript::Threshold::new(
-                configuration.required.try_into()?,
-                descriptors.into_iter().sorted_by(Ord::cmp).collect(),
-            )?,
-        )?),
+            miniscript::Threshold::new(required, keys)?,
+        )?
+        .into()),
     }
 }
 
 pub fn ms_ddpk_to_dpks(
-    descriptors: &Descriptor<DescriptorPublicKey>,
+    descriptors: &OutputDescriptor,
     configuration: &MultisigType,
     script_type: &ScriptType,
 ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
     match script_type {
-        ScriptType::Taproot => bail!(TAPROOT_MULTISIG_UNSUPPORTED),
+        ScriptType::Taproot => descriptors.taproot_multisig_keys(configuration),
         ScriptType::SegwitNative => match descriptors {
-            Descriptor::Wsh(d) => match d.as_inner() {
+            OutputDescriptor::Miniscript(Descriptor::Wsh(d)) => match d.as_inner() {
                 miniscript::descriptor::WshInner::SortedMulti(dpks) => {
                     let k = dpks.k();
                     let required = usize::try_from(configuration.required)?;
@@ -316,11 +318,10 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     encrypted_wallet_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    script_type.ensure_multisig_supported()?;
     encrypted_wallet_version.ensure_matches(network, script_type)?;
     // The compact format drops the signers, so nothing after this would notice a wrong one
     for signer in &inputs.signers {
-        signer.ensure_multisig_signer()?;
+        signer.ensure_script_type(script_type)?;
     }
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {

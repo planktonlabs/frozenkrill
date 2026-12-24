@@ -16,6 +16,7 @@ use bitcoin::{
 };
 use frozenkrill_core::{
     MultisigInputs, bip39,
+    output_descriptor::OutputDescriptor,
     psbt::{SigningPsbt, verified_fee},
     random_generation_utils::get_secp,
     wallet_description::{
@@ -23,7 +24,7 @@ use frozenkrill_core::{
         SingleSigWalletDescriptionV0,
     },
 };
-use miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt};
+use miniscript::psbt::PsbtExt;
 use secrecy::SecretBox;
 
 const SEEDS: [&str; 3] = [
@@ -48,6 +49,35 @@ fn wallet_of(
         Network::Testnet,
         script_type,
         secp,
+    )
+}
+
+/// The 2-of-3 multisig of the test seeds with only the given signers loaded.
+fn multisig_of(
+    script_type: ScriptType,
+    loaded: &[usize],
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<MultiSigWalletDescriptionV0> {
+    let signers = SEEDS
+        .iter()
+        .map(|seed| wallet_of(seed, script_type, secp))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let receiving = signers
+        .iter()
+        .map(|s| s.receiving_multisig_public_descriptor());
+    let change = signers
+        .iter()
+        .map(|s| s.change_multisig_public_descriptor());
+    let inputs = MultisigInputs {
+        receiving_descriptors: receiving.collect(),
+        change_descriptors: change.collect(),
+        signers: loaded.iter().map(|i| signers[*i].clone()).collect(),
+    };
+    MultiSigWalletDescriptionV0::generate_from_dpks(
+        inputs,
+        MultisigType::new(2, 3)?,
+        Network::Testnet,
+        script_type,
     )
 }
 
@@ -99,11 +129,23 @@ fn foreign_taproot() -> ScriptBuf {
 
 /// Two of the wallet's coins, 1 BTC each, sending 0.9 BTC: the true fee is 1.1 BTC.
 fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> anyhow::Result<Psbt> {
-    let descriptor = wallet.receiving_singlesig_output_descriptor()?;
     let script = |index| -> anyhow::Result<ScriptBuf> {
         Ok(wallet
             .derive_receiving_address(index, secp)?
             .script_pubkey())
+    };
+    let descriptor = wallet.receiving_singlesig_output_descriptor()?.into();
+    let psbt = two_coins_of(&descriptor)?;
+    for (index, input) in (0..).zip(&psbt.inputs) {
+        let spent = input.witness_utxo.as_ref().unwrap();
+        assert_eq!(spent.script_pubkey, script(index)?);
+    }
+    Ok(psbt)
+}
+
+fn two_coins_of(descriptor: &OutputDescriptor) -> anyhow::Result<Psbt> {
+    let script = |index| -> anyhow::Result<ScriptBuf> {
+        Ok(descriptor.at_derivation_index(index)?.script_pubkey())
     };
     let mut psbt = spend(
         vec![(script(0)?, 100_000_000), (script(1)?, 100_000_000)],
@@ -195,7 +237,9 @@ fn v2_with(psbt: &Psbt, flags: Option<u8>) -> anyhow::Result<Vec<u8>> {
 fn signed_inputs(psbt: &Psbt) -> Vec<bool> {
     psbt.inputs
         .iter()
-        .map(|i| !i.partial_sigs.is_empty() || i.tap_key_sig.is_some())
+        .map(|i| {
+            !i.partial_sigs.is_empty() || i.tap_key_sig.is_some() || !i.tap_script_sigs.is_empty()
+        })
         .collect()
 }
 
@@ -676,10 +720,10 @@ fn test_refuses_impossible_amounts() -> anyhow::Result<()> {
 /// Outputs to: change 5; change 150 and 151, with key origins; change 152, without one; the
 /// receiving address 3 and a stranger, both with the key origins of real change addresses.
 fn change_candidates(
-    change: &Descriptor<DescriptorPublicKey>,
-    receiving: &Descriptor<DescriptorPublicKey>,
+    change: &OutputDescriptor,
+    receiving: &OutputDescriptor,
 ) -> anyhow::Result<Psbt> {
-    let script = |d: &Descriptor<DescriptorPublicKey>, index| -> anyhow::Result<ScriptBuf> {
+    let script = |d: &OutputDescriptor, index| -> anyhow::Result<ScriptBuf> {
         Ok(d.at_derivation_index(index)?.script_pubkey())
     };
     let scripts = [
@@ -709,8 +753,8 @@ fn test_singlesig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
         let wallet = wallet_of(SEEDS[0], script_type, &secp)?;
         let mut psbt = change_candidates(
-            &wallet.change_singlesig_output_descriptor()?,
-            &wallet.receiving_singlesig_output_descriptor()?,
+            &wallet.change_singlesig_output_descriptor()?.into(),
+            &wallet.receiving_singlesig_output_descriptor()?.into(),
         )?;
         let account = wallet.get_singlesig_pub_fingerprint();
         for (output, path) in [(2, "1/151"), (5, "1/151")] {
@@ -735,31 +779,17 @@ fn test_singlesig_change_is_proven_by_derivation() -> anyhow::Result<()> {
 #[test]
 fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let signers = SEEDS
-        .iter()
-        .map(|seed| wallet(seed, &secp))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let inputs = MultisigInputs {
-        receiving_descriptors: signers
-            .iter()
-            .map(|s| s.receiving_multisig_public_descriptor())
-            .collect(),
-        change_descriptors: signers
-            .iter()
-            .map(|s| s.change_multisig_public_descriptor())
-            .collect(),
-        signers: vec![],
-    };
-    let multisig = MultiSigWalletDescriptionV0::generate_from_dpks(
-        inputs,
-        MultisigType::new(2, 3)?,
-        Network::Testnet,
-        ScriptType::SegwitNative,
-    )?;
-    let psbt = change_candidates(&multisig.change_descriptor, &multisig.receiving_descriptor)?;
-    assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
-    // A signer alone knows neither the other keys nor how many are required
-    assert_eq!(signers[0].find_change_indexes(&psbt, &secp)?, [None; 6]);
+    for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
+        let multisig = multisig_of(script_type, &[], &secp)?;
+        let psbt = change_candidates(&multisig.change_descriptor, &multisig.receiving_descriptor)?;
+        // Every cosigner has an origin in the change outputs
+        let output = &psbt.outputs[1];
+        assert!(output.bip32_derivation.len() + output.tap_key_origins.len() >= 3);
+        assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
+        // A signer alone knows neither the other keys nor how many are required
+        let signer = wallet_of(SEEDS[0], script_type, &secp)?;
+        assert_eq!(signer.find_change_indexes(&psbt, &secp)?, [None; 6]);
+    }
     Ok(())
 }
 
