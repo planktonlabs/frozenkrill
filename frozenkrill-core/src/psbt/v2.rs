@@ -6,6 +6,7 @@ use bitcoin::{
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
     psbt::{Input, raw::Key},
+    taproot,
 };
 
 use super::policy::{self, ItemError, MapError};
@@ -164,7 +165,14 @@ impl V2 {
                 }
             }
             if let Some(sig) = key_path_signature(input) {
-                map.insert(unkeyed(TAP_KEY_SIG), sig);
+                let key = unkeyed(TAP_KEY_SIG);
+                if map
+                    .get(&key)
+                    .and_then(|old| taproot::Signature::from_slice(old).ok())
+                    != Some(sig)
+                {
+                    map.insert(key, sig.to_vec());
+                }
             }
         }
     }
@@ -182,8 +190,8 @@ impl V2 {
 }
 
 // A function of its own so that the `record_flags` harness can leave it out.
-fn key_path_signature(input: &Input) -> Option<Vec<u8>> {
-    input.tap_key_sig.map(|sig| sig.to_vec())
+fn key_path_signature(input: &Input) -> Option<taproot::Signature> {
+    input.tap_key_sig
 }
 
 fn unkeyed(type_value: u8) -> Key {

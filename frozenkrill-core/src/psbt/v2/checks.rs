@@ -15,7 +15,7 @@ fn transaction(input: Vec<TxIn>, output: Vec<TxOut>) -> Transaction {
     }
 }
 
-fn no_signature(_: &Input) -> Option<Vec<u8>> {
+fn no_signature(_: &Input) -> Option<taproot::Signature> {
     None
 }
 

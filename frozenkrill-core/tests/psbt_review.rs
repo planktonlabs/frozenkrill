@@ -489,6 +489,41 @@ fn v2_keeps_every_taproot_field() -> anyhow::Result<()> {
 }
 
 #[test]
+fn v2_rewrites_only_the_taproot_signatures_it_makes() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let wallet = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
+    let mut psbt = two_coins(&wallet, &secp)?;
+    let mut signed = psbt.clone();
+    wallet.sign_psbt(&mut signed, &secp)?;
+    // Another signer wrote DEFAULT as a 65th byte, which BIP 341 forbids but the parser accepts
+    let malformed = |input: &Input| [&input.tap_key_sig.unwrap().to_vec()[..], &[0]].concat();
+    let tap_key_sig = Key {
+        type_value: 0x13,
+        key: vec![],
+    };
+    for (input, signed) in psbt.inputs.iter_mut().zip(&signed.inputs) {
+        let record = (tap_key_sig.clone(), malformed(signed));
+        input.unknown.extend([record]);
+    }
+    psbt.inputs[1].tap_key_origins.clear();
+
+    let mut v2 = SigningPsbt::from_bytes(&v2_for(&psbt, 0)?)?;
+    assert_eq!(v2.sign(&wallet, &secp)?, 1);
+    let bytes = v2.serialize();
+    let holds = |value: &[u8]| {
+        let record = [&[1, 0x13, value.len() as u8], value].concat();
+        bytes.windows(record.len()).any(|window| window == record)
+    };
+    // Ours is replaced, theirs keeps its bytes
+    let ours = v2.as_psbt().inputs[0].tap_key_sig.unwrap();
+    assert_ne!(Some(ours), signed.inputs[0].tap_key_sig);
+    assert!(holds(&ours.to_vec()));
+    assert!(!holds(&malformed(&signed.inputs[0])));
+    assert!(holds(&malformed(&signed.inputs[1])));
+    Ok(())
+}
+
+#[test]
 fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
     use bitcoin::{TapNodeHash, hashes::Hash, taproot::TapLeafHash};
     let secp = get_secp(&mut rand::rng());
