@@ -96,6 +96,48 @@ fn test_full_generation_process_random_wallet() -> anyhow::Result<()> {
 }
 
 #[test]
+fn taproot_wallet_versions_round_trip() -> anyhow::Result<()> {
+    use EncryptedWalletVersion::*;
+    let mut rng = rand::rng();
+    let secp = get_secp(&mut rng);
+    let key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let mnemonic = Arc::new(generate_seeds(&mut rng, WordCount::W24, Language::English)?);
+    for (network, version, accepted) in [
+        (Network::Bitcoin, V0Standard, true),
+        (Network::Testnet, V0Standard, true),
+        (Network::Bitcoin, V0CompactMainnetTaproot, true),
+        (Network::Testnet, V0CompactTestnetTaproot, true),
+        // These would come back as SegWit wallets, with other addresses
+        (Network::Bitcoin, V0CompactMainnet, false),
+        (Network::Testnet, V0CompactTestnet, false),
+    ] {
+        let encoded = generate_encrypted_encoded_singlesig_wallet(
+            &key,
+            Secret::from(Box::new(get_random_key(&mut rng)?)),
+            Arc::clone(&mnemonic),
+            &None,
+            get_random_salt(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            get_padder(&mut rng, &PaddingParams::default())?,
+            ScriptType::Taproot,
+            network,
+            version,
+            &secp,
+        );
+        assert_eq!(encoded.is_ok(), accepted, "{version:?}");
+        let Ok(encoded) = encoded else { continue };
+        let read = EncryptedWalletDescription::deserialize(BufReader::new(encoded.as_slice()))?
+            .decrypt_singlesig(&key, &None, &secp)?;
+        let wallet = read.expose_secret().to(&None, &secp)?;
+        assert_eq!(wallet.script_type, ScriptType::Taproot);
+        assert_eq!(wallet.network, network);
+        SinglesigJsonWalletDescriptionV0::validate_same(&read, &wallet, &secp)??;
+    }
+    Ok(())
+}
+
+#[test]
 fn test_default_seed_password() -> anyhow::Result<()> {
     let mut rng = rand::rng();
     let mut password = [1u8; 1024 * 1024];

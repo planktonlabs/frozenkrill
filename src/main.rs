@@ -215,7 +215,13 @@ impl WalletFileType {
                 (Network::Testnet, ScriptType::SegwitNative) => {
                     Ok(EncryptedWalletVersion::V0CompactTestnet)
                 }
-                (other, ScriptType::SegwitNative) => {
+                (Network::Bitcoin, ScriptType::Taproot) => {
+                    Ok(EncryptedWalletVersion::V0CompactMainnetTaproot)
+                }
+                (Network::Testnet, ScriptType::Taproot) => {
+                    Ok(EncryptedWalletVersion::V0CompactTestnetTaproot)
+                }
+                (other, ScriptType::SegwitNative | ScriptType::Taproot) => {
                     bail!("Unsupported bitcoin network: {other:?}")
                 }
             },
