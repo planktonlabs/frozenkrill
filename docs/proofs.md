@@ -100,9 +100,10 @@ program or implicit nesting, Taproot detection, DEFAULT refused in review,
 duplicates by txid, the v2 locktime choice, the time threshold and the flag
 update). The review suite with the replayed cases catches all 24 faults.
 
-The review suite also catches 12 later faults: five in the all-Taproot rule,
-which the fuzzer finds too, five in the Taproot signer, one in the v2 write-back
-and one in change detection.
+The review suite also catches 15 later faults: seven in the checks of Taproot
+inputs and one in the spent outputs given to the signer, which the fuzzer finds
+too, five more in the Taproot signer, one in the v2 write-back and one in change
+detection.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with multisig wallets, wrong Taproot key data,
