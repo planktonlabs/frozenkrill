@@ -20,12 +20,12 @@ use bitcoin::{
 };
 use frozenkrill_core::{
     psbt::{SigningPsbt, validate_for_signing, verified_fee},
-    wallet_description::{PsbtWallet, SingleSigWalletDescriptionV0},
+    wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet},
 };
 use miniscript::psbt::PsbtExt;
 use serde::{Deserialize, Serialize};
 
-use super::{SEEDS, ScriptType, get_secp, transaction, v2_with, wallet, wallet_of};
+use super::{SEEDS, ScriptType, get_secp, multisig_of, transaction, v2_with, wallet_of};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct Coin {
@@ -77,9 +77,12 @@ struct Verdict {
     locked: Option<u8>,
 }
 
-/// The receiving addresses of the test wallet that cases can spend from, as many again for its
-/// seed's Taproot account.
+/// The receiving addresses that cases can spend from of each account the test wallet can sign for:
+/// the SegWit and Taproot accounts of its first signer, and the Taproot multisig itself.
 const OWN: u64 = 4;
+
+/// The Taproot scripts of the generator: those of the two accounts, then foreign ones.
+const TAPROOT: u64 = 2 * OWN + 4;
 
 /// splitmix64: a small generator whose sequence doesn't depend on any crate version.
 struct Rng(u64);
@@ -128,12 +131,12 @@ fn taproot(k: u64) -> u64 {
     6 * k + 3
 }
 
-/// The position in `Harness::own` of a script, if the test wallet has its key.
+/// The position in `Harness::own` of a script, if the test wallet has a key of it.
 fn own_index(script: u64) -> Option<usize> {
     let k = script / 6;
     match script % 6 {
         0 if k < OWN => Some(k as usize),
-        3 if k < OWN => Some((OWN + k) as usize),
+        3 if k < 2 * OWN => Some((OWN + k) as usize),
         _ => None,
     }
 }
@@ -182,7 +185,7 @@ fn shape(rng: &mut Rng) -> (u64, Option<u64>, Option<u64>) {
     match rng.below(9) {
         0 | 1 => (key(rng.below(OWN)), None, None),
         2 => (key(OWN + rng.below(4)), None, None),
-        3 => (taproot(rng.below(OWN + 4)), None, None),
+        3 => (taproot(rng.below(TAPROOT)), None, None),
         4 => (p2wsh(w), None, Some(w)),
         5 => (p2sh(p2wsh(w)), Some(p2wsh(w)), Some(w)),
         // Nested P2WSH without the redeem script, which the guard accepts.
@@ -257,7 +260,7 @@ fn mutate(rng: &mut Rng, case: &mut Case) {
                     if rng.chance(50) {
                         coin.sats = amount(rng);
                     } else if rng.chance(50) {
-                        coin.script = taproot(rng.below(4));
+                        coin.script = taproot(rng.below(TAPROOT));
                     } else {
                         coin.script = small_script(rng);
                     }
@@ -362,7 +365,7 @@ fn generate(seed: u64) -> Case {
     let mostly_taproot = rng.chance(20);
     for _ in 0..1 + rng.below(8) {
         let (script, redeem, witness_script) = if mostly_taproot && rng.chance(95) {
-            (taproot(rng.below(OWN + 4)), None, None)
+            (taproot(rng.below(TAPROOT)), None, None)
         } else {
             shape(&mut rng)
         };
@@ -413,24 +416,28 @@ fn generate(seed: u64) -> Case {
 /// Builds the real scripts, transactions and key origins of a case.
 struct Harness {
     secp: Secp256k1<All>,
-    wallet: SingleSigWalletDescriptionV0,
-    /// Scripts the wallet can sign for, each with an input map holding its key origin.
-    own: Vec<(ScriptBuf, Input)>,
+    /// A 2-of-3 Taproot multisig with two signers, whose root keys sign for their accounts too.
+    wallet: MultiSigWalletDescriptionV0,
+    /// Scripts the wallet can sign for, each with an input map holding its key origins and the
+    /// number of signatures to expect.
+    own: Vec<(ScriptBuf, Input, usize)>,
 }
 
 impl Harness {
     fn new() -> anyhow::Result<Self> {
         let secp = get_secp(&mut rand::rng());
-        let wallet = wallet(SEEDS[0], &secp)?;
-        // Its root key signs for the Taproot account too.
+        let wallet = multisig_of(ScriptType::Taproot, &[0, 1], &secp)?;
+        let segwit = wallet_of(SEEDS[0], ScriptType::SegwitNative, &secp)?;
         let taproot = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
         let mut own = vec![];
-        for account in [&wallet, &taproot] {
-            let descriptor = account.receiving_singlesig_output_descriptor()?;
+        for (descriptor, signatures) in [
+            (segwit.receiving_singlesig_output_descriptor()?.into(), 1),
+            (taproot.receiving_singlesig_output_descriptor()?.into(), 1),
+            (wallet.receiving_descriptor.clone(), 2),
+        ] {
             for index in 0..OWN as u32 {
-                let script = account
-                    .derive_receiving_address(index, &secp)?
-                    .script_pubkey();
+                let derived = descriptor.at_derivation_index(index)?;
+                let script = derived.script_pubkey();
                 let mut psbt = Psbt::from_unsigned_tx(transaction(
                     vec![TxIn::default()],
                     vec![(script.clone(), 1)],
@@ -439,8 +446,8 @@ impl Harness {
                     value: Amount::ONE_SAT,
                     script_pubkey: script.clone(),
                 });
-                psbt.update_input_with_descriptor(0, &descriptor.at_derivation_index(index)?)?;
-                own.push((script, psbt.inputs.remove(0)));
+                psbt.update_input_with_descriptor(0, &derived)?;
+                own.push((script, psbt.inputs.remove(0), signatures));
             }
         }
         Ok(Self { secp, wallet, own })
@@ -476,7 +483,8 @@ impl Harness {
         }
     }
 
-    /// The PSBT of a case, and how many of its input maps carry the test wallet's key origin.
+    /// The PSBT of a case, and how many signatures the test wallet can make: one for each input
+    /// map and key origin of its own.
     fn build(&self, case: &Case) -> anyhow::Result<(Psbt, usize)> {
         // Previous transaction n spends a different made-up output, so IDs differ.
         let previous: Vec<Transaction> = case
@@ -530,7 +538,7 @@ impl Harness {
                 });
                 let origin = match spent.and_then(own_index) {
                     Some(own) => {
-                        owned += 1;
+                        owned += self.own[own].2;
                         self.own[own].1.clone()
                     }
                     None => Input::default(),
@@ -659,7 +667,7 @@ fn compare(label: &str, psbt: &Psbt, verdict: &Verdict) -> Result<(), String> {
     Ok(())
 }
 
-/// A signing result must follow the signing verdict, signing each input with a wallet origin.
+/// A signing result must follow the signing verdict, with every signature of the wallet.
 fn signs(
     label: &str,
     result: anyhow::Result<usize>,
@@ -668,7 +676,9 @@ fn signs(
 ) -> Result<usize, String> {
     match (result, verdict.signing) {
         (Ok(signed), Some(_)) if signed == owned => Ok(signed),
-        (Ok(signed), Some(_)) => Err(format!("{label}: signed {signed} inputs, expected {owned}")),
+        (Ok(signed), Some(_)) => Err(format!(
+            "{label}: made {signed} signatures, expected {owned}"
+        )),
         (Ok(_), None) => Err(format!("{label}: signed, but the oracle refuses")),
         (Err(e), Some(_)) => Err(format!("{label}: signing refused: {e:#}")),
         (Err(_), None) => Ok(0),

@@ -73,8 +73,10 @@ refusal), the v2 locktime and the flags after signing. Rust checks review with
 returns unit, and compares the accepted fee using `verified_fee`. Both checks
 run in memory and after decoding v0 and accepted v2 requests. The test wallet
 then signs the decoded requests, or the in-memory request when the input/map
-counts differ. It owns SegWit and Taproot coins. The test checks the signature
-count and the v2 flags.
+counts differ. It is a 2-of-3 Taproot multisig with two signers, so it makes two
+script-path signatures for each of its own coins, and one for each SegWit or
+Taproot coin of its first signer. The test checks the signature count and the
+v2 flags.
 
 ```sh
 (cd proofs && lake build)
@@ -107,8 +109,9 @@ too, five more in the Taproot signer, one in the v2 write-back and one in change
 detection.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
-It does not cover signing with multisig wallets, wrong Taproot key data,
-Taproot script paths, existing signatures, or global extended keys.
+It does not cover signing with SegWit multisig wallets, wrong Taproot key data
+or scripts, existing signatures, or global extended keys. The review suite tests
+the Taproot ones.
 
 ## Bounded Rust checks
 
