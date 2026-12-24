@@ -627,6 +627,11 @@ impl Harness {
         if signed == 0 && after != before {
             return Err(format!("{label}: changed without a signature"));
         }
+        // What was written has every signature
+        let reread = SigningPsbt::from_bytes(&after).map_err(|e| format!("{label}: {e:#}"))?;
+        if reread.as_psbt().inputs != request.as_psbt().inputs {
+            return Err(format!("{label}: signatures lost when saving"));
+        }
         if let Some(flags) = flags {
             let expected = if signed > 0 { verdict.locked } else { flags };
             let actual = global_flags(&after).map_err(|e| format!("{label}: {e:#}"))?;

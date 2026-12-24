@@ -857,10 +857,13 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
         assert_eq!(signed_inputs(&signed), [true, false], "{name}");
     }
 
-    // A forged script doesn't stop the real one
+    // A forged script and a foreign key claimed as ours don't stop the real ones
     let mut psbt = honest.clone();
-    let origin = psbt.inputs[1].tap_key_origins.get_mut(&ours).unwrap();
+    let origins = &mut psbt.inputs[1].tap_key_origins;
+    let origin = origins.get_mut(&ours).unwrap();
     origin.0 = vec![TapLeafHash::all_zeros(), leaf, leaf];
+    let origin = origin.clone();
+    origins.insert(theirs, origin);
     let (made, signed) = sign(&psbt)?;
     assert_eq!(made, 2);
     assert_eq!(signed.inputs[1].tap_script_sigs.len(), 1);
