@@ -407,6 +407,18 @@ impl SingleSigWalletDescriptionV0 {
         })
     }
 
+    /// Refuses a wallet whose script type can't take part in a multisig yet.
+    pub(crate) fn ensure_multisig_signer(&self) -> anyhow::Result<()> {
+        self.script_type
+            .ensure_multisig_supported()
+            .with_context(|| {
+                format!(
+                    "Signer {} is a {} wallet",
+                    self.master_fingerprint, self.script_type
+                )
+            })
+    }
+
     pub fn change_seed_password(
         &self,
         seed_password: &Option<Arc<SecretString>>,
@@ -1094,15 +1106,7 @@ impl MultiSigWalletDescriptionV0 {
             };
         }
         for signer in signers {
-            signer
-                .script_type
-                .ensure_multisig_supported()
-                .with_context(|| {
-                    format!(
-                        "Signer {} is a {} wallet",
-                        signer.master_fingerprint, signer.script_type
-                    )
-                })?;
+            signer.ensure_multisig_signer()?;
             for descriptor in [
                 signer.receiving_multisig_public_descriptor(),
                 signer.change_multisig_public_descriptor(),
@@ -1746,12 +1750,22 @@ impl EncryptedWalletVersion {
         }
     }
 
-    /// Refuses a compact version that would bring the wallet back with another script type.
-    pub(crate) fn ensure_script_type(self, script_type: ScriptType) -> anyhow::Result<()> {
-        if let Some((_, implied)) = self.compact_params() {
+    /// Refuses a compact version that would bring the wallet back with another script type or, for
+    /// Taproot, on another network. The SegWit versions are older and callers rely on them
+    /// accepting any network.
+    pub(crate) fn ensure_matches(
+        self,
+        network: Network,
+        script_type: ScriptType,
+    ) -> anyhow::Result<()> {
+        if let Some((implied_network, implied_script)) = self.compact_params() {
             ensure!(
-                implied == script_type,
-                "The compact version {self:?} is for {implied} wallets, not {script_type}"
+                implied_script == script_type,
+                "The compact version {self:?} is for {implied_script} wallets, not {script_type}"
+            );
+            ensure!(
+                implied_network == network || script_type == ScriptType::SegwitNative,
+                "The compact version {self:?} is for {implied_network} wallets, not {network}"
             );
         }
         Ok(())
@@ -2167,7 +2181,7 @@ mod tests {
                 signers: vec![taproot.clone()],
             };
             let error = MultiSigWalletDescriptionV0::generate_from_dpks(
-                inputs,
+                inputs.clone(),
                 MultisigType::new(1, 1)?,
                 Network::Bitcoin,
                 script_type,
@@ -2175,6 +2189,27 @@ mod tests {
             .err()
             .context("Taproot multisig accepted")?;
             assert!(format!("{error:#}").contains(TAPROOT_MULTISIG_UNSUPPORTED));
+            for version in [
+                EncryptedWalletVersion::V0Standard,
+                EncryptedWalletVersion::V0CompactMainnet,
+            ] {
+                let error = crate::generate_encrypted_encoded_multisig_wallet(
+                    MultisigType::new(1, 1)?,
+                    inputs.clone(),
+                    &Secret::from(Box::new([1; KEY_SIZE])),
+                    Secret::from(Box::new([2; KEY_SIZE])),
+                    [3; SALT_SIZE],
+                    [4; NONCE_SIZE],
+                    [5; NONCE_SIZE],
+                    crate::get_padder(&mut rand::rng(), &crate::PaddingParams::default())?,
+                    script_type,
+                    Network::Bitcoin,
+                    version,
+                    &secp,
+                )
+                .expect_err("Taproot multisig file accepted");
+                assert!(format!("{error:#}").contains(TAPROOT_MULTISIG_UNSUPPORTED));
+            }
         }
         Ok(())
     }

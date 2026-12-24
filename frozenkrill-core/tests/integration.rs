@@ -5,7 +5,8 @@ use bip39::Language;
 use bitcoin::Network;
 use frozenkrill_core::{
     MultisigInputs, PaddingParams, generate_encrypted_encoded_multisig_wallet,
-    generate_encrypted_encoded_singlesig_wallet, get_padder,
+    generate_encrypted_encoded_singlesig_wallet,
+    generate_encrypted_encoded_singlesig_wallet_compact, get_padder,
     key_derivation::{KeyDerivationDifficulty, default_derive_key},
     parse_keyfiles_paths,
     random_generation_utils::{get_random_key, get_random_nonce, get_random_salt, get_secp},
@@ -110,6 +111,10 @@ fn taproot_wallet_versions_round_trip() -> anyhow::Result<()> {
         // These would come back as SegWit wallets, with other addresses
         (Network::Bitcoin, V0CompactMainnet, false),
         (Network::Testnet, V0CompactTestnet, false),
+        // And these on another network
+        (Network::Testnet, V0CompactMainnetTaproot, false),
+        (Network::Bitcoin, V0CompactTestnetTaproot, false),
+        (Network::Signet, V0CompactTestnetTaproot, false),
     ] {
         let encoded = generate_encrypted_encoded_singlesig_wallet(
             &key,
@@ -134,6 +139,18 @@ fn taproot_wallet_versions_round_trip() -> anyhow::Result<()> {
         assert_eq!(wallet.network, network);
         SinglesigJsonWalletDescriptionV0::validate_same(&read, &wallet, &secp)??;
     }
+    // The compact encoder can't write a standard wallet
+    let error = generate_encrypted_encoded_singlesig_wallet_compact(
+        &key,
+        Secret::from(Box::new(get_random_key(&mut rng)?)),
+        mnemonic,
+        get_random_salt(&mut rng)?,
+        get_random_nonce(&mut rng)?,
+        get_random_nonce(&mut rng)?,
+        V0Standard,
+    )
+    .expect_err("standard version accepted");
+    assert!(error.to_string().contains("isn't a compact version"));
     Ok(())
 }
 

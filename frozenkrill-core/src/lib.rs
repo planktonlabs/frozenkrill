@@ -126,7 +126,7 @@ pub fn generate_encrypted_encoded_singlesig_wallet(
     encrypted_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    encrypted_version.ensure_script_type(script_type)?;
+    encrypted_version.ensure_matches(network, script_type)?;
     match encrypted_version.compact_params() {
         None => generate_encrypted_encoded_singlesig_wallet_standard(
             key,
@@ -224,6 +224,10 @@ pub fn generate_encrypted_encoded_singlesig_wallet_compact(
     header_nonce: [u8; NONCE_SIZE],
     header_version: EncryptedWalletVersion,
 ) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        header_version.compact_params().is_some(),
+        "{header_version:?} isn't a compact version, so the wallet couldn't be read back"
+    );
     let wallet_description =
         SingleSigCompactWalletDescriptionV0::new(mnemonic).context("failure generating wallet")?;
     let ciphertext = default_encrypt(&header_key, &header_nonce, &wallet_description.serialize())
@@ -313,7 +317,11 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
     script_type.ensure_multisig_supported()?;
-    encrypted_wallet_version.ensure_script_type(script_type)?;
+    encrypted_wallet_version.ensure_matches(network, script_type)?;
+    // The compact format drops the signers, so nothing after this would notice a wrong one
+    for signer in &inputs.signers {
+        signer.ensure_multisig_signer()?;
+    }
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {
             debug!("Creating standard wallet");
