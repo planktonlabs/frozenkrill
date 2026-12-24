@@ -15,6 +15,8 @@ The generated **encrypted wallet file** is `mywallet`. This file should be **bac
 
 The `mywallet_pub.json` will be the file containing the receiving addresses, public keys and other information. I can be generated again if needed with the command `frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg export-public-info`.
 
+Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. A Taproot wallet can't be a multisig signer yet, and earlier versions of frozenkrill can't open it.
+
 Let's take a look at it:
 ```shell
 $ head -n 21 mywallet_pub.json 
@@ -57,6 +59,8 @@ Before you confirm, frozenkrill shows every output and the fee. Only outputs who
 
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
+
+The exception is a PSBT whose inputs all spend Taproot outputs, which can give just the spent outputs (`witness_utxo`). A Taproot signature covers the amounts of all inputs, so a lie about any of them makes the signature invalid. Any full previous transaction included is still checked, and a PSBT that mixes Taproot with other inputs needs all of them.
 
 Frozenkrill reads PSBT versions 0 and 2 in binary or base64 and saves a binary file in the same PSBT version. Electrum includes full previous transactions for segwit v0 inputs when available. Sparrow's file export keeps them when present, though some hardware wallet profiles and QR exports omit them. Bitcoin Core's wallet can add previous transactions it knows. Since Core 26, `utxoupdatepsbt` can fetch them from the mempool or, with `-txindex`, the blockchain.
 
