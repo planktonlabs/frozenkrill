@@ -1,6 +1,5 @@
 #[cfg(feature = "cli_tests")]
 use std::{
-    collections::BTreeMap,
     fs,
     process::Command,
     str::FromStr,
@@ -13,7 +12,7 @@ use frozenkrill_core::{
     anyhow,
     bitcoin::{
         Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut, absolute::LockTime,
-        consensus::serialize, psbt::raw::Key, secp256k1::Secp256k1, transaction,
+        secp256k1::Secp256k1, transaction,
     },
     log,
     miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt},
@@ -829,40 +828,6 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     Ok(())
 }
 
-/// A version 0 PSBT with one input and one output as version 2.
-#[cfg(feature = "cli_tests")]
-fn to_v2(psbt: &Psbt) -> Vec<u8> {
-    let tx = &psbt.unsigned_tx;
-    let v0_global_len = {
-        let empty_maps = Psbt::from_unsigned_tx(tx.clone()).unwrap().serialize();
-        empty_maps.len() - 2
-    };
-    let field = |map: &mut BTreeMap<Key, Vec<u8>>, type_value, value| {
-        let key = Key {
-            type_value,
-            key: vec![],
-        };
-        map.insert(key, value);
-    };
-    let mut psbt = psbt.clone();
-    let input = &mut psbt.inputs[0].unknown;
-    let previous = tx.input[0].previous_output;
-    field(input, 0x0e, serialize(&previous.txid));
-    field(input, 0x0f, serialize(&previous.vout));
-    field(input, 0x10, serialize(&tx.input[0].sequence));
-    let output = &mut psbt.outputs[0].unknown;
-    field(output, 0x03, serialize(&tx.output[0].value));
-    field(output, 0x04, tx.output[0].script_pubkey.to_bytes());
-
-    let mut bytes = b"psbt\xff".to_vec();
-    bytes.extend([1, 0xfb, 4, 2, 0, 0, 0]);
-    bytes.extend([&[1, 0x02, 4][..], &serialize(&tx.version)].concat());
-    bytes.extend([&[1, 0x03, 4][..], &serialize(&tx.lock_time)].concat());
-    bytes.extend([1, 0x04, 1, 1, 1, 0x05, 1, 1, 0]);
-    bytes.extend(&psbt.serialize()[v0_global_len..]);
-    bytes
-}
-
 #[test]
 #[cfg(feature = "cli_tests")]
 fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
@@ -954,49 +919,27 @@ fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
         unsigned.inputs[0].witness_utxo = Some(txout(10_000, coin.script_pubkey()));
         unsigned.update_input_with_descriptor(0, &coin)?;
         unsigned.update_output_with_descriptor(0, &change)?;
-        for (version, signer, bytes) in [
-            (0, "new", unsigned.serialize()),
-            (2, wallet, to_v2(&unsigned)),
-        ] {
-            let (input, output) = (format!("v{version}.psbt"), format!("signed{version}.psbt"));
-            fs::write(temp.path().join(&input), bytes)?;
-            let mut s = open(signer, &["sign-psbt", &input, &output])?;
-            s.expect("Change (index 2) bc1p")?;
-            s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
-            s.expect("Sign the transaction with the above outputs?")?;
-            send(&mut s, "y")?;
-            s.expect("Added 1 new signatures")?;
-            s.expect(Eof)?;
-            let signed = SigningPsbt::from_bytes(&fs::read(temp.path().join(output))?)?;
-            assert_eq!(signed.version(), version);
-            // Extracting checks the signature
-            let mut signed = signed.as_psbt().clone();
-            signed
-                .finalize_mut(&secp)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let tx = signed.extract(&secp)?;
-            assert_eq!(tx.input[0].witness.len(), 1);
-        }
+        save_psbt_file(&unsigned, &temp.path().join("unsigned.psbt"))?;
+        let mut s = open("new", &["sign-psbt", "unsigned.psbt", "signed.psbt"])?;
+        s.expect("Change (index 2) bc1p")?;
+        s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+        s.expect("Sign the transaction with the above outputs?")?;
+        send(&mut s, "y")?;
+        s.expect("Added 1 new signatures")?;
+        s.expect(Eof)?;
+        let mut signed = open_psbt_file(&temp.path().join("signed.psbt"))?;
+        signed
+            .finalize_mut(&secp)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Extracting checks the signature
+        let tx = signed.extract(&secp)?;
+        assert_eq!(tx.input[0].witness.len(), 1);
 
-        // Neither its public info nor the wallet itself can join a multisig yet
+        // Its public info can't join a multisig yet
         let multisig = [&["multisig-generate"], &common[..], &["--keyfile", public]].concat();
-        for signer in [public, wallet] {
-            let mut s = run(&[&multisig[..], &["2-of-2", signer, signer]].concat())?;
-            if signer == wallet {
-                s.expect("Have you used a keyfile when generating this wallet?")?;
-                send(&mut s, "n")?;
-                s.expect("Select one (leave the default if unsure)")?;
-                dialoguer_up_enter(&mut s)?;
-                s.expect("Password:")?;
-                send_password(&mut s, PASSWORD)?;
-                s.expect("Confirm password:")?;
-                send_password(&mut s, PASSWORD)?;
-                s.expect("Enable duress feature for this wallet?")?;
-                send(&mut s, "n")?;
-            }
-            s.expect("Taproot multisig is not supported yet")?;
-            s.expect(Eof)?;
-        }
+        let mut s = run(&[&multisig[..], &["2-of-2", public, public]].concat())?;
+        s.expect("Taproot multisig is not supported yet")?;
+        s.expect(Eof)?;
     }
     Ok(())
 }

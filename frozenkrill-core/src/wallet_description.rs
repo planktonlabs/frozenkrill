@@ -1736,7 +1736,7 @@ pub enum EncryptedWalletVersion {
 impl EncryptedWalletVersion {
     /// The network and script type that a compact version stands for. The standard version stores
     /// both inside the wallet instead.
-    pub fn compact_params(self) -> Option<(Network, ScriptType)> {
+    pub(crate) fn compact_params(self) -> Option<(Network, ScriptType)> {
         match self {
             Self::V0Standard => None,
             Self::V0CompactMainnet => Some((Network::Bitcoin, ScriptType::SegwitNative)),
