@@ -145,8 +145,10 @@ and a third checks which sighash values pass. Each of 25 deliberate faults in th
 pure module made a harness fail, as did four later ones in the all-Taproot
 rule. The round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
 
-`record_flags` covers an update without signatures; the review suite checks
-those that Rust stores.
+`record_flags` covers an update without signatures. The harness, and only it,
+replaces the function that reads an input's Taproot signature with a stub that
+finds none (`-Z stubbing`), because the solver otherwise needs over 16 GiB. The
+stored signatures are checked by the review suite, not by Kani.
 
 Kani leaves caller hashing, lookups and error formatting unchecked. The
 harnesses use a small array in place of `BTreeMap` and `HashMap`. The fuzzer
