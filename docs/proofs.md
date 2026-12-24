@@ -94,8 +94,9 @@ case with its verdict. Shrunk cases go in
 check, builds the proofs and fuzzes for five minutes on each pull request and
 daily.
 
-On one machine the fuzzer checks about 8,000 cases a second; 2,487,234 cases
-in 300 seconds found no disagreement, and the wallet signed 137,326 of them.
+On one machine under load the fuzzer checks about 6,000 cases a second;
+1,669,578 cases in 300 seconds found no disagreement, and the wallet signed
+100,166 of them.
 Before Taproot signing was added, each of 24 deliberate faults was found within
 1,100 cases: removing any one of the 15 checks of the guard and
 signing rule, and nine changed rules (ANYONECANPAY masked, the nested witness
@@ -107,6 +108,11 @@ The review suite also catches 15 later faults: seven in the checks of Taproot
 inputs and one in the spent outputs given to the signer, which the fuzzer finds
 too, five more in the Taproot signer, one in the v2 write-back and one in change
 detection.
+
+The tests catch 20 faults in Taproot multisig: seven in the checks and key order
+of descriptors, two in the script type of signers, four in the checks of a
+script before signing, four in the choice and use of its key, two in the v2
+write-back and one in the signature count of the command line.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with SegWit multisig wallets, wrong Taproot key data
