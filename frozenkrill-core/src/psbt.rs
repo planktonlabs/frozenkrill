@@ -177,12 +177,17 @@ pub fn validate_for_signing(psbt: &Psbt) -> anyhow::Result<()> {
 }
 
 /// Returns the fee after checking the transaction has outputs and the input scripts match
-/// commitments in the full previous transactions.
+/// commitments in the outputs they spend.
 ///
 /// A segwit v0 signature commits to the amount of its own input, but not to the amounts of the
 /// others. Whoever writes the PSBT can lie about them to show a small fee, and combine the
 /// signatures of two such sessions into a transaction with a huge one. So every input, ours or
 /// not, must include its full previous transaction, whose txid the signature does commit to.
+///
+/// The exception is a transaction whose inputs all spend Taproot outputs: `witness_utxo` is
+/// enough there, because a Taproot signature commits to the amounts and scripts of all inputs
+/// (BIP 341) and is invalid if any of them was a lie. That holds only for the sighash types that
+/// `ensure_sighash_all` accepts. A previous transaction supplied anyway is still checked.
 pub fn verified_fee(psbt: &Psbt) -> anyhow::Result<Amount> {
     check_fee(psbt, false)
 }
@@ -210,10 +215,13 @@ fn check_fee(psbt: &Psbt, signing: bool) -> anyhow::Result<Amount> {
 /// What an input map says about the output it spends, with transaction IDs and script
 /// commitments computed for the policy.
 fn spend(input: &Input, outpoint: OutPoint) -> policy::Spend<Txid, Cow<'_, Script>> {
-    fn coin(output: &TxOut) -> policy::Coin<Cow<'_, Script>> {
-        policy::Coin {
-            sats: output.value.to_sat(),
-            script: Cow::Borrowed(output.script_pubkey.as_script()),
+    fn spent(output: &TxOut) -> policy::Spent<Cow<'_, Script>> {
+        policy::Spent {
+            coin: policy::Coin {
+                sats: output.value.to_sat(),
+                script: Cow::Borrowed(output.script_pubkey.as_script()),
+            },
+            taproot: output.script_pubkey.is_p2tr(),
         }
     }
     let previous = input.non_witness_utxo.as_ref().map(|tx| policy::Previous {
@@ -222,16 +230,13 @@ fn spend(input: &Input, outpoint: OutPoint) -> policy::Spend<Txid, Cow<'_, Scrip
         spent: usize::try_from(outpoint.vout)
             .ok()
             .and_then(|vout| tx.output.get(vout))
-            .map(|output| policy::Spent {
-                coin: coin(output),
-                taproot: output.script_pubkey.is_p2tr(),
-            }),
+            .map(spent),
     });
     policy::Spend {
         txid: outpoint.txid,
         sighash: input.sighash_type.map(PsbtSighashType::to_u32),
         previous,
-        witness: input.witness_utxo.as_ref().map(coin),
+        witness: input.witness_utxo.as_ref().map(spent),
         redeem: input
             .redeem_script
             .as_ref()

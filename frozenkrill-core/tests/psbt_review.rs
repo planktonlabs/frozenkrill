@@ -85,6 +85,10 @@ fn foreign_script(tag: u8) -> ScriptBuf {
     ))
 }
 
+fn foreign_taproot() -> ScriptBuf {
+    ScriptBuf::from_bytes([[0x51, 0x20].as_slice(), &[7; 32]].concat())
+}
+
 /// Two of the wallet's coins, 1 BTC each, sending 0.9 BTC: the true fee is 1.1 BTC.
 fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> anyhow::Result<Psbt> {
     let descriptor = wallet.receiving_singlesig_output_descriptor()?;
@@ -345,8 +349,7 @@ fn test_accepts_sighash_default_only_on_taproot_inputs() -> anyhow::Result<()> {
     let mut psbt = honest;
     let input = &mut psbt.inputs[1];
     let previous = input.non_witness_utxo.as_mut().unwrap();
-    previous.output[0].script_pubkey =
-        ScriptBuf::from_bytes([[0x51, 0x20].as_slice(), &[7; 32]].concat());
+    previous.output[0].script_pubkey = foreign_taproot();
     psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
     input.witness_utxo = Some(previous.output[0].clone());
     input.sighash_type = default;

@@ -12,7 +12,7 @@ pub(crate) struct Coin<S> {
     pub script: S,
 }
 
-/// The output an input spends, according to the full previous transaction.
+/// The output an input spends, according to the full previous transaction or to the witness UTXO.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Spent<S> {
     pub coin: Coin<S>,
@@ -43,7 +43,7 @@ pub(crate) struct Spend<T, S> {
     pub txid: T,
     pub sighash: Option<u32>,
     pub previous: Option<Previous<T, S>>,
-    pub witness: Option<Coin<S>>,
+    pub witness: Option<Spent<S>>,
     /// The redeem script and its P2SH script.
     pub redeem: Option<Committed<S>>,
     /// The P2WSH program of the witness script, and that program's P2SH script.
@@ -116,11 +116,16 @@ pub(crate) enum Refusal<T> {
     },
 }
 
-/// The output an input spends, checked against its full previous transaction.
-pub(crate) fn verified_spent<T: PartialEq + Copy, S: PartialEq>(
+/// The output an input spends, checked against its full previous transaction if supplied.
+/// Otherwise it is the Taproot output claimed by the witness UTXO, which nothing here verifies:
+/// `fee` accepts it only when every input spends Taproot.
+pub(crate) fn resolved_spent<T: PartialEq + Copy, S: PartialEq>(
     spend: &Spend<T, S>,
 ) -> Result<&Spent<S>, PreviousProblem<T>> {
-    let previous = spend.previous.as_ref().ok_or(PreviousProblem::Missing)?;
+    let Some(previous) = &spend.previous else {
+        let claimed = spend.witness.as_ref().filter(|claimed| claimed.taproot);
+        return claimed.ok_or(PreviousProblem::Missing);
+    };
     if previous.txid != spend.txid {
         return Err(PreviousProblem::WrongTxid(previous.txid));
     }
@@ -131,11 +136,15 @@ pub(crate) fn verified_spent<T: PartialEq + Copy, S: PartialEq>(
             outputs: previous.outputs,
         })?;
     match &spend.witness {
-        Some(claimed) if claimed.sats != spent.coin.sats => Err(PreviousProblem::WitnessAmount {
-            claimed: claimed.sats,
-            actual: spent.coin.sats,
-        }),
-        Some(claimed) if claimed.script != spent.coin.script => Err(PreviousProblem::WitnessScript),
+        Some(Spent { coin: claimed, .. }) if claimed.sats != spent.coin.sats => {
+            Err(PreviousProblem::WitnessAmount {
+                claimed: claimed.sats,
+                actual: spent.coin.sats,
+            })
+        }
+        Some(Spent { coin: claimed, .. }) if claimed.script != spent.coin.script => {
+            Err(PreviousProblem::WitnessScript)
+        }
         _ => Ok(spent),
     }
 }
@@ -167,6 +176,10 @@ pub(crate) fn scripts_match<T, S: PartialEq>(
 /// an input, spends a distinct output and agrees with the full previous transaction, and that
 /// the amounts fit in 64 bits. When `signing`, DEFAULT is refused on non-Taproot inputs.
 ///
+/// A Taproot signature commits to the amount and script of every spent output, so a lie in a
+/// witness UTXO makes it invalid. A SegWit v0 signature commits only to its own input's amount.
+/// The full previous transactions can therefore be left out only if all inputs spend Taproot.
+///
 /// `spend` prepares a transaction input and its map once the counts and outpoint are checked.
 /// `earlier_spender(index)` returns the first earlier spend with the same outpoint.
 pub(crate) fn fee<T: PartialEq + Copy, S: PartialEq>(
@@ -184,13 +197,25 @@ pub(crate) fn fee<T: PartialEq + Copy, S: PartialEq>(
         return Err(Refusal::MapCount);
     }
     let mut spent_total = 0u64;
+    let mut all_taproot = true;
+    let mut first_unverified = None;
     for index in 0..tx_inputs {
         if let Some(earlier) = earlier_spender(index) {
             return Err(Refusal::Duplicate { index, earlier });
         }
         let spend = spend(index);
         let spent =
-            verified_spent(&spend).map_err(|problem| Refusal::Previous { index, problem })?;
+            resolved_spent(&spend).map_err(|problem| Refusal::Previous { index, problem })?;
+        all_taproot &= spent.taproot;
+        if spend.previous.is_none() {
+            first_unverified = first_unverified.or(Some(index));
+        }
+        if let Some(index) = first_unverified
+            && !all_taproot
+        {
+            let problem = PreviousProblem::Missing;
+            return Err(Refusal::Previous { index, problem });
+        }
         scripts_match(&spend, &spent.coin.script, index)?;
         if signing && spend.sighash == Some(SIGHASH_DEFAULT) && !spent.taproot {
             return Err(Refusal::DefaultNotTaproot { index });

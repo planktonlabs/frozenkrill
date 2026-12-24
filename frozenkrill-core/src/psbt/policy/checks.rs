@@ -228,6 +228,13 @@ fn any_coin() -> Coin<u8> {
     }
 }
 
+fn any_spent() -> Spent<u8> {
+    Spent {
+        coin: any_coin(),
+        taproot: kani::any(),
+    }
+}
+
 fn any_committed() -> Option<Committed<u8>> {
     kani::any::<bool>().then(|| Committed {
         script: kani::any(),
@@ -243,30 +250,34 @@ fn any_spend(txid: u8) -> Spend<u8, u8> {
         previous: kani::any::<bool>().then(|| Previous {
             txid: kani::any(),
             outputs: kani::any(),
-            spent: kani::any::<bool>().then(|| Spent {
-                coin: any_coin(),
-                taproot: kani::any(),
-            }),
+            spent: kani::any::<bool>().then(any_spent),
         }),
-        witness: kani::any::<bool>().then(any_coin),
+        witness: kani::any::<bool>().then(any_spent),
         redeem: any_committed(),
         witness_program: any_committed(),
     }
 }
 
+/// The Lean model's `lookup`: the full previous transaction's output, or without that
+/// transaction the witness UTXO.
+fn lookup(spend: &Spend<u8, u8>) -> Option<Spent<u8>> {
+    match spend.previous {
+        Some(previous) => previous.spent,
+        None => spend.witness,
+    }
+}
+
 /// The checks of one spend, written as in the Lean model's `valid`.
 fn valid(spend: &Spend<u8, u8>) -> Option<u64> {
-    let previous = spend.previous?;
-    let spent = previous.spent?;
-    let o = spent.coin;
-    let witness_agrees = spend.witness.is_none_or(|w| w == o);
+    let o = lookup(spend)?.coin;
+    let txid_agrees = spend.previous.is_none_or(|p| p.txid == spend.txid);
+    let witness_agrees = spend.witness.is_none_or(|w| w.coin == o);
     let redeem_agrees = spend.redeem.is_none_or(|r| o.script == r.commitment);
     let program_agrees = spend.witness_program.is_none_or(|w| match spend.redeem {
         Some(r) => r.script == w.script,
         None => o.script == w.script || o.script == w.commitment,
     });
-    (previous.txid == spend.txid && witness_agrees && redeem_agrees && program_agrees)
-        .then_some(o.sats)
+    (txid_agrees && witness_agrees && redeem_agrees && program_agrees).then_some(o.sats)
 }
 
 struct Request {
@@ -324,18 +335,24 @@ impl Request {
             .map(|&sats| u128::from(sats))
             .sum();
         let fits = spent <= u128::from(u64::MAX) && sent <= u128::from(u64::MAX);
-        (self.output_count > 0 && self.tx_inputs == self.maps && fits && sent <= spent)
-            .then(|| (spent - sent) as u64)
+        let counts = self.output_count > 0 && self.tx_inputs == self.maps;
+        (counts && self.proven() && fits && sent <= spent).then(|| (spent - sent) as u64)
+    }
+
+    /// The Lean model's `proven`: every input has its full previous transaction, or every input
+    /// spends Taproot.
+    fn proven(&self) -> bool {
+        let spends = &self.spends[..self.paired()];
+        spends.iter().all(|spend| spend.previous.is_some())
+            || spends
+                .iter()
+                .all(|spend| lookup(spend).is_some_and(|spent| spent.taproot))
     }
 
     /// Whether every spend that requests DEFAULT spends a Taproot output.
     fn default_on_taproot(&self) -> bool {
         self.spends[..self.paired()].iter().all(|spend| {
-            spend.sighash != Some(0)
-                || spend
-                    .previous
-                    .and_then(|previous| previous.spent)
-                    .is_some_and(|spent| spent.taproot)
+            spend.sighash != Some(0) || lookup(spend).is_some_and(|spent| spent.taproot)
         })
     }
 }
@@ -358,6 +375,30 @@ fn signing_refuses_default_off_taproot() {
     let review = request.fee(false).ok();
     let signing = request.fee(true).ok();
     assert_eq!(signing, review.filter(|_| request.default_on_taproot()));
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn missing_previous_needs_all_taproot() {
+    // Whatever else a request holds, once it is accepted, one input that isn't Taproot means that
+    // every input was checked against its full previous transaction. Stated without the model.
+    let request = Request::any();
+    if request.fee(kani::any()).is_ok() {
+        let spends = &request.spends[..request.tx_inputs];
+        let verified = |spend: &Spend<u8, u8>| {
+            spend
+                .previous
+                .is_some_and(|previous| previous.txid == spend.txid && previous.spent.is_some())
+        };
+        let taproot = |spend: &Spend<u8, u8>| match spend.previous {
+            Some(previous) => previous.spent.is_some_and(|spent| spent.taproot),
+            None => spend.witness.is_some_and(|claimed| claimed.taproot),
+        };
+        assert!(spends.iter().all(verified) || spends.iter().all(taproot));
+        // The exception is reachable, and so is a mix with every previous transaction.
+        kani::cover!(!spends.iter().all(verified) && spends.len() == INPUTS);
+        kani::cover!(spends.iter().any(taproot) && !spends.iter().all(taproot));
+    }
 }
 
 #[kani::proof]

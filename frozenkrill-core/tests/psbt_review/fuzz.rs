@@ -336,7 +336,8 @@ fn locktimes(rng: &mut Rng, input: &mut InputMap) {
 }
 
 /// The request for one seed: 1 to 8 inputs spending outputs of up to 8 previous
-/// transactions, 0 to 8 outputs, then up to three mutations.
+/// transactions, 0 to 8 outputs, then up to three mutations. In one of five requests almost
+/// every input spends Taproot and half of them leave out the previous transaction.
 fn generate(seed: u64) -> Case {
     let mut rng = Rng(seed);
     let mut case = Case {
@@ -354,8 +355,13 @@ fn generate(seed: u64) -> Case {
         flags: rng.chance(70).then(|| rng.below(256) as u8),
     };
     let mut spent = 0u128;
+    let mostly_taproot = rng.chance(20);
     for _ in 0..1 + rng.below(8) {
-        let (script, redeem, witness_script) = shape(&mut rng);
+        let (script, redeem, witness_script) = if mostly_taproot && rng.chance(95) {
+            (taproot(rng.below(8)), None, None)
+        } else {
+            shape(&mut rng)
+        };
         let coin = Coin {
             sats: amount(&mut rng),
             script,
@@ -379,9 +385,10 @@ fn generate(seed: u64) -> Case {
             vout: case.txs[tx].outputs.len() as u32,
         });
         case.txs[tx].outputs.push(coin);
+        let previous = (!mostly_taproot || rng.chance(50)).then_some(tx as u64);
         let mut input = InputMap {
-            previous: Some(tx as u64),
-            witness: rng.chance(80).then_some(coin),
+            previous,
+            witness: (previous.is_none() || rng.chance(80)).then_some(coin),
             redeem,
             witness_script,
             sighash: sighash(&mut rng),
@@ -831,6 +838,7 @@ struct Counts {
     refused_only_for_signing: u64,
     v2_refused: u64,
     signed: u64,
+    witness_only: u64,
 }
 
 #[test]
@@ -871,6 +879,9 @@ fn oracle_fuzz() -> anyhow::Result<()> {
             u64::from(verdict.review.is_some() && verdict.signing.is_none());
         counts.v2_refused += u64::from(verdict.lock.is_none());
         counts.signed += u64::from(signed);
+        counts.witness_only += u64::from(
+            verdict.signing.is_some() && case.inputs.iter().any(|i| i.previous.is_none()),
+        );
     }
     println!("{counts:?} in {:.1} s", start.elapsed().as_secs_f64());
     if counts.cases >= 10_000 {
@@ -880,6 +891,10 @@ fn oracle_fuzz() -> anyhow::Result<()> {
             ("refused only for signing", counts.refused_only_for_signing),
             ("version 2 refused", counts.v2_refused),
             ("signed", counts.signed),
+            (
+                "accepted without a previous transaction",
+                counts.witness_only,
+            ),
         ] {
             assert!(n * 100 >= counts.cases, "only {n} cases {name}");
         }
