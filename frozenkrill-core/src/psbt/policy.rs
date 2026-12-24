@@ -53,7 +53,8 @@ pub(crate) struct Spend<T, S> {
 pub(crate) const SIGHASH_DEFAULT: u32 = 0x00;
 pub(crate) const SIGHASH_ALL: u32 = 0x01;
 
-/// DEFAULT and ALL commit to every input and output; an absent type means ALL.
+/// DEFAULT and ALL commit to every input and output. An absent type means ALL for an ECDSA
+/// signature and DEFAULT for a Taproot one.
 pub(crate) fn commits_all(sighash: Option<u32>) -> bool {
     matches!(sighash, None | Some(SIGHASH_DEFAULT | SIGHASH_ALL))
 }

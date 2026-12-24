@@ -157,8 +157,9 @@ pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Pat
 ///
 /// With SIGHASH_NONE, SIGHASH_SINGLE or ANYONECANPAY the signature leaves some outputs or
 /// inputs uncommitted, so whoever holds the signed PSBT can change them after the user
-/// approved the outputs shown on screen. Taproot's default commits to the whole transaction
+/// approved the outputs shown on screen. Taproot's SIGHASH_DEFAULT commits to the whole transaction
 /// just like SIGHASH_ALL; `validate_for_signing` checks that its input spends a Taproot output.
+/// An absent type is accepted: it means SIGHASH_ALL for ECDSA and SIGHASH_DEFAULT for Taproot.
 pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     let sighashes = psbt
         .inputs
@@ -167,7 +168,7 @@ pub fn ensure_sighash_all(psbt: &Psbt) -> anyhow::Result<()> {
     if let Some((index, sighash_type)) = policy::uncommitted_sighash(sighashes) {
         let sighash_type = PsbtSighashType::from_u32(sighash_type);
         anyhow::bail!(
-            "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL is supported because other types allow the transaction to be changed after it is signed"
+            "Input {index} requests sighash type {sighash_type}, refusing to sign: only SIGHASH_ALL, and SIGHASH_DEFAULT on Taproot inputs, are supported because other types allow the transaction to be changed after it is signed"
         );
     }
     Ok(())
@@ -739,7 +740,7 @@ mod tests {
         let mut rng = rand::rng();
         let secp = get_secp(&mut rng);
         let mut p = Psbt::deserialize(&hex::decode(TEST_PSBT_HEX)?)?;
-        // An absent sighash type means SIGHASH_ALL
+        // An absent sighash type means SIGHASH_ALL for ECDSA
         p.inputs[0].sighash_type = None;
         let xpriv = test_xpriv()?;
         assert_eq!(sign_psbt(&mut p, &[&[&xpriv]], &secp)?.added, 1);

@@ -67,14 +67,14 @@ absent, DEFAULT, ALL, NONE, SINGLE, ANYONECANPAY and arbitrary sighash values;
 amounts at zero and near the signed and unsigned 64-bit limits; required height
 and time locktimes, valid or not; fallback locktimes and modifiable flags. A
 long-running
-`frozenkrill_oracle fuzz` returns the fees for review and signing (or a refusal),
-the v2 locktime and the flags after signing. Rust checks review with
-`verified_fee`. It checks signing acceptance with
-`validate_for_signing`, which returns unit, and compares the accepted fee using
-`verified_fee`. Both checks run in memory and after decoding v0 and accepted v2
-requests. The test wallet then signs the decoded requests, or the in-memory
-request when the input/map counts differ. It owns SegWit and Taproot coins. The
-test checks the signature count and the v2 flags.
+`frozenkrill_oracle fuzz` returns the fees for review and signing (or a
+refusal), the v2 locktime and the flags after signing. Rust checks review with
+`verified_fee`. It checks signing acceptance with `validate_for_signing`, which
+returns unit, and compares the accepted fee using `verified_fee`. Both checks
+run in memory and after decoding v0 and accepted v2 requests. The test wallet
+then signs the decoded requests, or the in-memory request when the input/map
+counts differ. It owns SegWit and Taproot coins. The test checks the signature
+count and the v2 flags.
 
 ```sh
 (cd proofs && lake build)
@@ -132,7 +132,7 @@ for IDs and scripts, like the Lean model. Each verified within 16 GiB, at most
 | `read_item_frames` | every input of up to 8 bytes | 4 s |
 | `read_map_round_trips` | every input of up to 8 bytes (two pairs) | 411 s |
 | `read_map_reads_encoded_pairs` | 2 pairs, keys of 1 to 3 bytes, values of 0 or 1 | 86 s |
-| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts | 151 s |
+| `fee_matches_the_model` | 4 inputs, 4 outputs, all amounts and sighash values | 182 s |
 | `signing_refuses_default_off_taproot` | 4 inputs, 4 outputs, all amounts | 156 s |
 | `missing_previous_needs_all_taproot` | 4 inputs, 4 outputs, all amounts | 78 s |
 | `sighash_types_that_commit` | 4 input maps, all values | 2 s |
@@ -143,10 +143,11 @@ encoded-pair check also asserts that valid pairs are accepted. Both use the
 CompactSize decoder for key classification, which has its own encoding check.
 The fee harness runs the sighash check and then the fee check, like
 `verified_fee`, and compares the result against a Rust transcription of the
-Lean guard using 128-bit arithmetic. Another states the all-Taproot rule without that model,
-and a third checks which sighash values pass. Each of 25 deliberate faults in the
-pure module made a harness fail, as did four later ones in the all-Taproot
-rule. The round-trip harness hit the 16 GiB memory cap at a 10-byte bound.
+Lean guard using 128-bit arithmetic. Another states the all-Taproot rule
+without that model, and a third checks which sighash values pass. Each of 25
+deliberate faults in the pure module made a harness fail, as did four later
+ones in the all-Taproot rule. The round-trip harness hit the 16 GiB memory cap
+at a 10-byte bound.
 
 `record_flags` covers an update without signatures. The harness, and only it,
 replaces the function that reads an input's Taproot signature with a stub that

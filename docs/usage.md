@@ -15,7 +15,7 @@ The generated **encrypted wallet file** is `mywallet`. This file should be **bac
 
 The `mywallet_pub.json` will be the file containing the receiving addresses, public keys and other information. I can be generated again if needed with the command `frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg export-public-info`.
 
-Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. A Taproot wallet can't be a multisig signer yet, and earlier versions of frozenkrill can't open it.
+Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. A Taproot wallet, or a key pasted from a Taproot path (`86'` or `48'/x'/x'/3'`), can't be a multisig signer yet, and earlier versions of frozenkrill can't open it.
 
 Let's take a look at it:
 ```shell

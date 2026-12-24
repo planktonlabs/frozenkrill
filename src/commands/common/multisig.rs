@@ -404,7 +404,11 @@ fn ask_open_signers(
                 &difficulty,
                 ask_to_open_duress(theme, term)?,
                 None,
-            ) {
+            )
+            .and_then(|opened| {
+                opened.0.script_type.ensure_multisig_supported()?;
+                Ok(opened)
+            }) {
                 Ok(r) => break r,
                 Err(e) => {
                     eprintln!("{e:?}");
