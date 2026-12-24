@@ -526,14 +526,24 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
         assert_eq!(signed_inputs(&psbt), [true, false], "{name}");
     }
 
-    // A foreign output with our key data: the signature would be for a key that isn't in the output
-    let mut psbt = honest.clone();
-    let previous = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
-    previous.output[0].script_pubkey = foreign_taproot();
-    psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
-    psbt.inputs[1].witness_utxo = Some(previous.output[0].clone());
-    wallet.sign_psbt(&mut psbt, &secp)?;
-    assert_eq!(signed_inputs(&psbt), [true, false]);
+    // With our key data, a foreign output stays unsigned, but one that also commits to scripts is
+    // ours to spend by the key path.
+    let root = TapNodeHash::all_zeros();
+    let key = honest.inputs[1].tap_internal_key.unwrap();
+    let with_scripts = ScriptBuf::new_p2tr(&secp, key, Some(root));
+    for (script, merkle_root, ours) in [
+        (foreign_taproot(), None, false),
+        (with_scripts, Some(root), true),
+    ] {
+        let mut psbt = honest.clone();
+        let previous = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
+        previous.output[0].script_pubkey = script;
+        psbt.unsigned_tx.input[1].previous_output.txid = previous.compute_txid();
+        psbt.inputs[1].witness_utxo = Some(previous.output[0].clone());
+        psbt.inputs[1].tap_merkle_root = merkle_root;
+        wallet.sign_psbt(&mut psbt, &secp)?;
+        assert_eq!(signed_inputs(&psbt), [true, ours]);
+    }
     Ok(())
 }
 

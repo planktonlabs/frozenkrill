@@ -1401,8 +1401,8 @@ pub trait PsbtWallet {
     ///
     /// If the first [`CHANGE_SCAN_QUANTITY`] indexes yield no match, up to
     /// [`MAX_TOTAL_SIGS_MULTISIG`] distinct non-hardened indexes from the output's BIP32 and
-    /// Taproot key origins are tried, lowest first. Anyone can write a key origin, so it is never proof by itself. Without a
-    /// script match the output is `None`, even if it is real change.
+    /// Taproot key origins are tried, lowest first. Anyone can write a key origin, so it is never
+    /// proof by itself. Without a script match the output is `None`, even if it is real change.
     fn find_change_indexes(
         &self,
         psbt: &Psbt,
