@@ -3,7 +3,6 @@
 `frozenkrill` aims to be minimalist, so it's already mostly feature complete. The short term goals are:
 - Improve interoperability of multisig wallets
   - Specifically, read exported files containing the public keys and other parameters from main hardware and software wallets
-- Implement multisig with Taproot
 - Release a stable 1.0 version
 
 Nice to have features would be:
