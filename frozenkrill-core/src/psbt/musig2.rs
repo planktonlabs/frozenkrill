@@ -178,28 +178,28 @@ impl OwnedInput {
             )
     }
 
-    /// The sizes of the names of nonces and partial signatures for our key. Those of other keys are
-    /// left alone.
-    fn musig2_fields(&self, input: &Input) -> impl Iterator<Item = usize> {
+    /// The names of nonces and partial signatures for our key. Those of other keys are left alone.
+    fn musig2_fields<'a>(&self, input: &'a Input) -> impl Iterator<Item = &'a Key> + use<'a> {
         let output_key = self.key.output_key().serialize();
-        let fields = input.unknown.keys().filter(move |field| {
+        input.unknown.keys().filter(move |field| {
             matches!(field.type_value, PUBLIC_NONCE | PARTIAL_SIGNATURE)
                 && field.key.get(33..66) == Some(&output_key)
-        });
-        fields.map(|field| field.key.len())
+        })
     }
 
     /// Refuses nonces and signatures of our key for a script, since no script of the wallet uses it
     fn check_no_script_fields(&self, input: &Input) -> anyhow::Result<()> {
         ensure!(
-            self.musig2_fields(input).all(|size| size != 98),
+            self.musig2_fields(input).all(|field| field.key.len() != 98),
             "Input {} has a MuSig2 nonce or signature for a script, but the wallet uses MuSig2 only without scripts",
             self.index
         );
         Ok(())
     }
 
-    /// Refuses to start spending by one path what others already sign by the other
+    /// Refuses to start spending by one path what others already signed by the other. A nonce for
+    /// the key path signs nothing, and Bitcoin Core adds it together with its signature for the
+    /// script, so the script path leaves it alone.
     fn check_path(&self, input: &Input, path: SpendPath) -> anyhow::Result<()> {
         let index = self.index;
         match path {
@@ -211,9 +211,13 @@ impl OwnedInput {
                 self.check_no_script_fields(input)
             }
             SpendPath::Script => {
+                self.check_no_script_fields(input)?;
                 ensure!(
-                    input.tap_key_sig.is_none() && self.musig2_fields(input).next().is_none(),
-                    "Input {index} already has MuSig2 nonces or signatures for the key path. To use the script path, start again from the PSBT without them"
+                    input.tap_key_sig.is_none()
+                        && self
+                            .musig2_fields(input)
+                            .all(|field| field.type_value != PARTIAL_SIGNATURE),
+                    "Input {index} already has MuSig2 signatures for the key path. To use the script path, start again from the PSBT without them"
                 );
                 ensure!(
                     !input.tap_scripts.is_empty(),

@@ -1408,10 +1408,11 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
         input.unknown.insert(Key { type_value, key }, vec![2; size]);
     };
     const DESCRIBED: &str = "Input 1 has another Taproot internal key or scripts";
-    const BY_KEY: &str = "Input 1 already has MuSig2 nonces or signatures for the key path";
+    const BY_KEY: &str = "Input 1 already has MuSig2 signatures for the key path";
+    const MALFORMED: &str = "Input 1 has an invalid MuSig2 field";
     type Lie<'a> = Box<dyn Fn(&mut Input) + 'a>;
     // What each path says
-    let lies: [(&str, Option<&str>, Option<&str>, Lie); 17] = [
+    let lies: [(&str, Option<&str>, Option<&str>, Lie); 18] = [
         ("nothing changed", None, None, Box::new(|_| {})),
         (
             "only the script",
@@ -1512,8 +1513,14 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
         (
             "a nonce",
             None,
-            Some(BY_KEY),
+            None,
             Box::new(|i| add_field(i, 0x1b, 66, &[])),
+        ),
+        (
+            "a short nonce",
+            Some(MALFORMED),
+            Some(MALFORMED),
+            Box::new(|i| add_field(i, 0x1b, 65, &[])),
         ),
         (
             "a partial signature",
@@ -1524,13 +1531,13 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
         (
             "a nonce for a script",
             Some(FOR_A_SCRIPT),
-            Some(BY_KEY),
+            Some(FOR_A_SCRIPT),
             Box::new(|i| add_field(i, 0x1b, 66, &[7; 32])),
         ),
         (
             "a partial signature for a script",
             Some(FOR_A_SCRIPT),
-            Some(BY_KEY),
+            Some(FOR_A_SCRIPT),
             Box::new(|i| add_field(i, 0x1c, 32, &[7; 32])),
         ),
     ];
@@ -1555,6 +1562,28 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
                 assert_eq!(request.serialize() == before, says.is_some(), "{name}");
             }
         }
+    }
+
+    // If Bitcoin Core signs first, its signatures for the script come with nonces for the key path
+    let mut core_first = SigningPsbt::from_bytes(&honest.serialize())?;
+    let signer = |i| musig2_of((2, 3), &[i], &secp);
+    drop(core_first.start_musig2(&signer(0)?, &secp)?);
+    assert_eq!(core_first.sign_musig2_script(&signer(0)?, &secp)?, 2);
+    let core_first = core_first.as_psbt();
+    for (bytes, version) in [(core_first.serialize(), 0), (v2_for(core_first, 3)?, 2)] {
+        let mut request = SigningPsbt::from_bytes(&bytes)?;
+        assert_eq!(request.version(), version);
+        assert_eq!(request.sign_musig2_script(&signer(2)?, &secp)?, 2);
+        let saved = SigningPsbt::from_bytes(&request.serialize())?;
+        for (index, input) in saved.as_psbt().inputs.iter().enumerate() {
+            let before = &core_first.inputs[index];
+            assert_eq!(musig2_fields(saved.as_psbt(), index, 0x1b).len(), 1);
+            assert_eq!(input.unknown, before.unknown);
+            assert_eq!(input.tap_script_sigs.len(), 2);
+            let mut kept = before.tap_script_sigs.iter();
+            assert!(kept.all(|(key, sig)| input.tap_script_sigs.get(key) == Some(sig)));
+        }
+        assert!(verifies(saved.as_psbt().clone(), &secp));
     }
 
     // Bitcoin Core signs by the script together with its nonces, so the second round allows it
