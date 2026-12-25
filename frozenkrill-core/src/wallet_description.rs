@@ -679,7 +679,7 @@ impl SingleSigWalletDescriptionV0 {
         path: &[ChildNumber],
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<ErasedKeypair> {
-        let key = self.multisig_xpriv.expose_secret().0;
+        let key = &self.multisig_xpriv.expose_secret().0;
         let key = Zeroizing::new(WExtendedPrivKey(key.derive_priv(secp, &path)?));
         Ok(ErasedKeypair(key.0.to_keypair(secp)))
     }
