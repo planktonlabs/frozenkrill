@@ -440,7 +440,7 @@ fn ask_open_signers(
                 Ok(())
             } else {
                 Err(format!(
-                    "This wallet requires only {max} keys, you can't load more than that"
+                    "This wallet takes at most {max} signers, you can't load more than that"
                 ))
             }
         })

@@ -1367,6 +1367,8 @@ fn test_musig2_multisig_of_keys_without_origins() -> anyhow::Result<()> {
         ),
         (&["a"], &sign, "already exists"),
         (&[], &two_rounds, "No signer is loaded"),
+        // Whatever is left there
+        (&[], &sign, "No signer is loaded"),
         (&["a"], &same, "must have different file names"),
     ];
     std::thread::scope(|scope| {
@@ -1461,6 +1463,8 @@ fn test_hybrid_multisig_spends_by_either_path() -> anyhow::Result<()> {
     let mut answers = vec![
         ("Pick an option", "jjj\n"),
         ("Select", "jjjjjjjjjjj\n"),
+        ("How many signers", "4\n"),
+        ("This wallet takes at most 3 signers", ""),
         ("How many signers", "3\n"),
     ];
     let signer = |file| {

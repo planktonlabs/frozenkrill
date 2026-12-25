@@ -362,6 +362,8 @@ pub(crate) fn multisig_sign_non_interactive(
     };
     let wallet = open_multisig_wallet_non_interactive(theme, term, secp, ic, open_args)?;
     if let Some(spend_path) = choose_spend_path(&wallet, args.spend_path)? {
+        // Before the file of a first round that can't take place is asked for
+        ensure!(wallet.has_signers(), "No signer is loaded");
         let round1_path;
         let signing = if spend_path == SpendPath::Script {
             Musig2Signing::Script
