@@ -2,11 +2,11 @@
 
 The keyfile can be __any file__ that you are always able to retrieve on demand. For instance, it can be a publicly available picture, song or book.
 
-It can be your favorite bible verse or your favorite meme. If you are mathematically inclined, it may one or more of your favorite irrational numbers.
+It can be your favorite bible verse or your favorite meme. If you are mathematically inclined, it may be one or more of your favorite irrational numbers.
 
 It may also be a "personal" file, like your favorite photo of your favorite trip.
 
-You just need enough backups of this file. Public archives like https://archive.org or https://commons.wikimedia.org/ may be useful on this context.
+You just need enough backups of this file. Public archives like https://archive.org or https://commons.wikimedia.org/ may be useful in this context.
 
 It may also be something very different from the examples above. Creativity is important here.
 

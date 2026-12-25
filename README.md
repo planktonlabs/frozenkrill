@@ -8,14 +8,14 @@ Loved both by whales 🐋 and small fish 🐟
 # Features
 - Brute-force/dictionary attack protection through [argon2id](https://en.wikipedia.org/wiki/Argon2) (for the [key derivation algorithm](https://en.wikipedia.org/wiki/Key_derivation_function)) with a __paranoid__ tuning
   - Minimum 20 seconds/512MB of RAM to derive a key using a modern CPU on default `--difficulty normal`, up to 40 minutes/2GB RAM on `--difficulty veryhard`
-- Safe [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed generation with the option for the user to **input 12/24 words** (complete seed) or **11/23 words** (automatically generation of the last word/checksum)
+- Safe [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed generation with the option for the user to **input 12/24 words** (complete seed) or **11/23 words** (automatic generation of the last word/checksum)
 - Also implements the following wallet standards:
   -  [BIP-84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki) and [BIP-86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki) (Taproot) for singlesig
   -  [BIP-48](https://github.com/bitcoin/bips/blob/master/bip-0048.mediawiki) paths for multisig: its script type `2'` for SegWit, and `3'` for Taproot (a script, [MuSig2](./docs/usage.md#musig2-multisig) or both), which BIP-48 doesn't define
   -  [Output Descriptors](https://github.com/bitcoin/bitcoin/blob/master/doc/descriptors.md) for future-proof compatibility
 - Support for any number of [keyfiles](./docs/keyfiles.md), including large ones
 - Single, lightweight binary with reduced dependencies
-- Simple CLI-interface that makes easy to do safe operations and hard to make unsafe ones
+- Simple CLI-interface that makes it easy to do safe operations and hard to make unsafe ones
   - Including a password strength checker based on [Dropbox's one](https://github.com/dropbox/zxcvbn)
 - Encrypted files are small and look like random data, there are no headers or magic numbers, making it easier to hide them
 - Tries to be future-proof by using algorithms with multiple open-source implementations in many languages
@@ -30,17 +30,17 @@ A cold storage wallet is used to receive and store bitcoins without an internet 
 
 _-- Old Chinese curse_
 
-Being able to secure the keys of a wallet without losing it is the most challenging aspect of Bitcoin from an user's perspective. If it's too easy to retrieve the keys, then anyone can do it, therefore the funds will be stolen. If it's too hard, then even the owner may eventually be unable to do it, causing the funds to be lost.
+Being able to secure the keys of a wallet without losing it is the most challenging aspect of Bitcoin from a user's perspective. If it's too easy to retrieve the keys, then anyone can do it, therefore the funds will be stolen. If it's too hard, then even the owner may eventually be unable to do it, causing the funds to be lost.
 
 `frozenkrill` tries to improve the "retrievability" of bitcoin keys by creating an encrypted file that can be backed up to any digital medium securely.
 
 # How frozenkrill works?
 frozenkrill is a simple executable that:
 1) Generates a strongly encrypted file containing the standard [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seeds
-2) Generate the receiving addresses/xpub from these seeds (and other useful parameters like derivation paths)
+2) Generates the receiving addresses/xpub from these seeds (and other useful parameters like derivation paths)
 3) Signs supported PSBTs using the encrypted wallet
 
-If a [keyfile](./docs/keyfiles.md) and a strong password is used, coupled with the builtin brute force protections, it's possible to save the wallet file in relatively unsafe storage system (like cloud providers, email or with friends).
+If a [keyfile](./docs/keyfiles.md) and a strong password are used, coupled with the builtin brute force protections, it's possible to save the wallet file in relatively unsafe storage system (like cloud providers, email or with friends).
 
 It isn't about using `frozenkrill` _or_ a hardware wallet: the idea is to combine both, and ideally frozenkrill would run inside a hardware wallet. See [frozenkrill vs hardware wallets](./docs/hw.md), [what keyfiles are](./docs/keyfiles.md) and the [duress wallet (aka plausible deniability aka decoy wallet)](./docs/duress.md).
 
@@ -89,7 +89,7 @@ This will show the **seed phrase** and the private key (**xpriv**). Should be us
 ![show secrets](./docs/images/show_secrets_interactive.gif)
 
 # CLI examples
-More walkthroughs (batch generation, multisig, recovering the seed phrase, duress wallets) are in [docs/usage.md](./docs/usage.md).
+More walkthroughs (Taproot, multisig, MuSig2, batch generation, seed recovery, duress wallets) are in [docs/usage.md](./docs/usage.md).
 
 **⚠️ Multisig interoperability with other wallets is incomplete and requires further testing.**
 
@@ -119,8 +119,8 @@ All testing and feedback is welcome, see below for contact information.
 If contributing with code, please take into account the [roadmap](./docs/roadmap.md) if it's a new feature. If in doubt, open an issue before.
 
 The required `test` check covers formatting, Clippy, application unit tests, and all core tests on pull requests and in the merge queue.
-Full GNU and musl release builds and workspace tests, including the CLI tests, and both ARM suites run as non-required checks on pull
-requests and pushes to `master`.
+Full GNU and musl builds, CLI tests, ARM suites, and security audits run as non-required checks on PRs and pushes to `master`;
+oracle fuzzing runs on PRs and daily.
 
 If you want to make a donation, you can get a lightning invoice or bitcoin address at [https://ln.galtland.network/](https://ln.galtland.network/), you can also send to our lightning address `donations@galtland.network` using any [lnurl supporting wallet](https://github.com/lnurl/luds)
 

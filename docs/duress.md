@@ -18,7 +18,7 @@ But these are just conventions. In fact you can create many non duress wallets f
 
 Ideally there are multiple passwords creating multiple wallets each one with a fraction of the funds but in practice remembering too many uncorrelated good passwords is unfeasible.
 
-(there are also other practical difficulties here, for instance the aggressor may find out looking at the blockchain or tax returns how much money you controls and then proceed to extract everything, therefore techniques like coinjoin and avoiding kyc procedures may help, but this is out of scope of this document)
+(there are also other practical difficulties here, for instance the aggressor may find out looking at the blockchain or tax returns how much money you control and then proceed to extract everything, therefore techniques like coinjoin and avoiding kyc procedures may help, but this is out of scope of this document)
 
 But even with its flaws, we suggest the users to at least consider creating a decoy wallet if physical coercion is a real threat and they have good memory.
 
@@ -27,7 +27,7 @@ Also note that this concept isn't restricted to seed passwords, for instance a h
 ## Decoy wallets or multisigs?
 ![Why not both?](./images/whynotboth.gif)
 
-If one's is afraid of physical coercion, then the common wisdom is to just use multisig and geographically distribute the keys to slow down the attack and make it completely fail.
+If one is afraid of physical coercion, then the common wisdom is to just use multisig and geographically distribute the keys to slow down the attack and make it completely fail.
 
 This is good and recommended but it's not a guarantee that everyone will be able to perfectly distribute and secure everything, specially given `frozenkrill`'s assumptions and uses cases. This wallet has been built [for people that have limited access to secure and stable physical locations](./hw.md#when-physical-security-and-stability-isnt-a-given).
 

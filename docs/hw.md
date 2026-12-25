@@ -19,11 +19,11 @@ Consider the following:
 For these people and circumstances, a digital backup (complementing or replacing physical ones), may be safer than just physical ones, and this is where `frozenkrill` may be useful.
 
 But you may ask:
-> In this particular cases, why not just save the seed phrase digitally? It's protected by the seed password, right? RIGHT?
+> In these particular cases, why not just save the seed phrase digitally? It's protected by the seed password, right? RIGHT?
 
 ## Why the seed password isn't good enough
 
-There are basically two reasons that makes BIP-39 seed passwords unsecure:
+There are basically two reasons that make BIP-39 seed passwords insecure:
 
 1) Passwords in general are weak because humans are bad at generating entropy
 2) The cryptography of BIP-39 seed passwords hasn't been designed to secure against brute-force attacks
@@ -33,7 +33,7 @@ There are basically two reasons that makes BIP-39 seed passwords unsecure:
 1) _Strongly encouraging_ and facilitating the use of [keyfiles](./keyfiles.md) to provide additional entropy
 2) Correctly employing cryptography designed to resist against brute-force attacks
 
-So, with `frozenkrill` an encrypted wallet may be securely stored in a digital medium because it designed to survive attacks by malicious parties. It can be stored along other files in one or more storage providers, including free or cheap email and password managers accounts or really anywhere on internet.
+So, with `frozenkrill` an encrypted wallet may be securely stored in a digital medium because it is designed to survive attacks by malicious parties. It can be stored along other files in one or more storage providers, including free or cheap email and password managers accounts or really anywhere on internet.
 
 **But it can never be generated on a non-trusted computer, specially a non-trusted computer connected to internet**
 
@@ -52,6 +52,6 @@ For non tech-savvy or extremely paranoid people, yes, a computer is too risky co
 But for many tech-savvy users it's a reasonable choice supposing that:
 - Open-source software is safe enough
 - Hardware vendors like AMD/Intel (or even Apple) can be trusted
-- The user will spend time to reduce the surface attack and configure a clean system
+- The user will spend time to reduce the attack surface and configure a clean system
 
 For specific security considerations on how to safely use `frozenkrill`, see [this document](./security.md)
