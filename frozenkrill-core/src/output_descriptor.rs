@@ -351,8 +351,11 @@ mod tests {
             engine.input(text)?;
             Ok(format!("{text}#{}", engine.checksum()))
         };
+        // The first checksum is right for the text that miniscript reads
+        let twice = with_checksum(&format!("tr({h},multi_a(2,{a},{b},{c}))"))?;
+        let twice = twice.replace(UNSORTED, SORTED);
         for bad in [
-            with_checksum(&with_checksum(&format!("tr({h},{good})"))?)?,
+            with_checksum(&twice)?,
             format!("wsh({good})"),
             format!("tr({h},{{{good},multi_a(2,{a},{b})}})"),
             format!("tr({h},sortedmulti_a(4,{a},{b},{c}))"),
