@@ -31,7 +31,7 @@ Rust wallet and its release builds have no dependency on these tools.
 
 The proofs say nothing about MuSig2: the model has no nonces, partial signatures
 or second round. Its signing starts with the same guard, but the checks of the
-second round are only tested.
+second round, and which script of a hybrid is signed, are only tested.
 
 These are proofs about Lean definitions. Tests and the fuzzer below tie the
 guard, the signing rule and the v2 update to the Rust code; the change and
@@ -130,16 +130,24 @@ PSBT says about the keys or how it names its fields, four in the choice of the
 inputs to sign, four in the derivation of the keys, five in the v2 write-back, six
 in the use of nonces and the participants of a session (one doesn't compile), two in
 the signers of a single round, one in the sighash type of the signature and eleven
-in the command line. The official vectors of BIPs 327, 328, 373 and 390 are part of
-the tests, except six of BIP 327 that the library can't run: four with messages that
-aren't 32 bytes long, one with a used nonce and one with a signer that isn't a
-participant.
+in the command line.
+
+The k-of-n MuSig2 multisigs, which also have a script, have 35 more faults, and the
+tests catch them all: two leave the script out of the key, six are in the text of
+their descriptors, two in their codec, two in the comparison of k with the
+configuration of the wallet, four in the check of the scripts that a PSBT gives, five
+in keeping both ways to spend apart, seven in the signatures for the script and seven
+in the command line.
+
+The official vectors of BIPs 327, 328, 373 and 390 are part of the tests, except six of
+BIP 327 that the library can't run: four with messages that aren't 32 bytes long, one
+with a used nonce and one with a signer that isn't a participant.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with SegWit or MuSig2 multisig wallets, wrong Taproot
 key data or scripts, existing signatures, or global extended keys. The review
-suite tests the Taproot ones, both rounds of MuSig2, and that no kind of multisig
-signs the other coins of its signers.
+suite tests the Taproot ones, both rounds of MuSig2, the script of its hybrids, and
+that no kind of multisig signs the other coins of its signers.
 
 ## Bounded Rust checks
 
