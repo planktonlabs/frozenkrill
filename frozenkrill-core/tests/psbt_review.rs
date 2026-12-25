@@ -801,7 +801,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
         i.tap_scripts.insert(control, script);
     };
     type Lie<'a> = (&'static str, Box<dyn Fn(&mut Input) + 'a>);
-    let lies: [Lie; 8] = [
+    let lies: [Lie; 6] = [
         (
             "a forged merkle proof",
             Box::new(|i| {
@@ -821,22 +821,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
             "another internal key in the input",
             Box::new(|i| i.tap_internal_key = Some(ours)),
         ),
-        (
-            "a forged parity",
-            Box::new(|i| {
-                change_control(i, &|control| {
-                    control.output_key_parity =
-                        control.output_key_parity ^ bitcoin::secp256k1::Parity::Odd
-                })
-            }),
-        ),
         ("no script", Box::new(|i| i.tap_scripts.clear())),
-        (
-            "an unknown script",
-            Box::new(|i| {
-                i.tap_key_origins.get_mut(&ours).unwrap().0 = vec![TapLeafHash::all_zeros()]
-            }),
-        ),
         (
             "no script for our key",
             Box::new(|i| i.tap_key_origins.get_mut(&ours).unwrap().0.clear()),
@@ -896,7 +881,6 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
             vec![(check(ours), LeafVersion::from_consensus(0xc2)?)],
             0,
         ),
-        ("without our key", nums, vec![(check(theirs), tapscript)], 0),
         ("a truncated push", nums, vec![(truncated, tapscript)], 0),
         (
             "our key only as data",

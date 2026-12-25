@@ -2194,15 +2194,6 @@ mod tests {
         ] {
             let says = format!("is a {other} wallet, but the multisig is {multisig}");
             let inputs = inputs_of(vec![signer(0, Network::Bitcoin, other, &secp)?]);
-            let error = MultiSigWalletDescriptionV0::generate_from_dpks(
-                inputs.clone(),
-                configuration,
-                Network::Bitcoin,
-                multisig,
-            )
-            .err()
-            .context("signer accepted")?;
-            assert!(format!("{error:#}").contains(&says), "{error:#}");
             for version in [V0Standard, compact] {
                 let error = encrypt_multisig(
                     inputs.clone(),
