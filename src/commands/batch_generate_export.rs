@@ -89,6 +89,7 @@ pub(super) fn core_batch_generate_export(
     ic: impl InternetChecker,
     args: CoreBatchGenerateExportArgs,
 ) -> anyhow::Result<()> {
+    args.script_type.ensure_singlesig()?;
     if args.enable_duress_wallet && args.disable_public_info_export {
         bail!("--enable-duress-wallet is incompatible with --disable-public-info-export")
     }

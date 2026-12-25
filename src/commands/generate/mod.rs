@@ -280,6 +280,7 @@ pub(crate) fn multisig_generate(
     ic: impl InternetChecker,
     args: crate::MultisigGenerateArgs,
 ) -> anyhow::Result<()> {
+    args.configuration.ensure_fits(args.script_type)?;
     let output_file_path = match args.encrypted_wallet_output_file {
         Some(p) => p,
         None => generate_random_name("wallet_", "", rng)?,

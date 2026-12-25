@@ -269,6 +269,7 @@ pub fn ms_dpks_to_ddpk(
     let keys = descriptors.into_iter().sorted_by(Ord::cmp).collect();
     match script_type {
         ScriptType::Taproot => OutputDescriptor::taproot_multisig(required, keys),
+        ScriptType::TaprootMusig2 => OutputDescriptor::musig2_multisig(configuration, keys),
         ScriptType::SegwitNative => Ok(miniscript::Descriptor::new_wsh_sortedmulti(
             miniscript::Threshold::new(required, keys)?,
         )?
@@ -283,6 +284,7 @@ pub fn ms_ddpk_to_dpks(
 ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
     match script_type {
         ScriptType::Taproot => descriptors.taproot_multisig_keys(configuration),
+        ScriptType::TaprootMusig2 => descriptors.musig2_multisig_keys(configuration),
         ScriptType::SegwitNative => match descriptors {
             OutputDescriptor::Miniscript(Descriptor::Wsh(d)) => match d.as_inner() {
                 miniscript::descriptor::WshInner::SortedMulti(dpks) => {

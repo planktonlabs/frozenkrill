@@ -68,7 +68,7 @@ const REENCODE_USE_TESTNET_HELP: &str =
     "Verify the wallet is on testnet (reencoding always keeps the wallet's network)";
 const SCRIPT_TYPE_HELP: &str =
     "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...)";
-const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...) or 'taproot' (bc1p...). The signers must be wallets of the same script type";
+const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...), 'taproot' (bc1p..., spent with a script) or 'taproot-musig2' (bc1p..., spent with a single signature that all the signers make together, so only for 2-of-2, 3-of-3, etc). The signers must be wallets of the same script type, which is 'taproot' for 'taproot-musig2'";
 const ADDRESSES_QUANTITY_HELP: &str = "How many addresses to export on public info json";
 const DIFFICULTY_HELP: &str = {
     const EASY: KeyDerivationDifficulty = KeyDerivationDifficulty::Easy;
@@ -230,7 +230,16 @@ impl WalletFileType {
                 (Network::Testnet, ScriptType::Taproot) => {
                     Ok(EncryptedWalletVersion::V0CompactTestnetTaproot)
                 }
-                (other, ScriptType::SegwitNative | ScriptType::Taproot) => {
+                (Network::Bitcoin, ScriptType::TaprootMusig2) => {
+                    Ok(EncryptedWalletVersion::V0CompactMainnetTaprootMusig2)
+                }
+                (Network::Testnet, ScriptType::TaprootMusig2) => {
+                    Ok(EncryptedWalletVersion::V0CompactTestnetTaprootMusig2)
+                }
+                (
+                    other,
+                    ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2,
+                ) => {
                     bail!("Unsupported bitcoin network: {other:?}")
                 }
             },

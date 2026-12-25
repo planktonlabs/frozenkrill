@@ -369,6 +369,7 @@ mod tests {
                 OutputDescriptor::from_str(&match script_type {
                     ScriptType::SegwitNative => format!("wsh(sortedmulti{keys})"),
                     ScriptType::Taproot => format!("tr({NUMS},sortedmulti_a{keys})"),
+                    ScriptType::TaprootMusig2 => format!("tr(musig({a},{b})/{branch}/*)"),
                 })
             };
             MultiSigWalletDescriptionV0::generate_from_ddpks(
@@ -393,6 +394,18 @@ mod tests {
             assert!(!same(wallet(this, 1, [a, b], 2, Network::Testnet)?));
             assert!(!same(wallet(this, 1, [a, b], 1, Network::Signet)?));
         }
+        let musig = ScriptType::TaprootMusig2;
+        let original = wallet(musig, 2, [a, b], 1, Network::Testnet)?;
+        let same = |other| ensure_same_multisig(&original, &other, &secp).is_ok();
+        assert!(same(wallet(musig, 2, [b, a], 1, Network::Testnet)?));
+        assert!(!same(wallet(musig, 2, [a, b], 1, Network::Signet)?));
+        assert!(!same(wallet(
+            ScriptType::Taproot,
+            2,
+            [a, b],
+            1,
+            Network::Testnet
+        )?));
         Ok(())
     }
 

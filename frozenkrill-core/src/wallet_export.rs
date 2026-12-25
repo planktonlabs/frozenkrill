@@ -183,7 +183,9 @@ impl SinglesigJsonWalletPublicExportV0 {
     fn multisig_xpub(&self) -> anyhow::Result<Xpub> {
         match self.script_type()? {
             ScriptType::SegwitNative => slip132_decode_pub(&self.multisig_xpub),
-            ScriptType::Taproot => Ok(Xpub::from_str(&self.multisig_xpub)?),
+            ScriptType::Taproot | ScriptType::TaprootMusig2 => {
+                Ok(Xpub::from_str(&self.multisig_xpub)?)
+            }
         }
     }
 
@@ -200,20 +202,20 @@ impl SinglesigJsonWalletPublicExportV0 {
         child: ChildNumber,
     ) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => Ok(DescriptorPublicKey::XPub(
-                miniscript::descriptor::DescriptorXKey {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => Ok(
+                DescriptorPublicKey::XPub(miniscript::descriptor::DescriptorXKey {
                     origin: Some((self.master_fingerprint()?, self.multisig_derivation_path()?)),
                     xkey: self.multisig_xpub()?,
                     derivation_path: vec![child].into(),
                     wildcard: miniscript::descriptor::Wildcard::Unhardened,
-                },
-            )),
+                }),
+            ),
         }
     }
 
     pub fn receiving_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 0 })
             }
         }
@@ -221,7 +223,7 @@ impl SinglesigJsonWalletPublicExportV0 {
 
     pub fn change_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 1 })
             }
         }

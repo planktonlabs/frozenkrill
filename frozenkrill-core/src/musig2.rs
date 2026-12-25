@@ -41,7 +41,7 @@ fn aggregate(keys: &[PublicKey]) -> musig::KeyAggCache {
 }
 
 /// The untweaked aggregate of the participants of a wallet
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateKey {
     participants: Vec<PublicKey>,
     cache: musig::KeyAggCache,
