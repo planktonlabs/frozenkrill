@@ -42,7 +42,8 @@ An opened multisig signs an input only if it derives the script of the spent out
 Before signing with a Taproot script, frozenkrill also checks that:
 - it's a BIP 342 script (leaf version `0xc0`) with the hash that the PSBT asks to sign,
 - its control block leads to the output being spent, and has the input's internal key if the PSBT gives one,
-- it contains the signer's public key.
+- it can be decoded and pushes the signer's 32-byte public key,
+- it doesn't have `OP_CODESEPARATOR`, which changes what a signature must cover.
 
 ## About padding
 

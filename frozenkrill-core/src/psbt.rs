@@ -7,6 +7,7 @@ use bitcoin::{
     bip32::{DerivationPath, Xpriv},
     ecdsa,
     key::{TapTweak, XOnlyPublicKey},
+    opcodes::all::OP_CODESEPARATOR,
     psbt::{
         IndexOutOfBoundsError, Input, OutputType, PsbtSighashType, SignError, SigningAlgorithm,
     },
@@ -411,8 +412,31 @@ fn taproot_output_key(script: &Script) -> Option<XOnlyPublicKey> {
     XOnlyPublicKey::from_slice(key).ok()
 }
 
+/// Checks that a script pushes exactly the 32 bytes of our key, which is how `sortedmulti_a` and
+/// other scripts that need its signature name it.
+///
+/// Refuses a script with an instruction that can't be decoded, which no signature could satisfy, and
+/// one with `OP_CODESEPARATOR`. A signature commits to the position of the last one executed (BIP
+/// 342), but ours are made for scripts without any, so it could verify here and fail on the network.
+fn check_script(script: &Script, public_key: &XOnlyPublicKey) -> Result<(), &'static str> {
+    let key = public_key.serialize();
+    let pushes_our_key = script
+        .instructions()
+        .try_fold(false, |found, instruction| match instruction {
+            Err(_) => Err("it has an invalid instruction"),
+            Ok(Instruction::Op(OP_CODESEPARATOR)) => Err("it has OP_CODESEPARATOR"),
+            Ok(Instruction::PushBytes(bytes)) => Ok(found || bytes.as_bytes() == key),
+            Ok(Instruction::Op(_)) => Ok(found),
+        })?;
+    if pushes_our_key {
+        Ok(())
+    } else {
+        Err("it doesn't push our key")
+    }
+}
+
 /// Checks that the input spends an output that commits to the script with this hash, and that the
-/// script uses our key. Otherwise the PSBT could ask for a signature that means something else.
+/// script pushes our key. Otherwise the PSBT could ask for a signature that means something else.
 fn check_leaf<C>(
     input: &Input,
     leaf_hash: TapLeafHash,
@@ -432,15 +456,6 @@ where
         {
             continue;
         }
-        // No script of ours has an invalid instruction, which no signature could satisfy
-        let pushes_our_key = script
-            .instructions()
-            .collect::<Result<Vec<_>, _>>()
-            .is_ok_and(|script| {
-                script.iter().any(|instruction| {
-                    matches!(instruction, Instruction::PushBytes(bytes) if bytes.as_bytes() == public_key.serialize())
-                })
-            });
         problem = if input
             .tap_internal_key
             .is_some_and(|key| key != control_block.internal_key)
@@ -448,10 +463,11 @@ where
             "its control block has another internal key than the input"
         } else if !control_block.verify_taproot_commitment(secp, output_key, script) {
             "its control block doesn't match the output it spends"
-        } else if !pushes_our_key {
-            "it doesn't use our key"
         } else {
-            return Ok(());
+            match check_script(script, public_key) {
+                Ok(()) => return Ok(()),
+                Err(problem) => problem,
+            }
         };
     }
     anyhow::bail!(problem)

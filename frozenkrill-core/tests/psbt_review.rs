@@ -878,7 +878,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
     use bitcoin::{
         TapNodeHash, XOnlyPublicKey,
         hashes::Hash,
-        opcodes::all::OP_CHECKSIG,
+        opcodes::all::{OP_CHECKSIG, OP_CODESEPARATOR},
         taproot::{LeafVersion, TapLeafHash, TaprootBuilder},
     };
     let secp = get_secp(&mut rand::rng());
@@ -972,6 +972,13 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
     let two_checks =
         ScriptBuf::from_bytes([check(theirs).as_bytes(), check(ours).as_bytes()].concat());
     let truncated = ScriptBuf::from_bytes([check(ours).as_bytes(), &[32, 1]].concat());
+    let separated = |before: &[u8], after: &[u8]| {
+        ScriptBuf::from_bytes([before, &[OP_CODESEPARATOR.to_u8()], after].concat())
+    };
+    let separator_first = separated(&[], check(ours).as_bytes());
+    let separator_last = separated(check(ours).as_bytes(), &[]);
+    // As the data of a push it's no opcode
+    let separator_pushed = separated(&[1], &[&[0x75], check(ours).as_bytes()].concat());
     // Our key's bytes inside a longer push aren't a use of the key
     let hidden = [&[33, 32], &ours.serialize()[..], &[0xac]].concat();
     for (name, internal, leaves, expected) in [
@@ -989,6 +996,24 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
             0,
         ),
         ("a truncated push", nums, vec![(truncated, tapscript)], 0),
+        (
+            "OP_CODESEPARATOR before the check",
+            nums,
+            vec![(separator_first, tapscript)],
+            0,
+        ),
+        (
+            "OP_CODESEPARATOR after the check",
+            nums,
+            vec![(separator_last, tapscript)],
+            0,
+        ),
+        (
+            "the byte of OP_CODESEPARATOR as data",
+            nums,
+            vec![(separator_pushed, tapscript)],
+            1,
+        ),
         (
             "our key only as data",
             nums,
