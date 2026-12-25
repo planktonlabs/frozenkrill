@@ -1435,7 +1435,14 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
             "one more script",
             Some(DESCRIBED),
             Some(DESCRIBED),
-            Box::new(add_script),
+            Box::new(|i| {
+                let mut control = i.tap_scripts.keys().next().unwrap().clone();
+                let branch = vec![TapNodeHash::assume_hidden([1; 32])];
+                control.merkle_branch = branch.try_into().unwrap();
+                i.tap_scripts
+                    .insert(control, (ScriptBuf::new(), LeafVersion::TapScript));
+                assert_eq!(i.tap_scripts.len(), 2);
+            }),
         ),
         (
             "the script of another address",
