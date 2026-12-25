@@ -1325,6 +1325,39 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
 
 #[test]
 #[cfg(feature = "cli_tests")]
+fn test_musig2_multisig_of_keys_without_origins() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    generate_taproot_signers(dir, &["a", "b"])?;
+    for name in ["a", "b"] {
+        let info = fs::read_to_string(dir.join(format!("{name}.json")))?;
+        let info: serde_json::Value = serde_json::from_str(&info)?;
+        let key = format!("{}/<0;1>/*", info["multisig_xpub"].as_str().unwrap());
+        create_file(key.as_bytes(), &dir.join(format!("{name}.txt")))?;
+    }
+    let output = ["--encrypted-wallet-output-file", "multisig"];
+    let json = ["--json-output-file", "multisig.json"];
+    let options = ["--keyfile", "a.json", "--script-type", "taproot-musig2"];
+    let keys = ["2-of-2", "a.txt", "b.txt"];
+    let args = [&options[..], &output, &json, &keys].concat();
+    run_taproot(dir, "multisig-generate", &args)?.expect(Eof)?;
+    let info = fs::read_to_string(dir.join("multisig.json"))?;
+    save_psbt_file(
+        &spend_to_change(&serde_json::from_str(&info)?)?,
+        &dir.join("unsigned.psbt"),
+    )?;
+
+    let sign = ["sign-psbt", "unsigned.psbt", "signed.psbt"];
+    let mut s = open_taproot_multisig(dir, "multisig", &["a", "b"], &sign)?;
+    confirm_spend_to_change(&mut s)?;
+    s.expect("Signed 1 inputs, and 1 of them")?;
+    s.expect(Eof)?;
+    assert_eq!(witness_size(&dir.join("signed.psbt"), 0)?, 1);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
 fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<()> {
     const KEYS: [&str; 3] = [
         "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8",

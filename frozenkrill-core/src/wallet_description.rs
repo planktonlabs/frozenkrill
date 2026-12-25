@@ -1029,6 +1029,19 @@ fn cosigner_accounts(
     Ok(accounts)
 }
 
+/// Whether a key of a MuSig2 descriptor is the one of a loaded signer. The descriptor may leave out
+/// the origin, which isn't needed to sign with MuSig2. If it has one, it must be the signer's.
+fn is_musig2_key_of(key: &DescriptorPublicKey, signer: &DescriptorPublicKey) -> bool {
+    match (key, signer) {
+        (DescriptorPublicKey::XPub(key), DescriptorPublicKey::XPub(signer)) => {
+            (key.xkey, &key.derivation_path, key.wildcard)
+                == (signer.xkey, &signer.derivation_path, signer.wildcard)
+                && (key.origin.is_none() || key.origin == signer.origin)
+        }
+        _ => false,
+    }
+}
+
 pub struct MultiSigWalletDescriptionV0 {
     pub inputs: MultisigInputs,
     pub receiving_descriptor: OutputDescriptor,
@@ -1286,8 +1299,12 @@ impl MultiSigWalletDescriptionV0 {
                     signer.change_multisig_public_descriptor(),
                 ),
             ] {
+                let found = match script_type {
+                    ScriptType::TaprootMusig2 => keys.iter().any(|k| is_musig2_key_of(k, &key)),
+                    ScriptType::SegwitNative | ScriptType::Taproot => keys.contains(&key),
+                };
                 ensure!(
-                    keys.contains(&key),
+                    found,
                     "Wrong signer added: descriptor public key {key} not found on the {branch} list {}",
                     keys.iter().join(", ")
                 );

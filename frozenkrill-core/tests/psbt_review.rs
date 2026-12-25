@@ -1,5 +1,5 @@
 //! What a wallet may claim about a PSBT somebody else wrote: its fee and its change outputs.
-use std::{str::FromStr, sync::Arc};
+use std::{collections::HashSet, str::FromStr, sync::Arc};
 
 use bitcoin::{
     Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt,
@@ -1218,6 +1218,82 @@ fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
     let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
     let error = request.sign(&twice, &secp).unwrap_err().to_string();
     assert!(error.contains("Only 1 of the 2 signers"), "{error}");
+    Ok(())
+}
+
+/// Keys given as text may lack an origin. The signers are still found by the key itself.
+#[test]
+fn musig2_signers_match_keys_without_an_origin() -> anyhow::Result<()> {
+    type Edit = fn(usize, String) -> String;
+    let secp = get_secp(&mut rand::rng());
+    let signers = SEEDS
+        .iter()
+        .map(|seed| wallet_of(seed, ScriptType::TaprootMusig2, &secp))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let configuration = MultisigType::new(2, 2)?;
+    // The multisig of the first two signers from edited keys, opened again with some signers
+    let open = |edit: Edit, loaded: &[usize]| {
+        let keys = |key: fn(&SingleSigWalletDescriptionV0) -> DescriptorPublicKey| {
+            let keys = signers[..2].iter().enumerate();
+            keys.map(|(i, s)| DescriptorPublicKey::from_str(&edit(i, key(s).to_string())))
+                .collect::<Result<HashSet<_>, _>>()
+        };
+        let inputs = MultisigInputs {
+            receiving_descriptors: keys(|s| s.receiving_multisig_public_descriptor())?,
+            change_descriptors: keys(|s| s.change_multisig_public_descriptor())?,
+            signers: vec![],
+        };
+        let (network, script_type) = (Network::Testnet, ScriptType::TaprootMusig2);
+        let created = MultiSigWalletDescriptionV0::generate_from_dpks(
+            inputs,
+            configuration,
+            network,
+            script_type,
+        )?;
+        MultiSigWalletDescriptionV0::generate_from_ddpks(
+            loaded.iter().map(|i| signers[*i].clone()).collect(),
+            OutputDescriptor::from_str(&created.receiving_descriptor.to_string())?,
+            OutputDescriptor::from_str(&created.change_descriptor.to_string())?,
+            configuration,
+            network,
+            script_type,
+        )
+    };
+    let all_bare: Edit = |_, key| key.split_once(']').unwrap().1.into();
+    let one_bare: Edit = |i, key| {
+        key[if i == 0 {
+            key.find(']').unwrap() + 1
+        } else {
+            0
+        }..]
+            .into()
+    };
+    let unsigned = musig2_spend(2, &secp)?.serialize();
+    for (edit, origins) in [(all_bare, 0), (one_bare, 1)] {
+        let all = open(edit, &[0, 1])?;
+        let text = all.receiving_descriptor.to_string();
+        assert_eq!(text.matches('[').count(), origins, "{text}");
+        let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
+        assert_eq!(psbt.sign(&all, &secp)?, 2);
+        assert!(verifies(psbt.as_psbt().clone(), &secp));
+
+        let (first, second) = (open(edit, &[0])?, open(edit, &[1])?);
+        let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
+        let of_first = psbt.start_musig2(&first, &secp)?;
+        let of_second = psbt.start_musig2(&second, &secp)?;
+        assert_eq!(signed(of_first.finish(&mut psbt, &secp)?), (2, 0));
+        assert_eq!(signed(of_second.finish(&mut psbt, &secp)?), (2, 2));
+        assert!(verifies(psbt.as_psbt().clone(), &secp));
+    }
+    let same: Edit = |_, key| key;
+    let other_fingerprint: Edit = |_, key| format!("[00000001{}", &key[9..]);
+    let other_account: Edit = |_, key| key.replacen("/0'/3']", "/1'/3']", 1);
+    open(same, &[0, 1])?;
+    for (edit, loaded) in [(all_bare, 2), (other_fingerprint, 0), (other_account, 0)] {
+        open(edit, &[])?;
+        let error = open(edit, &[loaded]).err().unwrap().to_string();
+        assert!(error.contains("Wrong signer added"), "{error}");
+    }
     Ok(())
 }
 
