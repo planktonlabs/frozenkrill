@@ -123,14 +123,15 @@ file is written, four in the choice of the inputs to sign, six in the checks of 
 script before signing, four in the choice and use of its key, two in the v2
 write-back and one in the signature count of the command line.
 
-They also catch 60 faults in MuSig2 multisigs: 17 in the keys, signers and text
-of its descriptors, one in the checks of the first round and eleven in those of the
-second, seven in what a PSBT says about the keys or how it names its fields, four in
-the choice of the inputs to sign, four in the derivation of the keys, five in the
-v2 write-back, four in the use of nonces (one doesn't compile), two in the signers
-of a single round, one in the sighash type of the signature and four in the
-command line. The official vectors of BIPs 327, 328, 373 and 390 are part of the
-tests, except six of BIP 327 that the library can't run: four with messages that
+They also catch 82 faults in MuSig2 multisigs: 20 in the keys, signers and text of
+its descriptors, two in the refusal to write singlesig wallets as MuSig2 ones, three
+in the checks of the first round and 13 in those of the second, eleven in what a
+PSBT says about the keys or how it names its fields, four in the choice of the
+inputs to sign, four in the derivation of the keys, five in the v2 write-back, six
+in the use of nonces and the participants of a session (one doesn't compile), two in
+the signers of a single round, one in the sighash type of the signature and eleven
+in the command line. The official vectors of BIPs 327, 328, 373 and 390 are part of
+the tests, except six of BIP 327 that the library can't run: four with messages that
 aren't 32 bytes long, one with a used nonce and one with a signer that isn't a
 participant.
 

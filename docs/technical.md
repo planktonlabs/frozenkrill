@@ -45,18 +45,20 @@ An n-of-n MuSig2 multisig has the descriptors `tr(musig(...)/0/*)` for receiving
 
 Only this form is accepted: no scripts, no other steps after `musig(...)`, no steps or raw keys inside it, and as many required signatures as keys. The binary descriptor codec writes it with the tag 6.
 
-All the operations with private keys and nonces are those of [libsecp256k1](https://github.com/bitcoin-core/secp256k1), in a newer version than the one for the other signatures. [musig2.rs](../frozenkrill-core/src/musig2.rs) wraps them, so that signing takes the secret nonce away from the caller. The type of a secret nonce can't be copied, printed or serialized. Its memory is erased when it's used or dropped. The operating system can still copy the memory of a program to the disk, by swapping or hibernating, so [disable that](./security.md).
+All the operations with private keys and nonces are those of [libsecp256k1](https://github.com/bitcoin-core/secp256k1), in a newer version than the one for the other signatures. [musig2.rs](../frozenkrill-core/src/musig2.rs) wraps them, so that signing takes the secret nonce away from the caller. The type of a secret nonce can't be copied, printed or serialized. Erasing it is best effort: the program keeps it in a single allocation that is erased when it's dropped, also if the ceremony is abandoned, but the library takes and returns nonces by value, and copies that those calls or the compiler leave on the stack can't be guaranteed to be erased. A program that is killed erases nothing. The operating system can still copy the memory of a program to the disk, by swapping or hibernating, so [disable that](./security.md).
 
 [psbt/musig2.rs](../frozenkrill-core/src/psbt/musig2.rs) makes the two rounds with the fields of [BIP 373](https://github.com/bitcoin/bips/blob/master/bip-0373.mediawiki), in PSBT versions 0 and 2:
 - The first round makes a new nonce for each input and loaded signer, from the generators of the program and of the operating system, the private key, the aggregate key and the message to sign. It adds the public nonces to the PSBT.
-- The second round starts only if the transaction, the spent outputs, the sighash types and its own public nonces are the same, byte by byte, and all the signers have a nonce in every input of the wallet. It verifies the partial signatures of the others and its own. With all of them it makes the final signature, which it also verifies.
+- The second round needs the same transaction, spent outputs, sighash types and own public nonces as the first. An absent sighash type and an explicit `SIGHASH_DEFAULT` compare equal. In both rounds, the participants (field `0x1a`) and the internal key (`tap_internal_key`) of the wallet's inputs are checked against the wallet whenever the PSBT has them. If any of this is different, or a `0x1a` is malformed, the ceremony ends, the nonces are erased and a new one has to start.
+- It also needs a public nonce (`0x1b`) of every signer in every input of the wallet. If one of another signer is missing or malformed, or a partial signature (`0x1c`) of another signer is malformed or invalid, or one of them is for a script, nothing is signed and the ceremony stays open for another file.
+- Then it makes its own partial signatures and verifies them. If those of all the others are there, it also makes the final signature and verifies it.
 - In a PSBT version 2, the flags that allow changes to the transaction are cleared by the signatures, not by the nonces.
 
 ## Signing with a multisig
 
 An opened multisig signs an input only if it derives the script of the spent output itself, on its receiving or change branch. A signer's seed also controls its own accounts and its keys in other multisigs, and the PSBT says which key paths to use, so without this check a PSBT could get a signature for those coins. The PSBT's key origins only suggest which address indexes to try, and the first 100 of each branch are compared if none of them matches.
 
-The participants, the internal key and the script tree that a PSBT gives for a coin of a MuSig2 multisig must be those of the wallet, otherwise nothing is signed.
+The participants, the internal key and the script tree that a PSBT gives for a coin of a MuSig2 multisig must be those of the wallet, otherwise nothing is signed. Nonces and partial signatures of the coin's key for a script are refused too, since it has none.
 
 Before signing with a Taproot script, frozenkrill also checks that:
 - it's a BIP 342 script (leaf version `0xc0`) with the hash that the PSBT asks to sign,
