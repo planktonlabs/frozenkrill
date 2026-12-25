@@ -1,4 +1,7 @@
-use bitcoin::secp256k1::{Message, SecretKey};
+use bitcoin::{
+    secp256k1::{Message, SecretKey},
+    taproot::TaprootBuilder,
+};
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 
@@ -313,19 +316,30 @@ fn signers(n: u8) -> (AggregateKey, Vec<Keypair>) {
     (key, keys)
 }
 
-fn first_address(key: &AggregateKey) -> SpendKey {
+fn first_address(key: &AggregateKey, merkle_root: Option<TapNodeHash>) -> SpendKey {
     let path = [ChildNumber::from(0), ChildNumber::from(7)];
-    key.spend_key(&path, &Secp256k1::new()).unwrap()
+    key.spend_key(&path, merkle_root, &Secp256k1::new())
+        .unwrap()
 }
 
 #[test]
 fn all_the_participants_sign_for_a_derived_output() {
     let secp = Secp256k1::new();
-    for n in [2, 3, 5] {
+    for (n, script) in [(2, None), (3, None), (5, None), (2, Some(1)), (3, Some(2))] {
         let (aggregate, keys) = signers(n);
-        let key = first_address(&aggregate);
-        let expected = ScriptBuf::new_p2tr(&secp, key.internal_key(), None);
-        assert_eq!(key.script_pubkey(), expected);
+        let script = script.map(|byte| ScriptBuf::from_bytes(vec![0x50 + byte]));
+        let internal = first_address(&aggregate, None).internal_key();
+        // The output of rust-bitcoin for the same scripts
+        let tree = match &script {
+            None => TaprootBuilder::new(),
+            Some(script) => TaprootBuilder::new().add_leaf(0, script.clone()).unwrap(),
+        };
+        let tree = tree.finalize(&secp, internal).unwrap();
+        let key = first_address(&aggregate, tree.merkle_root());
+        assert_eq!(key.internal_key(), internal);
+        assert_eq!(key.merkle_root().is_some(), script.is_some());
+        let expected = tree.output_key();
+        assert_eq!(key.script_pubkey(), ScriptBuf::new_p2tr_tweaked(expected));
         let secrets: Vec<_> = keys
             .iter()
             .map(|k| key.generate_nonce(k, [9; 32]).unwrap())
@@ -339,8 +353,14 @@ fn all_the_participants_sign_for_a_derived_output() {
             .collect();
         let signature = session.aggregate(&signatures, &secp).unwrap();
         let output = key.output_key().x_only_public_key().0;
-        secp.verify_schnorr(&signature, &Message::from_digest([9; 32]), &output)
-            .unwrap();
+        let message = Message::from_digest([9; 32]);
+        secp.verify_schnorr(&signature, &message, &output).unwrap();
+        if script.is_some() {
+            // Without the script the same signers have another key
+            let other = first_address(&aggregate, None).output_key();
+            let other = other.x_only_public_key().0;
+            assert!(secp.verify_schnorr(&signature, &message, &other).is_err());
+        }
 
         // Another participant's signature isn't mistaken for this one's
         let first = signatures[&keys[0].public_key()];
@@ -356,10 +376,11 @@ fn all_the_participants_sign_for_a_derived_output() {
 #[test]
 fn a_nonce_only_signs_what_it_was_generated_for() {
     let (aggregate, keys) = signers(2);
-    let key = first_address(&aggregate);
+    let key = first_address(&aggregate, None);
     let other_key = aggregate
-        .spend_key(&[ChildNumber::from(1)], &Secp256k1::new())
+        .spend_key(&[ChildNumber::from(1)], None, &Secp256k1::new())
         .unwrap();
+    let with_script = first_address(&aggregate, Some(TapNodeHash::assume_hidden([1; 32])));
     let nonce = |signer: usize| key.generate_nonce(&keys[signer], [9; 32]).unwrap();
     let nonces = |a: &SecretNonce, b: &SecretNonce| {
         BTreeMap::from([(a.signer(), a.public()), (b.signer(), b.public())])
@@ -372,7 +393,14 @@ fn a_nonce_only_signs_what_it_was_generated_for() {
     let (a, b) = (nonce(0), nonce(1));
     let all = nonces(&a, &b);
     refused(&key.session(all.clone(), [8; 32]).unwrap(), a, &keys[0]);
-    refused(&other_key.session(all, [9; 32]).unwrap(), b, &keys[1]);
+    refused(
+        &other_key.session(all.clone(), [9; 32]).unwrap(),
+        b,
+        &keys[1],
+    );
+    let (a, b) = (nonce(0), nonce(1));
+    let all = nonces(&a, &b);
+    refused(&with_script.session(all, [9; 32]).unwrap(), a, &keys[0]);
     let (a, b) = (nonce(0), nonce(1));
     let session = key.session(nonces(&a, &b), [9; 32]).unwrap();
     refused(&session, a, &keys[1]);
@@ -387,7 +415,7 @@ fn a_nonce_only_signs_what_it_was_generated_for() {
 fn nonces_that_cancel_out_are_harmless() {
     let secp = Secp256k1::new();
     let (aggregate, keys) = signers(2);
-    let key = first_address(&aggregate);
+    let key = first_address(&aggregate, None);
     let nonce = key.generate_nonce(&keys[0], [9; 32]).unwrap();
     let mut negated = nonce.public().serialize();
     negated[0] ^= 1;
@@ -410,7 +438,7 @@ fn nonces_that_cancel_out_are_harmless() {
 #[test]
 fn every_nonce_is_new_and_only_for_participants() {
     let (aggregate, keys) = signers(2);
-    let key = first_address(&aggregate);
+    let key = first_address(&aggregate, None);
     let nonces: Vec<_> = (0..2)
         .map(|_| key.generate_nonce(&keys[0], [9; 32]).unwrap())
         .collect();
@@ -434,7 +462,7 @@ fn every_nonce_is_new_and_only_for_participants() {
 fn repeated_participants_have_no_session() {
     let (_, keys) = signers(2);
     let [a, b] = [0, 1].map(|i| keys[i].public_key());
-    let key = first_address(&AggregateKey::new(vec![a, b, a]).unwrap());
+    let key = first_address(&AggregateKey::new(vec![a, b, a]).unwrap(), None);
     let nonces = keys.iter().map(|k| {
         let nonce = key.generate_nonce(k, [9; 32]).unwrap();
         (nonce.signer(), nonce.public())

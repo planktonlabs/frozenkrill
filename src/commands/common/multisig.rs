@@ -424,6 +424,11 @@ fn ask_open_signers(
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<SingleSigWalletDescriptionV0>> {
     eprintln!("A signer is a singlesig wallet that can sign a PSBT");
+    // With MuSig2 the signers above the required ones aren't useless: all of them sign by the key path
+    let max = match script_type {
+        ScriptType::TaprootMusig2 => configuration.total,
+        ScriptType::SegwitNative | ScriptType::Taproot => configuration.required,
+    };
     let n: u32 = dialoguer::Input::with_theme(theme)
         .with_prompt(
             "How many signers would you like to open? (only useful if going to sign a PSBT)",
@@ -431,12 +436,11 @@ fn ask_open_signers(
         .default(0)
         .allow_empty(false)
         .validate_with(|v: &u32| {
-            if *v <= configuration.required {
+            if *v <= max {
                 Ok(())
             } else {
                 Err(format!(
-                    "This wallet requires only {} keys, you can't load more than that",
-                    configuration.required
+                    "This wallet takes at most {max} signers, you can't load more than that"
                 ))
             }
         })

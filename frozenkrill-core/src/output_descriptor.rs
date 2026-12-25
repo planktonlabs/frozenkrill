@@ -3,10 +3,11 @@ use std::{collections::HashSet, fmt, str::FromStr};
 
 use anyhow::{Context, bail, ensure};
 use bitcoin::{
-    Address, Network, NetworkKind,
+    Address, Network, NetworkKind, ScriptBuf, TapNodeHash,
     bip32::ChildNumber,
     key::XOnlyPublicKey,
     secp256k1::{All, Secp256k1, Verification},
+    taproot::LeafVersion,
 };
 use miniscript::{
     DefiniteDescriptorKey, Descriptor, DescriptorPublicKey, Miniscript, Terminal, Threshold,
@@ -47,7 +48,7 @@ pub enum OutputDescriptor {
     Miniscript(Descriptor<DescriptorPublicKey>),
     /// `tr(K,...)` with `sortedmulti_a`.
     SortedTr(SortedTr),
-    /// `tr(musig(...)/branch/*)`.
+    /// `tr(musig(...)/branch/*)`, maybe with `sortedmulti_a`.
     MusigTr(MusigTr),
 }
 
@@ -55,10 +56,15 @@ pub enum OutputDescriptor {
 ///
 /// The keys are extended keys without a path of their own. They're aggregated first, and the
 /// aggregate is what derives the addresses (BIP 328).
+///
+/// The hybrid `tr(musig(K1,K2,...)/branch/*,sortedmulti_a(k,K1/branch/*,K2/branch/*,...))` can also
+/// be spent by its only script, with the signatures of `k` of the same keys, which are fewer than
+/// all.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MusigTr {
     keys: Vec<DescriptorPublicKey>,
     branch: u32,
+    fallback_required: Option<usize>,
     aggregate: AggregateKey,
 }
 
@@ -139,8 +145,20 @@ impl fmt::Debug for SortedTr {
 }
 
 impl MusigTr {
-    pub(crate) fn new(keys: Vec<DescriptorPublicKey>, branch: u32) -> anyhow::Result<Self> {
+    /// `fallback_required` is how many of the keys can spend by the script, if there is one
+    pub(crate) fn new(
+        keys: Vec<DescriptorPublicKey>,
+        branch: u32,
+        fallback_required: Option<usize>,
+    ) -> anyhow::Result<Self> {
         ChildNumber::from_normal_idx(branch)?;
+        if let Some(required) = fallback_required {
+            ensure!(
+                (1..keys.len()).contains(&required),
+                "The script of a MuSig2 descriptor must need fewer signatures than its {} keys, and at least one, not {required}",
+                keys.len()
+            );
+        }
         let mut participants = Vec::with_capacity(keys.len());
         for key in &keys {
             match key {
@@ -161,15 +179,22 @@ impl MusigTr {
             distinct.len() == participants.len(),
             "The same public key appears twice in musig()"
         );
-        Ok(Self {
+        let descriptor = Self {
             aggregate: AggregateKey::new(participants)?,
             keys,
             branch,
-        })
+            fallback_required,
+        };
+        // Refuses a script above the limits
+        descriptor.tree()?;
+        Ok(descriptor)
     }
 
     /// Takes the keys as a wallet keeps them, each with the path of the branch
-    fn from_branch_keys(keys: Vec<DescriptorPublicKey>) -> anyhow::Result<Self> {
+    fn from_branch_keys(
+        keys: Vec<DescriptorPublicKey>,
+        fallback_required: Option<usize>,
+    ) -> anyhow::Result<Self> {
         let mut branches = HashSet::new();
         let mut accounts = Vec::with_capacity(keys.len());
         for key in keys {
@@ -197,7 +222,7 @@ impl MusigTr {
             branches.len() <= 1,
             "The keys of a MuSig2 descriptor must end with the same path"
         );
-        Self::new(accounts, branch)
+        Self::new(accounts, branch, fallback_required)
     }
 
     /// The opposite of `from_branch_keys`
@@ -224,45 +249,77 @@ impl MusigTr {
         self.branch
     }
 
+    pub(crate) fn fallback_required(&self) -> Option<usize> {
+        self.fallback_required
+    }
+
     pub(crate) fn aggregate(&self) -> &AggregateKey {
         &self.aggregate
     }
 
-    /// The key that signs for the address at an index
+    /// The path below an account of the address at an index
+    pub(crate) fn path(&self, index: u32) -> anyhow::Result<[ChildNumber; 2]> {
+        Ok([
+            ChildNumber::from_normal_idx(self.branch)?,
+            ChildNumber::from_normal_idx(index)?,
+        ])
+    }
+
+    /// The key that signs for the address at an index, and the script of a hybrid
     pub(crate) fn spend_key<C: Verification>(
         &self,
         index: u32,
         secp: &Secp256k1<C>,
-    ) -> anyhow::Result<SpendKey> {
-        let branch = ChildNumber::from_normal_idx(self.branch)?;
-        let index = ChildNumber::from_normal_idx(index)?;
-        self.aggregate.spend_key(&[branch, index], secp)
+    ) -> anyhow::Result<(SpendKey, Option<ScriptBuf>)> {
+        let derived = self.tree()?.at_derivation_index_with_secp(index, secp)?;
+        let Descriptor::Tr(derived) = derived.derived_descriptor(secp) else {
+            bail!("Expected a Taproot descriptor, got {self}");
+        };
+        let script = derived.leaves().next().map(|leaf| leaf.compute_script());
+        let merkle_root = script
+            .as_ref()
+            .map(|script| TapNodeHash::from_script(script, LeafVersion::TapScript));
+        let key = self
+            .aggregate
+            .spend_key(&self.path(index)?, merkle_root, secp)?;
+        Ok((key, script))
     }
 
-    /// The same addresses as a descriptor of a single key, the extended key of the aggregate
-    fn synthetic(&self) -> anyhow::Result<Descriptor<DescriptorPublicKey>> {
-        let key = DescriptorPublicKey::XPub(DescriptorXKey {
+    /// The same descriptor with the extended key of the aggregate in the place of `musig()`
+    fn tree(&self) -> anyhow::Result<OutputDescriptor> {
+        let aggregate = DescriptorPublicKey::XPub(DescriptorXKey {
             origin: None,
             xkey: self.aggregate.xpub(NetworkKind::Main),
             derivation_path: Default::default(),
             wildcard: Wildcard::None,
         });
-        Ok(Descriptor::new_tr(self.on_branch(&key), None)?)
+        let internal_key = self.on_branch(&aggregate);
+        match self.fallback_required {
+            None => Ok(Descriptor::new_tr(internal_key, None)?.into()),
+            Some(required) => {
+                let keys = self.keys.iter().map(|key| self.on_branch(key)).collect();
+                SortedTr::new(internal_key, required, keys).map(OutputDescriptor::SortedTr)
+            }
+        }
     }
 
     fn parse(text: &str) -> anyhow::Result<Self> {
-        const FORM: &str = "Expected tr(musig(K1,K2,...)/0/*) or tr(musig(K1,K2,...)/1/*)";
-        let (keys, path) = text
+        const FORM: &str = "Expected tr(musig(K1,K2,...)/0/*) or tr(musig(K1,K2,...)/0/*,sortedmulti_a(k,K1/0/*,K2/0/*,...)), or the same with /1/*";
+        let (keys, rest) = text
             .strip_prefix("tr(musig(")
             .and_then(|rest| rest.split_once(')'))
             .context(FORM)?;
-        let branch = path
+        let (branch, script) = rest
             .strip_prefix('/')
-            .and_then(|path| path.strip_suffix("/*)"))
+            .and_then(|rest| rest.split_once("/*"))
             .context(FORM)?;
-        let index: u32 = branch.parse().context(FORM)?;
         // Other ways to write a number would change the text, and so its checksum
-        ensure!(index.to_string() == branch, "{FORM}");
+        let number = |text: &str| {
+            let number: u32 = text.parse().context(FORM)?;
+            ensure!(number.to_string() == text, "{FORM}");
+            Ok(number)
+        };
+        let branch = number(branch)?;
         let keys = keys
             .split(',')
             .map(|key| {
@@ -270,7 +327,31 @@ impl MusigTr {
                     .with_context(|| format!("invalid key {key} in musig()"))
             })
             .collect::<anyhow::Result<_>>()?;
-        Self::new(keys, index)
+        if script == ")" {
+            return Self::new(keys, branch, None);
+        }
+        let (required, script_keys) = script
+            .strip_prefix(',')
+            .and_then(|script| script.strip_prefix(SORTED))
+            .and_then(|script| script.strip_suffix("))"))
+            .and_then(|script| script.split_once(','))
+            .context(FORM)?;
+        let descriptor = Self::new(keys, branch, Some(number(required)?.try_into()?))?;
+        // Otherwise the script would let somebody else spend, or keep out one of the signers. The
+        // order is the same too, because the text is written again from the keys in musig()
+        let script_keys = script_keys
+            .split(',')
+            .map(|key| {
+                DescriptorPublicKey::from_str(key)
+                    .with_context(|| format!("invalid key {key} in sortedmulti_a()"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let expected = descriptor.keys.iter().map(|key| descriptor.on_branch(key));
+        ensure!(
+            script_keys.iter().cloned().eq(expected),
+            "The keys in sortedmulti_a() aren't those in musig() in the same order, each followed by /{branch}/*"
+        );
+        Ok(descriptor)
     }
 }
 
@@ -282,7 +363,15 @@ impl fmt::Display for MusigTr {
         for (i, key) in self.keys.iter().enumerate() {
             write!(f, "{}{key}", if i == 0 { "" } else { "," })?;
         }
-        write!(f, ")/{}/*)", self.branch)?;
+        write!(f, ")/{}/*", self.branch)?;
+        if let Some(required) = self.fallback_required {
+            write!(f, ",{SORTED}{required}")?;
+            for key in &self.keys {
+                write!(f, ",{}", self.on_branch(key))?;
+            }
+            f.write_str(")")?;
+        }
+        f.write_str(")")?;
         f.write_checksum_if_not_alt()
     }
 }
@@ -293,13 +382,21 @@ impl fmt::Debug for MusigTr {
     }
 }
 
+/// How many signatures the script of a MuSig2 multisig needs. It has none if all must sign.
+fn musig2_fallback(configuration: &MultisigType) -> anyhow::Result<Option<usize>> {
+    let required = configuration.required.try_into()?;
+    Ok((configuration.required < configuration.total).then_some(required))
+}
+
 impl OutputDescriptor {
-    /// `tr(musig(...)/branch/*)` from keys that end with `/branch/*`
+    /// `tr(musig(...)/branch/*)` from keys that end with `/branch/*`, with `sortedmulti_a` unless all
+    /// of them are required
     pub(crate) fn musig2_multisig(
         configuration: &MultisigType,
         keys: Vec<DescriptorPublicKey>,
     ) -> anyhow::Result<Self> {
-        let descriptor = MusigTr::from_branch_keys(keys).map(Self::MusigTr)?;
+        let fallback_required = musig2_fallback(configuration)?;
+        let descriptor = MusigTr::from_branch_keys(keys, fallback_required).map(Self::MusigTr)?;
         descriptor.musig2_multisig_keys(configuration)?;
         Ok(descriptor)
     }
@@ -318,6 +415,11 @@ impl OutputDescriptor {
             descriptor.keys.len() == total,
             "expected {total} keys but got {}",
             descriptor.keys.len()
+        );
+        // Otherwise fewer or more signers could spend than the configuration says
+        ensure!(
+            descriptor.fallback_required == musig2_fallback(configuration)?,
+            "A {configuration} MuSig2 multisig doesn't have the descriptor {self}"
         );
         Ok(descriptor.branch_keys())
     }
@@ -367,12 +469,23 @@ impl OutputDescriptor {
         &self,
         index: u32,
     ) -> anyhow::Result<Descriptor<DefiniteDescriptorKey>> {
+        self.at_derivation_index_with_secp(index, &Secp256k1::verification_only())
+    }
+
+    /// Uses the given context for all the keys, instead of creating one.
+    fn at_derivation_index_with_secp<C: Verification>(
+        &self,
+        index: u32,
+        secp: &Secp256k1<C>,
+    ) -> anyhow::Result<Descriptor<DefiniteDescriptorKey>> {
         match self {
             Self::Miniscript(descriptor) => Ok(descriptor.at_derivation_index(index)?),
             Self::SortedTr(descriptor) => descriptor
-                .at_derivation_index_with_secp(index, &Secp256k1::verification_only())
+                .at_derivation_index_with_secp(index, secp)
                 .map(Descriptor::Tr),
-            Self::MusigTr(descriptor) => Ok(descriptor.synthetic()?.at_derivation_index(index)?),
+            Self::MusigTr(descriptor) => descriptor
+                .tree()?
+                .at_derivation_index_with_secp(index, secp),
         }
     }
 
@@ -382,13 +495,7 @@ impl OutputDescriptor {
         network: Network,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Address> {
-        let descriptor = match self {
-            Self::Miniscript(descriptor) => descriptor.at_derivation_index(index)?,
-            Self::SortedTr(descriptor) => {
-                Descriptor::Tr(descriptor.at_derivation_index_with_secp(index, secp)?)
-            }
-            Self::MusigTr(descriptor) => descriptor.synthetic()?.at_derivation_index(index)?,
-        };
+        let descriptor = self.at_derivation_index_with_secp(index, secp)?;
         let descriptor = descriptor.derived_descriptor(secp);
         descriptor.sanity_check()?;
         Ok(descriptor.address(network)?)
@@ -608,13 +715,20 @@ mod tests {
         Ok(())
     }
 
+    fn hybrid(keys: &[&str], required: u32, branch: u32) -> String {
+        let script_keys: Vec<_> = keys.iter().map(|k| format!("{k}/{branch}/*")).collect();
+        let (keys, script_keys) = (keys.join(","), script_keys.join(","));
+        format!("tr(musig({keys})/{branch}/*,sortedmulti_a({required},{script_keys}))")
+    }
+
     /// Checksums and addresses at 0, 1 and 130 come from Bitcoin Core 32.1.
     #[test]
     fn musig_matches_bitcoin_core() -> anyhow::Result<()> {
         let secp = Secp256k1::new();
-        for (total, branch, checksum, addresses) in [
+        for (total, required, branch, checksum, addresses) in [
             (
                 2,
+                None,
                 0,
                 "jsgc30p8",
                 [
@@ -625,6 +739,7 @@ mod tests {
             ),
             (
                 2,
+                None,
                 1,
                 "rydev63l",
                 [
@@ -635,6 +750,7 @@ mod tests {
             ),
             (
                 3,
+                None,
                 0,
                 "mvdg89yu",
                 [
@@ -645,6 +761,7 @@ mod tests {
             ),
             (
                 3,
+                None,
                 1,
                 "2cgf6s5y",
                 [
@@ -653,8 +770,55 @@ mod tests {
                     "bc1p49ywv6nyd50x2wjatc4x8xtlufwrs5qwrdc53pgt5lhuhccwnkvqkxkgm8",
                 ],
             ),
+            (
+                2,
+                Some(1),
+                0,
+                "66ppw3fq",
+                [
+                    "bc1ps553nvvh3xhkejd8gqd568a472xzqgqjjgxjjzg7f7mflm87mwssxyc7dh",
+                    "bc1p76fmhna8zhhttqkx4hxvsd3wtj8ecaejfa734r7fvy4r90gtwh6sugn95w",
+                    "bc1prdy2uwqpzxq7r0v675v6ucadz4xr0qr4nfc5t86eyr2s2kkau4lsp0fw94",
+                ],
+            ),
+            (
+                2,
+                Some(1),
+                1,
+                "yvkygn9n",
+                [
+                    "bc1pkfzkn6qduenptkq47sfrrmw3gu5wm9vzyqkjeug39snpkhfeu2wsmtal0e",
+                    "bc1ptjrkau3apuf6x9agtya04mfaw48l2xt9zjf94tr2vsng2g8g3w8q95jw3q",
+                    "bc1pcw6xvtlwx6y6glnzhmc5tjxcw8j059fkyz7ktes2w4ngylrhd9sqs6fjwa",
+                ],
+            ),
+            (
+                3,
+                Some(2),
+                0,
+                "8sa7wnts",
+                [
+                    "bc1pge2h8tusqs3gqkxqgh5kzzyknq68annw0y5q7yelmv9ehmt0q25qhu9rl7",
+                    "bc1pahy7002csj7xe5vtsyqu2xly2d64u7nlgepqp5pplujqwwxqzm7qfywyfg",
+                    "bc1pyrnkp6ut8wv79ry7t2l05r4lzxuks95jd98cjt3mcv36n76htaas7z5zum",
+                ],
+            ),
+            (
+                3,
+                Some(2),
+                1,
+                "f4pytzwv",
+                [
+                    "bc1p57ttjwux3xjhsnlw0m52jct0j66jp8ex3jx0dx5hx6kschqrnjaslcsz32",
+                    "bc1pvl7fadrkhapm2uhjlhjaxrng7sln2km30s4u89khn98jajfmagmqkssy58",
+                    "bc1pjur7umqpl0ke5gn2hvp9wzgfup4q8l9qj97sznrk9f4jttf8gsls2dqgmk",
+                ],
+            ),
         ] {
-            let text = |keys: &[&str]| format!("tr(musig({})/{branch}/*)", keys.join(","));
+            let text = |keys: &[&str]| match required {
+                None => format!("tr(musig({})/{branch}/*)", keys.join(",")),
+                Some(k) => hybrid(keys, k, branch),
+            };
             let mut keys = KEYS[..total].to_vec();
             let with_checksum = format!("{}#{checksum}", text(&keys));
             let descriptor = OutputDescriptor::from_str(&with_checksum)?;
@@ -675,7 +839,8 @@ mod tests {
                 let OutputDescriptor::MusigTr(musig) = &descriptor else {
                     panic!("{descriptor}");
                 };
-                let key = musig.spend_key(index, &secp)?;
+                let (key, script) = musig.spend_key(index, &secp)?;
+                assert_eq!(script.is_some(), required.is_some());
                 let address = Address::from_str(address)?.assume_checked();
                 assert_eq!(key.script_pubkey(), address.script_pubkey());
             }
@@ -700,7 +865,7 @@ mod tests {
         let key = |participants: &[PublicKey], path: &[u32]| {
             let path: Vec<_> = path.iter().map(|i| ChildNumber::from(*i)).collect();
             let key = AggregateKey::new(participants.to_vec()).unwrap();
-            key.spend_key(&path, &secp).unwrap()
+            key.spend_key(&path, None, &secp).unwrap()
         };
         let rawtr = |key: XOnlyPublicKey| format!("5120{key}");
         let tr = |internal: XOnlyPublicKey, leaf: XOnlyPublicKey| {
@@ -806,6 +971,79 @@ mod tests {
             format!("tr(musig({a},{b})/0/*))"),
         ] {
             assert!(OutputDescriptor::from_str(&bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_hybrid_descriptors_are_refused() -> anyhow::Result<()> {
+        let (a, b, c) = (BIP390_A, BIP390_B, KEYS[0]);
+        let (sa, sb, sc) = (format!("{a}/0/*"), format!("{b}/0/*"), format!("{c}/0/*"));
+        let good = hybrid(&[a, b, c], 2, 0);
+        let good = OutputDescriptor::from_str(&good)?.to_string();
+        let mut engine = checksum::Engine::new();
+        engine.input(&good)?;
+        let twice = format!("{good}#{}", engine.checksum());
+        assert!(OutputDescriptor::from_str(&twice).is_err());
+        let origin = "[00000001/48'/0'/0'/3']";
+        let (bare, other_origin) = (sc.replace(origin, ""), sc.replace("[00000001", "[00000009"));
+        let mut negated = bitcoin::bip32::Xpub::from_str(a)?;
+        negated.public_key = negated.public_key.negate(&Secp256k1::new());
+        let raw = BIP390_RAW.split(',').next().unwrap();
+        let musig = format!("musig({a},{b},{c})");
+        for script in [
+            // Another number of signatures. That of all the keys is what musig() already needs
+            format!("sortedmulti_a(0,{sa},{sb},{sc})"),
+            format!("sortedmulti_a(3,{sa},{sb},{sc})"),
+            format!("sortedmulti_a(4,{sa},{sb},{sc})"),
+            format!("sortedmulti_a(02,{sa},{sb},{sc})"),
+            format!("sortedmulti_a(+2,{sa},{sb},{sc})"),
+            format!("sortedmulti_a(,{sa},{sb},{sc})"),
+            // Other keys than those of musig()
+            format!("sortedmulti_a(2,{sa},{sb})"),
+            format!("sortedmulti_a(2,{sa},{sb},{sc},{sc})"),
+            format!("sortedmulti_a(2,{sa},{sb},{sb})"),
+            format!("sortedmulti_a(2,{sa},{sc},{sb})"),
+            format!("sortedmulti_a(2,{sa},{sb},{}/0/*)", KEYS[1]),
+            format!("sortedmulti_a(2,{sa},{sb},{bare})"),
+            format!("sortedmulti_a(2,{sa},{sb},{other_origin})"),
+            format!("sortedmulti_a(2,{negated}/0/*,{sb},{sc})"),
+            format!("sortedmulti_a(2,{raw},{sb},{sc})"),
+            format!("sortedmulti_a(2,{musig}/0/*,{sb},{sc})"),
+            // Other paths
+            format!("sortedmulti_a(2,{a}/1/*,{b}/1/*,{c}/1/*)"),
+            format!("sortedmulti_a(2,{sa},{sb},{c}/1/*)"),
+            format!("sortedmulti_a(2,{a},{b},{c})"),
+            format!("sortedmulti_a(2,{a}/*,{b}/*,{c}/*)"),
+            format!("sortedmulti_a(2,{sa}h,{sb}h,{sc}h)"),
+            format!("sortedmulti_a(2,{a}/0h/*,{b}/0h/*,{c}/0h/*)"),
+            format!("sortedmulti_a(2,{a}/<0;1>/*,{b}/<0;1>/*,{c}/<0;1>/*)"),
+            // Other scripts
+            format!("multi_a(2,{sa},{sb},{sc})"),
+            format!("sortedmulti(2,{sa},{sb},{sc})"),
+            format!("pk({sa})"),
+            format!("{{sortedmulti_a(2,{sa},{sb},{sc}),pk({sa})}}"),
+            format!("{{pk({sa}),sortedmulti_a(2,{sa},{sb},{sc})}}"),
+            format!("sortedmulti_a(2,{sa},{sb},{sc}),pk({sa})"),
+            format!("and_v(v:pk({sa}),sortedmulti_a(2,{sa},{sb},{sc}))"),
+            format!("sortedmulti_a(2,{sa},{sb},{sc}))"),
+            format!("sortedmulti_a(2,{sa},{sb},{sc}"),
+            String::new(),
+        ] {
+            let bad = format!("tr({musig}/0/*,{script})");
+            assert!(OutputDescriptor::from_str(&bad).is_err(), "{bad}");
+        }
+        // The same wallet opens only with the number of signatures of its script
+        let keys = |text: &str, required, total| {
+            let configuration = MultisigType::new(required, total)?;
+            OutputDescriptor::from_str(text)?.musig2_multisig_keys(&configuration)
+        };
+        let pure = format!("tr({musig}/0/*)");
+        assert_eq!(keys(&good, 2, 3)?.len(), 3);
+        assert_eq!(keys(&pure, 3, 3)?.len(), 3);
+        for (text, required) in [(&good, 1), (&good, 3), (&pure, 1), (&pure, 2)] {
+            let error = keys(text, required, 3).unwrap_err().to_string();
+            assert!(error.contains("doesn't have the descriptor"), "{error}");
         }
         Ok(())
     }

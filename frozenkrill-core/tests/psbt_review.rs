@@ -19,7 +19,7 @@ use frozenkrill_core::{
     output_descriptor::OutputDescriptor,
     psbt::{
         SigningPsbt,
-        musig2::{Ceremony, SecondRound},
+        musig2::{Ceremony, SecondRound, SpendPath},
         verified_fee,
     },
     random_generation_utils::get_secp,
@@ -95,13 +95,13 @@ fn multisig_with(
     )
 }
 
-/// The n-of-n MuSig2 multisig of the first test seeds.
+/// The MuSig2 multisig of the first test seeds, a hybrid if fewer than all are required.
 fn musig2_of(
-    n: usize,
+    (required, total): (u32, u32),
     loaded: &[usize],
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<MultiSigWalletDescriptionV0> {
-    let configuration = MultisigType::new(n as u32, n as u32)?;
+    let configuration = MultisigType::new(required, total)?;
     multisig_with(configuration, ScriptType::TaprootMusig2, loaded, secp)
 }
 
@@ -693,16 +693,40 @@ fn sign_with(
     psbt.sign(&multisig_of(ScriptType::Taproot, loaded, secp)?, secp)
 }
 
+/// Signs with every loaded signer, a hybrid by one of its paths.
+fn sign_by(
+    path: SpendPath,
+    psbt: &mut SigningPsbt,
+    wallet: &MultiSigWalletDescriptionV0,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<usize> {
+    match (wallet.script_type, path) {
+        (ScriptType::TaprootMusig2, SpendPath::Script) => psbt.sign_musig2_script(wallet, secp),
+        _ => psbt.sign(wallet, secp),
+    }
+}
+
 #[test]
 fn taproot_multisig_signs_by_script_path_in_v0_and_v2() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let watch_only = multisig_of(ScriptType::Taproot, &[], &secp)?;
-    let mut unsigned = two_coins_of(&watch_only.receiving_descriptor)?;
-    for input in &mut unsigned.inputs {
-        input.non_witness_utxo = None;
-    }
-    unsigned.inputs[1].sighash_type = Some(bitcoin::TapSighashType::All.into());
-    for bytes in [unsigned.serialize(), v2_for(&unsigned, 0xff)?] {
+    let requests = [ScriptType::Taproot, ScriptType::TaprootMusig2].map(|script_type| {
+        let mut unsigned = match script_type {
+            ScriptType::TaprootMusig2 => musig2_spend((2, 3), &secp)?,
+            _ => two_coins_of(&multisig_of(script_type, &[], &secp)?.receiving_descriptor)?,
+        };
+        for input in &mut unsigned.inputs {
+            input.non_witness_utxo = None;
+        }
+        unsigned.inputs[1].sighash_type = Some(bitcoin::TapSighashType::All.into());
+        let v2 = v2_for(&unsigned, 0xff)?;
+        anyhow::Ok([
+            (script_type, unsigned.serialize(), false),
+            (script_type, v2, true),
+        ])
+    });
+    let requests = requests.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+    for (script_type, bytes, is_v2) in requests.concat() {
+        let unsigned = SigningPsbt::from_bytes(&bytes)?.as_psbt().clone();
         // Two signers one after the other, two at once, and a signer's own wallet at the end
         for sessions in [&[&[0][..], &[2]][..], &[&[1, 2]], &[&[0]]] {
             let mut psbt = SigningPsbt::from_bytes(&bytes)?;
@@ -711,7 +735,15 @@ fn taproot_multisig_signs_by_script_path_in_v0_and_v2() -> anyhow::Result<()> {
                 assert!(!verifies(psbt.as_psbt().clone(), &secp));
                 // Signing again replaces the signatures and adds none
                 for _ in 0..2 {
-                    assert_eq!(sign_with(&mut psbt, loaded, &secp)?, 2 * loaded.len());
+                    let wallet = multisig_of(script_type, loaded, &secp)?;
+                    let made = sign_by(SpendPath::Script, &mut psbt, &wallet, &secp)?;
+                    assert_eq!(made, 2 * loaded.len());
+                    if is_v2 {
+                        // Nothing can be added to the transaction anymore
+                        let expected = v2_for(psbt.as_psbt(), 0xfc)?;
+                        let expected = SigningPsbt::from_bytes(&expected)?;
+                        assert_eq!(psbt.serialize(), expected.serialize());
+                    }
                     psbt = SigningPsbt::from_bytes(&psbt.serialize())?;
                 }
                 signers += loaded.len();
@@ -760,12 +792,19 @@ fn taproot_multisig_signs_by_script_path_in_v0_and_v2() -> anyhow::Result<()> {
 fn multisig_never_signs_the_other_coins_of_its_signers() -> anyhow::Result<()> {
     use ScriptType::{SegwitNative, Taproot, TaprootMusig2};
     let secp = get_secp(&mut rand::rng());
-    for script_type in [SegwitNative, Taproot, TaprootMusig2] {
-        // The two signers make a single signature with MuSig2
-        let (multisig, each) = match script_type {
-            TaprootMusig2 => (musig2_of(2, &[0, 1], &secp)?, 1),
-            _ => (multisig_of(script_type, &[0, 1], &secp)?, 2),
+    for (script_type, required, path) in [
+        (SegwitNative, 2, SpendPath::Script),
+        (Taproot, 2, SpendPath::Script),
+        (TaprootMusig2, 2, SpendPath::Key),
+        (TaprootMusig2, 1, SpendPath::Key),
+        (TaprootMusig2, 1, SpendPath::Script),
+    ] {
+        let multisig = match script_type {
+            TaprootMusig2 => musig2_of((required, 2), &[0, 1], &secp)?,
+            _ => multisig_of(script_type, &[0, 1], &secp)?,
         };
+        // The two signers make a single signature with MuSig2
+        let each = if path == SpendPath::Key { 1 } else { 2 };
         let (receiving, change) = (&multisig.receiving_descriptor, &multisig.change_descriptor);
         let to_change = (change.at_derivation_index(2)?.script_pubkey(), 90_000_000);
         // One signature of the first signer is enough for all of these
@@ -791,9 +830,21 @@ fn multisig_never_signs_the_other_coins_of_its_signers() -> anyhow::Result<()> {
             ),
             (
                 "another MuSig2 multisig",
-                musig2_of(3, &[], &secp)?.receiving_descriptor,
+                musig2_of((3, 3), &[], &secp)?.receiving_descriptor,
+            ),
+            (
+                // It has the same aggregate key as the hybrid here
+                "MuSig2 without the script",
+                musig2_of((2, 2), &[], &secp)?.receiving_descriptor,
+            ),
+            (
+                "another hybrid",
+                musig2_of((2, 3), &[], &secp)?.receiving_descriptor,
             ),
         ] {
+            if theirs == multisig.receiving_descriptor {
+                continue;
+            }
             for index in [0, 150] {
                 let coin = (&theirs, index);
                 let alone = spend_from(&[coin], to_change.clone())?;
@@ -801,26 +852,37 @@ fn multisig_never_signs_the_other_coins_of_its_signers() -> anyhow::Result<()> {
                 let mixed = spend_from(&mixed, to_change.clone())?;
                 for (psbt, expected) in [(&alone, &[false][..]), (&mixed, &[true, false, true][..])]
                 {
-                    let label = format!("{name} {index} with a {script_type} multisig");
+                    let label = format!(
+                        "{name} {index} with a {required} {script_type} multisig, {path:?}"
+                    );
                     let signatures = each * expected.iter().filter(|ours| **ours).count();
                     for bytes in [psbt.serialize(), v2_for(psbt, 0)?] {
                         let mut request = SigningPsbt::from_bytes(&bytes)?;
-                        let made = request.sign(&multisig, &secp)?;
+                        let made = sign_by(path, &mut request, &multisig, &secp)?;
                         assert_eq!(made, signatures, "{label}");
                         assert_eq!(signed_inputs(request.as_psbt()), expected, "{label}");
                     }
-                    let mut psbt = psbt.clone();
-                    assert_eq!(multisig.sign_psbt(&mut psbt, &secp)?, signatures, "{label}");
-                    if name == "another MuSig2 multisig" {
-                        assert_eq!(
-                            musig2_of(3, &[0, 1, 2], &secp)?.sign_psbt(&mut psbt, &secp)?,
-                            1
-                        );
+                    let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
+                    sign_by(path, &mut request, &multisig, &secp)?;
+                    let mut psbt = request.as_psbt().clone();
+                    let theirs = match name {
+                        "another MuSig2 multisig" => Some(musig2_of((3, 3), &[0, 1, 2], &secp)?),
+                        "MuSig2 without the script" => Some(musig2_of((2, 2), &[0, 1], &secp)?),
+                        _ => None,
+                    };
+                    if let Some(theirs) = theirs {
+                        assert_eq!(theirs.sign_psbt(&mut psbt, &secp)?, 1, "{label}");
                         continue;
                     }
                     // The request is good: the signer's own wallet accepts it
                     let made = bip84.sign_psbt(&mut psbt, &secp)?;
-                    assert_eq!(made, 1, "{label}");
+                    // It also knows its key in the script of a hybrid that was signed by the key path
+                    let in_scripts = if (required, path) == (1, SpendPath::Key) {
+                        signatures
+                    } else {
+                        0
+                    };
+                    assert_eq!(made, 1 + in_scripts, "{label}");
                     assert!(signed_inputs(&psbt).iter().all(|signed| *signed));
                 }
             }
@@ -832,13 +894,14 @@ fn multisig_never_signs_the_other_coins_of_its_signers() -> anyhow::Result<()> {
 #[test]
 fn multisig_finds_its_coins_behind_forged_origins() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    for script_type in [
-        ScriptType::SegwitNative,
-        ScriptType::Taproot,
-        ScriptType::TaprootMusig2,
+    for (script_type, required) in [
+        (ScriptType::SegwitNative, 2),
+        (ScriptType::Taproot, 2),
+        (ScriptType::TaprootMusig2, 2),
+        (ScriptType::TaprootMusig2, 1),
     ] {
         let multisig = match script_type {
-            ScriptType::TaprootMusig2 => musig2_of(2, &[0, 1], &secp)?,
+            ScriptType::TaprootMusig2 => musig2_of((required, 2), &[0, 1], &secp)?,
             _ => multisig_of(script_type, &[0], &secp)?,
         };
         let coin = (&multisig.receiving_descriptor, 50);
@@ -876,7 +939,7 @@ fn musig2_fields(psbt: &Psbt, input: usize, type_value: u8) -> Vec<Key> {
     fields.cloned().collect()
 }
 
-/// The aggregate key of the n-of-n multisig of the first test seeds.
+/// The aggregate key of the first test seeds.
 fn aggregate_of(n: usize, secp: &Secp256k1<All>) -> anyhow::Result<AggregateKey> {
     let keys = SEEDS[..n].iter().map(|seed| {
         let signer = wallet_of(seed, ScriptType::TaprootMusig2, secp)?;
@@ -895,15 +958,15 @@ fn field(type_value: u8, keys: &[PublicKey]) -> Key {
 
 /// Spends the receiving address 0 and the change address 130 of a MuSig2 multisig. There are also
 /// nonces and signatures for the keys of somebody else, and for a script.
-fn musig2_spend(n: usize, secp: &Secp256k1<All>) -> anyhow::Result<Psbt> {
-    let wallet = musig2_of(n, &[], secp)?;
+fn musig2_spend(of: (u32, u32), secp: &Secp256k1<All>) -> anyhow::Result<Psbt> {
+    let wallet = musig2_of(of, &[], secp)?;
     let coins = [
         (&wallet.receiving_descriptor, 0),
         (&wallet.change_descriptor, 130),
     ];
     let mut psbt = spend_from(&coins, (foreign_script(1), 90_000_000))?;
     psbt.inputs[1].sighash_type = Some(bitcoin::TapSighashType::All.into());
-    let aggregate = aggregate_of(n, secp)?;
+    let aggregate = aggregate_of(of.1 as usize, secp)?;
     let participants = field(0, aggregate.participants()).key;
     let [first, second] = [[1; 32], [2; 32]]
         .map(|key| PublicKey::from_secret_key(secp, &SecretKey::from_slice(&key).unwrap()));
@@ -945,14 +1008,18 @@ fn incomplete<'a>(round: SecondRound<'a>, says: &str) -> Ceremony<'a> {
 #[test]
 fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    for (n, sessions) in [
-        (2, &[&[0, 1][..]][..]),
-        (3, &[&[0, 1, 2]]),
-        (2, &[&[0], &[1]]),
-        (3, &[&[2], &[0, 1]]),
-        (3, &[&[1], &[0], &[2]]),
+    for (of, sessions) in [
+        ((2, 2), &[&[0, 1][..]][..]),
+        ((3, 3), &[&[0, 1, 2]]),
+        ((2, 2), &[&[0], &[1]]),
+        ((3, 3), &[&[2], &[0, 1]]),
+        ((3, 3), &[&[1], &[0], &[2]]),
+        // All of them sign for a hybrid too
+        ((2, 3), &[&[0, 1, 2]]),
+        ((1, 2), &[&[0], &[1]]),
+        ((2, 3), &[&[1], &[0, 2]]),
     ] {
-        let unsigned = musig2_spend(n, &secp)?;
+        let unsigned = musig2_spend(of, &secp)?;
         for (bytes, flags) in [
             (unsigned.serialize(), None),
             (v2_for(&unsigned, 0xff)?, Some(0xff)),
@@ -970,12 +1037,12 @@ fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
             };
             let wallets = sessions
                 .iter()
-                .map(|loaded| musig2_of(n, loaded, &secp))
+                .map(|loaded| musig2_of(of, loaded, &secp))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut psbt = SigningPsbt::from_bytes(&bytes)?;
             for wallet in &wallets {
-                assert_eq!(psbt.check_musig2(wallet, &secp)?, 2);
-                assert_eq!(wallet.has_all_musig2_signers(&secp)?, sessions.len() == 1);
+                assert_eq!(psbt.check_musig2(wallet, SpendPath::Key, &secp)?, 2);
+                assert_eq!(wallet.has_all_musig2_signers()?, sessions.len() == 1);
             }
             if let [wallet] = &wallets[..] {
                 assert_eq!(psbt.sign(wallet, &secp)?, 2);
@@ -1007,10 +1074,10 @@ fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
 
             let mut stripped = psbt.as_psbt().clone();
             for index in 0..2 {
-                let count = if sessions.len() == 1 { 0 } else { n };
+                let count = if sessions.len() == 1 { 0 } else { of.1 };
                 for type_value in [0x1b, 0x1c] {
                     let fields = musig2_fields(&stripped, index, type_value);
-                    assert_eq!(fields.len(), count);
+                    assert_eq!(fields.len(), count as usize);
                     for field in fields {
                         stripped.inputs[index].unknown.remove(&field);
                     }
@@ -1038,8 +1105,6 @@ fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
 #[test]
 fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let wallets = [musig2_of(2, &[0], &secp)?, musig2_of(2, &[1], &secp)?];
-    let unsigned = musig2_spend(2, &secp)?.serialize();
     type Change = fn(&mut Psbt, &Psbt);
     let changes: [(&str, Change); 16] = [
         ("The transaction isn't", |p, _| {
@@ -1104,25 +1169,30 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
             add_script(&mut p.inputs[1])
         }),
     ];
-    for (says, change) in changes {
-        let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
-        let ceremony = psbt.start_musig2(&wallets[0], &secp)?;
-        let own = psbt.as_psbt().clone();
-        let _other = psbt.start_musig2(&wallets[1], &secp)?;
-        let mut changed = psbt.as_psbt().clone();
-        change(&mut changed, &own);
-        let mut changed = SigningPsbt::from_bytes(&changed.serialize())?;
-        let before = changed.serialize();
-        let Err(error) = ceremony.finish(&mut changed, &secp) else {
-            panic!("accepted, but expected: {says}");
-        };
-        let error = format!("{error:#}");
-        assert!(
-            error.contains("start again from the first round"),
-            "{error}"
-        );
-        assert!(error.contains(says), "{error}");
-        assert_eq!(changed.serialize(), before);
+    // The hybrid has the same signers
+    for of in [(2, 2), (1, 2)] {
+        let wallets = [musig2_of(of, &[0], &secp)?, musig2_of(of, &[1], &secp)?];
+        let unsigned = musig2_spend(of, &secp)?.serialize();
+        for (says, change) in &changes {
+            let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
+            let ceremony = psbt.start_musig2(&wallets[0], &secp)?;
+            let own = psbt.as_psbt().clone();
+            let _other = psbt.start_musig2(&wallets[1], &secp)?;
+            let mut changed = psbt.as_psbt().clone();
+            change(&mut changed, &own);
+            let mut changed = SigningPsbt::from_bytes(&changed.serialize())?;
+            let before = changed.serialize();
+            let Err(error) = ceremony.finish(&mut changed, &secp) else {
+                panic!("accepted, but expected: {says}");
+            };
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("start again from the first round"),
+                "{error}"
+            );
+            assert!(error.contains(says), "{error}");
+            assert_eq!(changed.serialize(), before);
+        }
     }
     Ok(())
 }
@@ -1156,8 +1226,11 @@ const FOR_A_SCRIPT: &str = "Input 1 has a MuSig2 nonce or signature for a script
 #[test]
 fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let [first, second] = [musig2_of(2, &[0], &secp)?, musig2_of(2, &[1], &secp)?];
-    let mut psbt = SigningPsbt::from_bytes(&musig2_spend(2, &secp)?.serialize())?;
+    let [first, second] = [
+        musig2_of((2, 2), &[0], &secp)?,
+        musig2_of((2, 2), &[1], &secp)?,
+    ];
+    let mut psbt = SigningPsbt::from_bytes(&musig2_spend((2, 2), &secp)?.serialize())?;
     let mut ceremony = psbt.start_musig2(&first, &secp)?;
     let alone = psbt.as_psbt().clone();
     let of_second = psbt.start_musig2(&second, &secp)?;
@@ -1219,7 +1292,7 @@ fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
 #[test]
 fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
     let secp = get_secp(&mut rand::rng());
-    let wallet = musig2_of(2, &[0], &secp)?;
+    let wallet = musig2_of((2, 2), &[0], &secp)?;
     let refused =
         |psbt: &Psbt, wallet: &MultiSigWalletDescriptionV0, says: &str| -> anyhow::Result<()> {
             let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
@@ -1231,9 +1304,17 @@ fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
             assert_eq!(request.serialize(), before);
             Ok(())
         };
-    let psbt = musig2_spend(2, &secp)?;
-    refused(&psbt, &musig2_of(2, &[], &secp)?, "No signer is loaded")?;
-    refused(&psbt, &musig2_of(3, &[0], &secp)?, "No input of the PSBT")?;
+    let psbt = musig2_spend((2, 2), &secp)?;
+    refused(
+        &psbt,
+        &musig2_of((2, 2), &[], &secp)?,
+        "No signer is loaded",
+    )?;
+    refused(
+        &psbt,
+        &musig2_of((3, 3), &[0], &secp)?,
+        "No input of the PSBT",
+    )?;
     let script_path = multisig_of(ScriptType::Taproot, &[0], &secp)?;
     let its_coin = two_coins_of(&script_path.receiving_descriptor)?;
     refused(&its_coin, &script_path, "This isn't a MuSig2 multisig")?;
@@ -1275,23 +1356,275 @@ fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
     for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
         let request = SigningPsbt::from_bytes(&psbt.serialize())?;
         let other = multisig_of(script_type, &[0], &secp)?;
-        let error = request.check_musig2(&other, &secp).unwrap_err().to_string();
+        let error = request.check_musig2(&other, SpendPath::Key, &secp);
+        let error = error.unwrap_err().to_string();
         assert!(error.contains("This isn't a MuSig2 multisig"), "{error}");
     }
 
     // Signatures for nonces that a new first round would replace
     let mut started = SigningPsbt::from_bytes(&psbt.serialize())?;
     let ceremony = started.start_musig2(&wallet, &secp)?;
-    drop(started.start_musig2(&musig2_of(2, &[1], &secp)?, &secp)?);
+    drop(started.start_musig2(&musig2_of((2, 2), &[1], &secp)?, &secp)?);
     assert_eq!(signed(ceremony.finish(&mut started, &secp)?), (2, 0));
     refused(started.as_psbt(), &wallet, "already has MuSig2 partial")?;
 
     // The same signer twice isn't both of them
-    let twice = musig2_of(2, &[0, 0], &secp)?;
-    assert!(!twice.has_all_musig2_signers(&secp)?);
+    let twice = musig2_of((2, 2), &[0, 0], &secp)?;
+    assert!(!twice.has_all_musig2_signers()?);
     let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
     let error = request.sign(&twice, &secp).unwrap_err().to_string();
     assert!(error.contains("Only 1 of the 2 signers"), "{error}");
+    Ok(())
+}
+
+/// A request that isn't for the one script of the hybrid, or that others sign by the other path.
+#[test]
+fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
+    use bitcoin::{
+        TapNodeHash,
+        secp256k1::Parity,
+        taproot::{ControlBlock, LeafVersion},
+    };
+    let secp = get_secp(&mut rand::rng());
+    let wallet = musig2_of((2, 3), &[0, 1, 2], &secp)?;
+    let honest = musig2_spend((2, 3), &secp)?;
+    let signed_by = |path| -> anyhow::Result<Psbt> {
+        let mut psbt = SigningPsbt::from_bytes(&honest.serialize())?;
+        sign_by(path, &mut psbt, &wallet, &secp)?;
+        assert!(verifies(psbt.as_psbt().clone(), &secp));
+        Ok(psbt.as_psbt().clone())
+    };
+    let (by_key, by_script) = (signed_by(SpendPath::Key)?, signed_by(SpendPath::Script)?);
+    let mut started = SigningPsbt::from_bytes(&honest.serialize())?;
+    drop(started.start_musig2(&wallet, &secp)?);
+    let nonce = musig2_fields(started.as_psbt(), 1, 0x1b).remove(0);
+    let change_control = |input: &mut Input, change: &dyn Fn(&mut ControlBlock)| {
+        let (mut control, script) = input.tap_scripts.pop_first().unwrap();
+        change(&mut control);
+        input.tap_scripts.insert(control, script);
+    };
+    let add_field = |input: &mut Input, type_value, size, leaf: &[u8]| {
+        let key = [&nonce.key, leaf].concat();
+        input.unknown.insert(Key { type_value, key }, vec![2; size]);
+    };
+    const DESCRIBED: &str = "Input 1 has another Taproot internal key or scripts";
+    const BY_KEY: &str = "Input 1 already has MuSig2 signatures for the key path";
+    const MALFORMED: &str = "Input 1 has an invalid MuSig2 field";
+    type Lie<'a> = Box<dyn Fn(&mut Input) + 'a>;
+    // What each path says
+    let lies: [(&str, Option<&str>, Option<&str>, Lie); 18] = [
+        ("nothing changed", None, None, Box::new(|_| {})),
+        (
+            "only the script",
+            None,
+            None,
+            Box::new(|i| (i.tap_merkle_root, i.tap_internal_key) = (None, None)),
+        ),
+        (
+            "another root",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| i.tap_merkle_root = Some(TapNodeHash::assume_hidden([1; 32]))),
+        ),
+        (
+            "another internal key",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| i.tap_internal_key = honest.inputs[0].tap_internal_key),
+        ),
+        (
+            "one more script",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| {
+                let mut control = i.tap_scripts.keys().next().unwrap().clone();
+                let branch = vec![TapNodeHash::assume_hidden([1; 32])];
+                control.merkle_branch = branch.try_into().unwrap();
+                i.tap_scripts
+                    .insert(control, (ScriptBuf::new(), LeafVersion::TapScript));
+                assert_eq!(i.tap_scripts.len(), 2);
+            }),
+        ),
+        (
+            "the script of another address",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| i.tap_scripts = honest.inputs[0].tap_scripts.clone()),
+        ),
+        (
+            "another script in the place of ours",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| {
+                let other = honest.inputs[0].tap_scripts.values().next().unwrap();
+                *i.tap_scripts.values_mut().next().unwrap() = other.clone();
+            }),
+        ),
+        (
+            "a longer proof",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| {
+                let branch = vec![TapNodeHash::assume_hidden([1; 32])];
+                change_control(i, &|c| c.merkle_branch = branch.clone().try_into().unwrap())
+            }),
+        ),
+        (
+            "the other parity",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| {
+                change_control(i, &|c| {
+                    c.output_key_parity = match c.output_key_parity {
+                        Parity::Even => Parity::Odd,
+                        Parity::Odd => Parity::Even,
+                    }
+                })
+            }),
+        ),
+        (
+            "another leaf version",
+            Some(DESCRIBED),
+            Some(DESCRIBED),
+            Box::new(|i| {
+                let version = LeafVersion::from_consensus(0xc2).unwrap();
+                i.tap_scripts.values_mut().next().unwrap().1 = version;
+                change_control(i, &|c| c.leaf_version = version)
+            }),
+        ),
+        (
+            "no script",
+            None,
+            Some("Input 1 doesn't include its Taproot script"),
+            Box::new(|i| i.tap_scripts.clear()),
+        ),
+        (
+            "signed for the script",
+            Some("Input 1 already has signatures for the script path"),
+            None,
+            Box::new(|i| i.tap_script_sigs = by_script.inputs[1].tap_script_sigs.clone()),
+        ),
+        (
+            "signed by the key",
+            None,
+            Some(BY_KEY),
+            Box::new(|i| i.tap_key_sig = by_key.inputs[1].tap_key_sig),
+        ),
+        (
+            "a nonce",
+            None,
+            None,
+            Box::new(|i| add_field(i, 0x1b, 66, &[])),
+        ),
+        (
+            "a short nonce",
+            Some(MALFORMED),
+            Some(MALFORMED),
+            Box::new(|i| add_field(i, 0x1b, 65, &[])),
+        ),
+        (
+            "a partial signature",
+            None,
+            Some(BY_KEY),
+            Box::new(|i| add_field(i, 0x1c, 32, &[])),
+        ),
+        (
+            "a nonce for a script",
+            Some(FOR_A_SCRIPT),
+            Some(FOR_A_SCRIPT),
+            Box::new(|i| add_field(i, 0x1b, 66, &[7; 32])),
+        ),
+        (
+            "a partial signature for a script",
+            Some(FOR_A_SCRIPT),
+            Some(FOR_A_SCRIPT),
+            Box::new(|i| add_field(i, 0x1c, 32, &[7; 32])),
+        ),
+    ];
+    for (name, key_says, script_says, lie) in lies {
+        let mut psbt = honest.clone();
+        lie(&mut psbt.inputs[1]);
+        for (path, says) in [(SpendPath::Key, key_says), (SpendPath::Script, script_says)] {
+            for bytes in [psbt.serialize(), v2_for(&psbt, 0)?] {
+                let mut request = SigningPsbt::from_bytes(&bytes)?;
+                let before = request.serialize();
+                let checked = request.check_musig2(&wallet, path, &secp).map(|_| ());
+                let signed = sign_by(path, &mut request, &wallet, &secp).map(|_| ());
+                for result in [checked, signed] {
+                    let error = result.err().map(|e| e.to_string());
+                    match (&error, says) {
+                        (None, None) => {}
+                        (Some(error), Some(says)) if error.contains(says) => {}
+                        _ => panic!("{name}, {path:?}: expected {says:?}, got {error:?}"),
+                    }
+                }
+                // Not even the honest input
+                assert_eq!(request.serialize() == before, says.is_some(), "{name}");
+            }
+        }
+    }
+
+    // If Bitcoin Core signs first, its signatures for the script come with nonces for the key path
+    let mut core_first = SigningPsbt::from_bytes(&honest.serialize())?;
+    let signer = |i| musig2_of((2, 3), &[i], &secp);
+    drop(core_first.start_musig2(&signer(0)?, &secp)?);
+    assert_eq!(core_first.sign_musig2_script(&signer(0)?, &secp)?, 2);
+    let core_first = core_first.as_psbt();
+    for (bytes, version) in [(core_first.serialize(), 0), (v2_for(core_first, 3)?, 2)] {
+        let mut request = SigningPsbt::from_bytes(&bytes)?;
+        assert_eq!(request.version(), version);
+        assert_eq!(request.sign_musig2_script(&signer(2)?, &secp)?, 2);
+        let saved = SigningPsbt::from_bytes(&request.serialize())?;
+        for (index, input) in saved.as_psbt().inputs.iter().enumerate() {
+            let before = &core_first.inputs[index];
+            assert_eq!(musig2_fields(saved.as_psbt(), index, 0x1b).len(), 1);
+            assert_eq!(input.unknown, before.unknown);
+            assert_eq!(input.tap_script_sigs.len(), 2);
+            let mut kept = before.tap_script_sigs.iter();
+            assert!(kept.all(|(key, sig)| input.tap_script_sigs.get(key) == Some(sig)));
+        }
+        assert!(verifies(saved.as_psbt().clone(), &secp));
+    }
+
+    // Bitcoin Core signs by the script together with its nonces, so the second round allows it
+    let (first, rest) = (signer(0)?, musig2_of((2, 3), &[1, 2], &secp)?);
+    for version in [0, 2] {
+        let mut started = SigningPsbt::from_bytes(&honest.serialize())?;
+        let ours = started.start_musig2(&first, &secp)?;
+        let others = started.start_musig2(&rest, &secp)?;
+        let mut with_scripts = started.as_psbt().clone();
+        for (input, by_script) in with_scripts.inputs.iter_mut().zip(&by_script.inputs) {
+            input.tap_script_sigs = by_script.tap_script_sigs.clone();
+        }
+        let bytes = match version {
+            0 => with_scripts.serialize(),
+            _ => v2_for(&with_scripts, 3)?,
+        };
+        let mut request = SigningPsbt::from_bytes(&bytes)?;
+        assert_eq!(request.version(), version);
+        // One round only adds partial signatures and the other one also the final signature
+        for (ceremony, partial, complete) in [(ours, 1, 0), (others, 3, 2)] {
+            assert_eq!(signed(ceremony.finish(&mut request, &secp)?), (2, complete));
+            request = SigningPsbt::from_bytes(&request.serialize())?;
+            assert_eq!(request.version(), version);
+            for (index, input) in request.as_psbt().inputs.iter().enumerate() {
+                let kept = &by_script.inputs[index].tap_script_sigs;
+                assert_eq!((kept.len(), &input.tap_script_sigs), (3, kept));
+                let made = musig2_fields(request.as_psbt(), index, 0x1c).len();
+                assert_eq!((made, input.tap_key_sig.is_some()), (partial, complete > 0));
+            }
+        }
+        assert!(verifies(request.as_psbt().clone(), &secp));
+    }
+
+    let watch_only = musig2_of((2, 3), &[], &secp)?;
+    let mut request = SigningPsbt::from_bytes(&honest.serialize())?;
+    let error = request.sign_musig2_script(&watch_only, &secp).unwrap_err();
+    assert_eq!(error.to_string(), "No signer is loaded");
+    // Without a script, even if no input is of the wallet
+    let error = request.check_musig2(&musig2_of((2, 2), &[0], &secp)?, SpendPath::Script, &secp);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("has no script to spend"), "{error}");
     Ok(())
 }
 
@@ -1304,9 +1637,9 @@ fn musig2_signers_match_keys_without_an_origin() -> anyhow::Result<()> {
         .iter()
         .map(|seed| wallet_of(seed, ScriptType::TaprootMusig2, &secp))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let configuration = MultisigType::new(2, 2)?;
     // The multisig of the first two signers from edited keys, opened again with some signers
-    let open = |edit: Edit, loaded: &[usize]| {
+    let open = |required, edit: Edit, loaded: &[usize]| {
+        let configuration = MultisigType::new(required, 2)?;
         let keys = |key: fn(&SingleSigWalletDescriptionV0) -> DescriptorPublicKey| {
             let keys = signers[..2].iter().enumerate();
             keys.map(|(i, s)| DescriptorPublicKey::from_str(&edit(i, key(s).to_string())))
@@ -1342,30 +1675,52 @@ fn musig2_signers_match_keys_without_an_origin() -> anyhow::Result<()> {
         }..]
             .into()
     };
-    let unsigned = musig2_spend(2, &secp)?.serialize();
-    for (edit, origins) in [(all_bare, 0), (one_bare, 1)] {
-        let all = open(edit, &[0, 1])?;
+    for (required, edit, origins) in [
+        (2, all_bare, 0),
+        (2, one_bare, 1),
+        (1, all_bare, 0),
+        (1, one_bare, 2),
+    ] {
+        let open = |loaded: &[usize]| open(required, edit, loaded);
+        let mut unsigned = musig2_spend((required, 2), &secp)?;
+        // The address 0 is found without any hint
+        unsigned.inputs[0].tap_key_origins.clear();
+        let unsigned = unsigned.serialize();
+        let all = open(&[0, 1])?;
         let text = all.receiving_descriptor.to_string();
         assert_eq!(text.matches('[').count(), origins, "{text}");
         let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
         assert_eq!(psbt.sign(&all, &secp)?, 2);
         assert!(verifies(psbt.as_psbt().clone(), &secp));
 
-        let (first, second) = (open(edit, &[0])?, open(edit, &[1])?);
+        let (first, second) = (open(&[0])?, open(&[1])?);
         let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
         let of_first = psbt.start_musig2(&first, &secp)?;
         let of_second = psbt.start_musig2(&second, &secp)?;
         assert_eq!(signed(of_first.finish(&mut psbt, &secp)?), (2, 0));
         assert_eq!(signed(of_second.finish(&mut psbt, &secp)?), (2, 2));
         assert!(verifies(psbt.as_psbt().clone(), &secp));
+
+        // Either signer is enough for the script
+        for signer in [&first, &second] {
+            let mut psbt = SigningPsbt::from_bytes(&unsigned)?;
+            let made = psbt.sign_musig2_script(signer, &secp);
+            if required == 2 {
+                let error = made.unwrap_err().to_string();
+                assert!(error.contains("has no script to spend"), "{error}");
+            } else {
+                assert_eq!(made?, 2);
+                assert!(verifies(psbt.as_psbt().clone(), &secp));
+            }
+        }
     }
     let same: Edit = |_, key| key;
     let other_fingerprint: Edit = |_, key| format!("[00000001{}", &key[9..]);
     let other_account: Edit = |_, key| key.replacen("/0'/3']", "/1'/3']", 1);
-    open(same, &[0, 1])?;
+    open(2, same, &[0, 1])?;
     for (edit, loaded) in [(all_bare, 2), (other_fingerprint, 0), (other_account, 0)] {
-        open(edit, &[])?;
-        let error = open(edit, &[loaded]).err().unwrap().to_string();
+        open(2, edit, &[])?;
+        let error = open(2, edit, &[loaded]).err().unwrap().to_string();
         assert!(error.contains("Wrong signer added"), "{error}");
     }
     Ok(())
@@ -1734,14 +2089,16 @@ fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
         (ScriptType::SegwitNative, 3),
         (ScriptType::Taproot, 4),
         (ScriptType::TaprootMusig2, 1),
+        (ScriptType::TaprootMusig2, 4),
     ] {
-        let multisig = match script_type {
-            ScriptType::TaprootMusig2 => musig2_of(3, &[], &secp)?,
+        let multisig = match (script_type, origins) {
+            (ScriptType::TaprootMusig2, 1) => musig2_of((3, 3), &[], &secp)?,
             _ => multisig_of(script_type, &[], &secp)?,
         };
-        let psbt = change_candidates(&multisig.change_descriptor, &multisig.receiving_descriptor)?;
-        // Every cosigner has an origin in the change outputs, except in those of MuSig2, which only
-        // have that of the aggregate
+        let mut psbt =
+            change_candidates(&multisig.change_descriptor, &multisig.receiving_descriptor)?;
+        // Every cosigner has an origin in the change outputs, and so does the aggregate key of
+        // MuSig2, which is alone if there is no script
         let output = &psbt.outputs[1];
         assert_eq!(
             output.bip32_derivation.len() + output.tap_key_origins.len(),
@@ -1749,6 +2106,15 @@ fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
             "{script_type}"
         );
         assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
+        if script_type == ScriptType::TaprootMusig2 && origins > 1 {
+            // Either kind of origin is enough
+            for (output, of_script) in [(1, false), (2, true)] {
+                let origins = &mut psbt.outputs[output].tap_key_origins;
+                origins.retain(|_, (leaves, _)| leaves.is_empty() != of_script);
+                assert_eq!(origins.len(), if of_script { 3 } else { 1 });
+            }
+            assert_eq!(multisig.find_change_indexes(&psbt, &secp)?, PROVEN);
+        }
         // A signer alone knows neither the other keys nor how many are required
         let signer = wallet_of(SEEDS[0], script_type, &secp)?;
         assert_eq!(signer.find_change_indexes(&psbt, &secp)?, [None; 6]);

@@ -8,7 +8,7 @@ use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     anyhow::{self, bail},
     bitcoin::secp256k1::{All, Secp256k1},
-    psbt::{SigningPsbt, validate_for_signing},
+    psbt::{SigningPsbt, musig2::SpendPath, validate_for_signing},
     secrecy::SecretString,
     wallet_description::{MultiSigWalletDescriptionV0, ScriptType, SingleSigWalletDescriptionV0},
 };
@@ -20,7 +20,7 @@ use crate::{
             double_check_non_duress_password, from_input_to_round1_psbt, from_input_to_signed_psbt,
         },
         interactive::ValidateOutputFile,
-        psbt::ask_sign_non_duress,
+        psbt::{Musig2Signing, ask_sign_non_duress},
     },
     handle_input_path, handle_output_path,
 };
@@ -70,12 +70,16 @@ pub(super) fn multisig_sign(
     let suggested_output_psbt_path = from_input_to_signed_psbt(&input_path)?;
     let output_psbt_path = ask_psbt_output_file(theme, term, PROMPT, &suggested_output_psbt_path)?;
     if wallet.script_type == ScriptType::TaprootMusig2 {
-        let round1_psbt_path = if wallet.has_all_musig2_signers(secp)? {
-            None
+        let round1_psbt_path;
+        let signing = if ask_spend_path(theme, term, wallet)? == SpendPath::Script {
+            Musig2Signing::Script
+        } else if wallet.has_all_musig2_signers()? {
+            Musig2Signing::OneRound
         } else {
             let prompt = "Where to save the PSBT of the first round?";
             let suggested = from_input_to_round1_psbt(&input_path)?;
-            Some(ask_psbt_output_file(theme, term, prompt, &suggested)?)
+            round1_psbt_path = ask_psbt_output_file(theme, term, prompt, &suggested)?;
+            Musig2Signing::TwoRounds(&round1_psbt_path)
         };
         return crate::commands::psbt::musig2_sign_core(
             theme,
@@ -83,7 +87,7 @@ pub(super) fn multisig_sign(
             secp,
             wallet,
             psbt,
-            round1_psbt_path.as_deref(),
+            signing,
             &output_psbt_path,
         );
     }
@@ -96,6 +100,29 @@ pub(super) fn multisig_sign(
         &output_psbt_path,
         wallet.network,
     )
+}
+
+/// Only a hybrid has a choice
+fn ask_spend_path(
+    theme: &dyn Theme,
+    term: &Term,
+    wallet: &MultiSigWalletDescriptionV0,
+) -> anyhow::Result<SpendPath> {
+    if !wallet.has_musig2_fallback() {
+        return Ok(SpendPath::Key);
+    }
+    let item = dialoguer::Select::with_theme(theme)
+        .with_prompt("How do you want to spend?")
+        .items([
+            "Cooperative key path (MuSig2, all signers)".to_string(),
+            format!(
+                "Fallback script path ({} recovery, 1 round)",
+                wallet.configuration
+            ),
+        ])
+        .default(0)
+        .interact_on(term)?;
+    Ok([SpendPath::Key, SpendPath::Script][item])
 }
 
 fn ask_psbt_input_file(theme: &dyn Theme, term: &Term) -> anyhow::Result<(PathBuf, SigningPsbt)> {

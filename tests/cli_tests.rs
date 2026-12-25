@@ -1117,6 +1117,10 @@ fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
     let two_rounds = ["sign-psbt", "--round1-psbt-output-file", "1.psbt"];
     let two_rounds = [&two_rounds[..], &["0-v0.psbt", "2.psbt"]].concat();
     open("multisig.json", &[], &two_rounds)?.expect("Only a MuSig2 multisig is signed in two")?;
+    for path in ["key", "script"] {
+        let sign = ["sign-psbt", "--spend-path", path, "0-v0.psbt", "2.psbt"];
+        open("multisig.json", &[], &sign)?.expect("--spend-path is only for a taproot-musig2")?;
+    }
     // One signer after the other, and two at once
     for (version, wallet, sessions) in [
         (0, "multisig.json", &[&["a"][..], &["c"]][..]),
@@ -1161,17 +1165,11 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         }
         Ok(())
     };
-    let not_all = [
-        "--script-type",
-        "taproot-musig2",
-        "1-of-2",
-        "a.json",
-        "b.json",
-    ];
-    run_taproot(dir, "multisig-generate", &not_all)?.expect("needs the signatures of all")?;
+    let alone = ["--script-type", "taproot-musig2", "1-of-1", "a.json"];
+    run_taproot(dir, "multisig-generate", &alone)?.expect("needs at least two signers")?;
     // Refused before the question about keyfiles
     for command in ["singlesig-generate", "singlesig-batch-generate-export"] {
-        run_taproot(dir, command, &not_all[..2])?.expect("is only for multisigs")?;
+        run_taproot(dir, command, &alone[..2])?.expect("is only for multisigs")?;
     }
 
     let mut s = run_taproot(dir, "interactive", &[])?;
@@ -1183,6 +1181,7 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
             ("How many total signatures", "2\n"),
             ("How many required signatures", "2\n"),
             ("Pick an address type", "jj\n"),
+            ("There is no other way to spend", ""),
             ("(1/2)", &pick("a.json", "")?),
             ("(2/2)", &pick("b.json", "")?),
             ("Where to save the encrypted output file?", "\n"),
@@ -1357,15 +1356,19 @@ fn test_musig2_multisig_of_keys_without_origins() -> anyhow::Result<()> {
     let two_rounds = ["sign-psbt", "--round1-psbt-output-file", "1.psbt"];
     let two_rounds = [&two_rounds[..], &sign[1..]].concat();
     let same = [&two_rounds[..2], &["signed.psbt"], &sign[1..]].concat();
+    let by_script = [&["sign-psbt", "--spend-path", "script"], &sign[1..]].concat();
     // None of these gets to the review
     let refused = [
+        (&["a", "b"][..], &by_script[..], "has no script path"),
         (
-            &["a", "b"][..],
-            &two_rounds[..],
+            &["a", "b"],
+            &two_rounds,
             "only used when signing in two rounds",
         ),
         (&["a"], &sign, "already exists"),
         (&[], &two_rounds, "No signer is loaded"),
+        // Whatever is left there
+        (&[], &sign, "No signer is loaded"),
         (&["a"], &same, "must have different file names"),
     ];
     std::thread::scope(|scope| {
@@ -1375,13 +1378,127 @@ fn test_musig2_multisig_of_keys_without_origins() -> anyhow::Result<()> {
         let mut results = sessions.into_iter().map(|s| s.join().unwrap());
         results.try_for_each(|result| result)
     })?;
-    let mut s = open(&["a", "b"], &sign)?;
+    // The only path may be named too
+    let by_key = [&["sign-psbt", "--spend-path", "key"], &sign[1..]].concat();
+    let mut s = open(&["a", "b"], &by_key)?;
     confirm_spend_to_change(&mut s)?;
     s.expect("Signed 1 inputs, and 1 of them")?;
     s.expect(Eof)?;
     assert_eq!(witness_size(&dir.join("signed.psbt"), 0)?, 1);
     assert_eq!(fs::read(left)?, b"left");
     assert!(!dir.join("1.psbt").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_hybrid_multisig_spends_by_either_path() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    generate_taproot_signers(dir, &["a", "b", "c"])?;
+    let output = ["--encrypted-wallet-output-file", "multisig"];
+    let json = ["--json-output-file", "multisig.json"];
+    let options = ["--keyfile", "a.json", "--script-type", "taproot-musig2"];
+    let keys = ["2-of-3", "a.json", "b.json", "c.json"];
+    let args = [&options[..], &output, &json, &keys].concat();
+    run_taproot(dir, "multisig-generate", &args)?.expect(Eof)?;
+    let info: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("multisig.json"))?)?;
+    assert_eq!(info["script_type"], "taproot-musig2");
+    let descriptor = info["receiving_output_descriptor"].as_str().unwrap();
+    assert!(
+        descriptor.contains(")/0/*,sortedmulti_a(2,["),
+        "{descriptor}"
+    );
+    let unsigned = spend_to_change(&info)?;
+    save_psbt_file(&unsigned, &dir.join("v0.psbt"))?;
+    fs::write(dir.join("v2.psbt"), v2_of(&unsigned)?)?;
+    let open = |wallet: &str, signers: &[&str], action: &[&str]| {
+        open_taproot_multisig(dir, wallet, signers, action)
+    };
+
+    // All the signers use the key path if nothing else is asked for
+    let sign = ["sign-psbt", "v2.psbt", "key.psbt"];
+    let mut s = open("multisig", &["a", "b", "c"], &sign)?;
+    confirm_spend_to_change(&mut s)?;
+    s.expect("Signed 1 inputs, and 1 of them")?;
+    s.expect(Eof)?;
+    assert_eq!(witness_size(&dir.join("key.psbt"), 2)?, 1);
+
+    // With some of them it has two rounds, unless they use the script
+    let mut s = open("multisig", &["a"], &["sign-psbt", "v0.psbt", "no.psbt"])?;
+    confirm_spend_to_change(&mut s)?;
+    s.expect("by the script path, which needs only 2 signers")?;
+    s.expect("PSBT with the nonces of all the signers")?;
+    send(&mut s, "\n")?;
+    s.expect("Cancelled")?;
+    s.expect(Eof)?;
+    let by_script = ["sign-psbt", "--spend-path", "script"];
+    let two_rounds = ["--round1-psbt-output-file", "1.psbt", "v0.psbt", "no.psbt"];
+    // Before the wallet is opened
+    let two_rounds = [&by_script[..], &two_rounds].concat();
+    open("multisig", &[], &two_rounds)?.expect("can't be used with --spend-path script")?;
+    let unknown = ["sign-psbt", "--spend-path", "both", "v0.psbt", "no.psbt"];
+    open("multisig", &[], &unknown)?.expect("unknown spend path: both")?;
+    assert!(!dir.join("no.psbt").exists());
+    for (signer, from, to) in [("c", "v2.psbt", "c.psbt"), ("a", "c.psbt", "ca.psbt")] {
+        let files = [from, to];
+        let mut s = open(
+            "multisig.json",
+            &[signer],
+            &[&by_script[..], &files].concat(),
+        )?;
+        confirm_spend_to_change(&mut s)?;
+        s.expect("Made 1 signatures for the script")?;
+        s.expect(Eof)?;
+    }
+    assert_eq!(witness_size(&dir.join("ca.psbt"), 2)?, 5);
+    // What others sign by the script isn't signed by the key
+    let sign = ["sign-psbt", "c.psbt", "no.psbt"];
+    open("multisig", &["a"], &sign)?.expect("already has signatures for the script path")?;
+
+    // Interactively: a, a.json, b, b.json, c, c.json, c.psbt, ca.psbt, key.psbt, multisig,
+    // multisig.json, v0.psbt, v0_round1.psbt and v2.psbt
+    let mut s = run_taproot(dir, "interactive", &[])?;
+    let mut answers = vec![
+        ("Pick an option", "jjj\n"),
+        ("Select", "jjjjjjjjjjj\n"),
+        ("How many signers", "4\n"),
+        ("This wallet takes at most 3 signers", ""),
+        ("How many signers", "3\n"),
+    ];
+    let signer = |file| {
+        [
+            ("Select", file),
+            ("Have you used a keyfile when generating this wallet?", "n"),
+            ("Select one (leave the default if unsure)", "k\n"),
+            ("Enable duress feature for this wallet?", "n"),
+            ("Password:", TAPROOT_PASSWORD),
+            ("Confirm password:", TAPROOT_PASSWORD),
+        ]
+    };
+    answers.extend(["j\n", "jjj\n", "jjjjj\n"].iter().flat_map(|f| signer(*f)));
+    answers.extend([
+        ("Pick an option", "jjj\n"),
+        ("Select a .psbt file", "jjjj\n"),
+        ("Where to save the signed PSBT?", "\n"),
+        ("How do you want to spend?", "j"),
+        ("Fallback script path (2-of-3 recovery, 1 round)", "\n"),
+    ]);
+    for (prompt, keys) in answers {
+        s.expect(prompt)?;
+        if prompt.ends_with("assword:") {
+            send_password(&mut s, keys)?;
+        } else {
+            send(&mut s, keys)?;
+        }
+    }
+    confirm_spend_to_change(&mut s)?;
+    s.expect("Made 3 signatures for the script")?;
+    s.expect("Select another action?")?;
+    send(&mut s, "n")?;
+    s.expect(Eof)?;
+    assert_eq!(witness_size(&dir.join("v0_signed.psbt"), 0)?, 5);
     Ok(())
 }
 
@@ -1431,9 +1548,16 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     // The script type comes before the signers, so a wrong one can be replaced
     run(&[
         ("Pick an option", "j\n"),
-        ("Other", "\n"),
+        ("Other", "jj\n"),
+        ("How many total signatures", "1\n"),
+        ("How many required signatures", "1\n"),
         ("Pick an address type", "jj\n"),
-        ("needs the signatures of all", ""),
+        ("needs at least two signers", ""),
+        ("Pick an address type", ""),
+    ])?;
+    run(&[
+        ("Pick an option", "j\n"),
+        ("Other", "\n"),
         ("Pick an address type", "j\n"),
         ("(1/3)", "jjjj\n"),
         ("is the public info of a segwit-native wallet", ""),

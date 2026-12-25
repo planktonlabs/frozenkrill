@@ -9,7 +9,11 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{SigningPsbt, SigningWallet, musig2::SecondRound, validate_for_signing, verified_fee},
+    psbt::{
+        SigningPsbt, SigningWallet,
+        musig2::{SecondRound, SpendPath},
+        validate_for_signing, verified_fee,
+    },
     wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet, ScriptType},
 };
 
@@ -140,8 +144,18 @@ pub(super) fn sign_core(
     }
 }
 
-/// Signs for a MuSig2 multisig: in one round, which needs all the signers, or in two if there is a
-/// path for the PSBT of the first one. Nothing is done with a private key before the user confirms
+/// How a MuSig2 multisig is signed
+#[derive(Clone, Copy)]
+pub(super) enum Musig2Signing<'a> {
+    /// All the signers are loaded
+    OneRound,
+    /// Has the path for the PSBT of the first round
+    TwoRounds(&'a Path),
+    /// By the script of a hybrid
+    Script,
+}
+
+/// Signs for a MuSig2 multisig. Nothing is done with a private key before the user confirms
 /// the PSBT.
 pub(super) fn musig2_sign_core(
     theme: &dyn Theme,
@@ -149,16 +163,20 @@ pub(super) fn musig2_sign_core(
     secp: &Secp256k1<All>,
     wallet: &MultiSigWalletDescriptionV0,
     mut psbt: SigningPsbt,
-    round1_psbt_output_file_path: Option<&Path>,
+    signing: Musig2Signing,
     signed_psbt_output_file_path: &Path,
 ) -> anyhow::Result<()> {
     ensure!(wallet.has_signers(), "No signer is loaded");
+    let spend_path = match signing {
+        Musig2Signing::OneRound | Musig2Signing::TwoRounds(_) => SpendPath::Key,
+        Musig2Signing::Script => SpendPath::Script,
+    };
     ensure!(
-        psbt.check_musig2(wallet, secp)? > 0,
+        psbt.check_musig2(wallet, spend_path, secp)? > 0,
         "This PSBT file has no input of this wallet"
     );
     ensure!(
-        round1_psbt_output_file_path != Some(signed_psbt_output_file_path),
+        !matches!(signing, Musig2Signing::TwoRounds(path) if path == signed_psbt_output_file_path),
         "The PSBTs of the two rounds must have different file names"
     );
     for line in review_lines(psbt.as_psbt(), wallet, wallet.network, secp)? {
@@ -171,48 +189,67 @@ pub(super) fn musig2_sign_core(
     {
         return Ok(());
     }
-    let (signed, complete) = if let Some(round1_psbt_output_file_path) =
-        round1_psbt_output_file_path
-    {
-        let mut ceremony = psbt.start_musig2(wallet, secp)?;
-        psbt.save(round1_psbt_output_file_path)?;
-        log::info!("Saved the PSBT of the first round to {round1_psbt_output_file_path:?}");
-        eprintln!("Not all the signers are here, so signing takes two rounds:");
-        eprintln!("1. Each of the other signers has to add its public nonces to the PSBT.");
-        eprintln!("2. Then enter here the PSBT that has the nonces of all of them.");
-        eprintln!(
-            "Keep this program open for round 2. Its secret nonces exist only in memory, so closing it means starting again."
-        );
-        eprintln!(
-            "Do not snapshot, clone, or hibernate this machine while waiting: reusing a nonce reveals the private key."
-        );
-        loop {
-            let input = dialoguer::Input::<String>::with_theme(theme)
-                .with_prompt("PSBT with the nonces of all the signers (empty to cancel)")
-                .allow_empty(true)
-                .interact_text_on(term)?;
-            if input.trim().is_empty() {
-                bail!("Cancelled. The secret nonces were erased");
+    let done = match signing {
+        Musig2Signing::OneRound => {
+            let signed = psbt.sign(wallet, secp)?;
+            key_path_summary(signed, signed)
+        }
+        Musig2Signing::Script => {
+            let made = psbt.sign_musig2_script(wallet, secp)?;
+            format!(
+                "Made {made} signatures for the script, which needs those of {} signers for each input",
+                wallet.configuration.required
+            )
+        }
+        Musig2Signing::TwoRounds(round1_psbt_output_file_path) => {
+            let mut ceremony = psbt.start_musig2(wallet, secp)?;
+            psbt.save(round1_psbt_output_file_path)?;
+            log::info!("Saved the PSBT of the first round to {round1_psbt_output_file_path:?}");
+            eprintln!("Not all the signers are here, so signing takes two rounds:");
+            eprintln!("1. Each of the other signers has to add its public nonces to the PSBT.");
+            eprintln!("2. Then enter here the PSBT that has the nonces of all of them.");
+            eprintln!(
+                "Keep this program open for round 2. Its secret nonces exist only in memory, so closing it means starting again."
+            );
+            eprintln!(
+                "Do not snapshot, clone, or hibernate this machine while waiting: reusing a nonce reveals the private key."
+            );
+            if wallet.has_musig2_fallback() {
+                eprintln!(
+                    "If a signer isn't available, cancel and sign the original PSBT by the script path, which needs only {} signers.",
+                    wallet.configuration.required
+                );
             }
-            let opened = handle_input_path(input.trim()).and_then(|path| SigningPsbt::open(&path));
-            psbt = match opened {
-                Ok(psbt) => psbt,
-                Err(e) => {
-                    log::error!("Error reading PSBT: {e:#}");
-                    continue;
+            loop {
+                let input = dialoguer::Input::<String>::with_theme(theme)
+                    .with_prompt("PSBT with the nonces of all the signers (empty to cancel)")
+                    .allow_empty(true)
+                    .interact_text_on(term)?;
+                if input.trim().is_empty() {
+                    bail!("Cancelled. The secret nonces were erased");
                 }
-            };
-            match ceremony.finish(&mut psbt, secp)? {
-                SecondRound::Signed { signed, complete } => break (signed, complete),
-                SecondRound::Incomplete(same, problem) => {
-                    log::error!("{problem:#}. Nothing was signed, so you can enter another PSBT");
-                    ceremony = *same;
+                let opened =
+                    handle_input_path(input.trim()).and_then(|path| SigningPsbt::open(&path));
+                psbt = match opened {
+                    Ok(psbt) => psbt,
+                    Err(e) => {
+                        log::error!("Error reading PSBT: {e:#}");
+                        continue;
+                    }
+                };
+                match ceremony.finish(&mut psbt, secp)? {
+                    SecondRound::Signed { signed, complete } => {
+                        break key_path_summary(signed, complete);
+                    }
+                    SecondRound::Incomplete(same, problem) => {
+                        log::error!(
+                            "{problem:#}. Nothing was signed, so you can enter another PSBT"
+                        );
+                        ceremony = *same;
+                    }
                 }
             }
         }
-    } else {
-        let signed = psbt.sign(wallet, secp)?;
-        (signed, signed)
     };
     // The nonces are gone, so losing the signatures now would mean another ceremony
     let mut path = signed_psbt_output_file_path.to_path_buf();
@@ -224,8 +261,33 @@ pub(super) fn musig2_sign_core(
             .into();
     }
     log::info!("Saved signed PSBT to {path:?}");
-    log::info!("Signed {signed} inputs, and {complete} of them have the signatures of all signers");
+    log::info!("{done}");
     Ok(())
+}
+
+fn key_path_summary(signed: usize, complete: usize) -> String {
+    format!("Signed {signed} inputs, and {complete} of them have the signatures of all signers")
+}
+
+/// The path to spend by, if it's the kind of multisig that has a choice or that signs with MuSig2.
+fn choose_spend_path(
+    wallet: &MultiSigWalletDescriptionV0,
+    requested: Option<SpendPath>,
+) -> anyhow::Result<Option<SpendPath>> {
+    if wallet.script_type != ScriptType::TaprootMusig2 {
+        ensure!(
+            requested.is_none(),
+            "--spend-path is only for a taproot-musig2 multisig, and this one is {}",
+            wallet.script_type
+        );
+        return Ok(None);
+    }
+    ensure!(
+        requested != Some(SpendPath::Script) || wallet.has_musig2_fallback(),
+        "This {} MuSig2 multisig has no script path: all its signers must sign, with --spend-path key",
+        wallet.configuration
+    );
+    Ok(Some(requested.unwrap_or(SpendPath::Key)))
 }
 
 pub(crate) fn singlesig_sign_non_interactive(
@@ -279,6 +341,10 @@ pub(crate) fn multisig_sign_non_interactive(
     open_args: &MultisigOpenArgs,
     args: &MultisigSignPsbtArgs,
 ) -> anyhow::Result<()> {
+    ensure!(
+        args.spend_path != Some(SpendPath::Script) || args.round1_psbt_output_file.is_none(),
+        "--round1-psbt-output-file can't be used with --spend-path script, which has a single round"
+    );
     let input_psbt_file_path = handle_input_path(&args.common.input_psbt_file)?;
     let psbt = SigningPsbt::open(&input_psbt_file_path)?;
     validate_for_signing(psbt.as_psbt())?;
@@ -295,19 +361,25 @@ pub(crate) fn multisig_sign_non_interactive(
         None => None,
     };
     let wallet = open_multisig_wallet_non_interactive(theme, term, secp, ic, open_args)?;
-    if wallet.script_type == ScriptType::TaprootMusig2 {
-        let round1_psbt_output_file_path = if wallet.has_all_musig2_signers(secp)? {
+    if let Some(spend_path) = choose_spend_path(&wallet, args.spend_path)? {
+        // Before the file of a first round that can't take place is asked for
+        ensure!(wallet.has_signers(), "No signer is loaded");
+        let round1_path;
+        let signing = if spend_path == SpendPath::Script {
+            Musig2Signing::Script
+        } else if wallet.has_all_musig2_signers()? {
             ensure!(
                 round1_psbt_output_file_path.is_none(),
                 "--round1-psbt-output-file is only used when signing in two rounds, but all the signers are loaded"
             );
-            None
+            Musig2Signing::OneRound
         } else {
-            Some(match round1_psbt_output_file_path {
+            round1_path = match round1_psbt_output_file_path {
                 Some(path) => path,
                 None => handle_output_path(&from_input_to_round1_psbt(&input_psbt_file_path)?)?
                     .to_path_buf(),
-            })
+            };
+            Musig2Signing::TwoRounds(&round1_path)
         };
         return musig2_sign_core(
             theme,
@@ -315,7 +387,7 @@ pub(crate) fn multisig_sign_non_interactive(
             secp,
             &wallet,
             psbt,
-            round1_psbt_output_file_path.as_deref(),
+            signing,
             &signed_psbt_output_file_path,
         );
     }

@@ -86,12 +86,12 @@ impl MultisigType {
         Ok(Self { required, total })
     }
 
-    /// MuSig2 has no signatures by only some of the signers
+    /// MuSig2 is for several signers. If fewer than all are required, they sign with a script.
     pub fn ensure_fits(&self, script_type: ScriptType) -> anyhow::Result<()> {
         ensure!(
             script_type != ScriptType::TaprootMusig2
-                || (self.required == self.total && self.total > 1),
-            "A MuSig2 multisig needs the signatures of all its signers, like 2-of-2 or 3-of-3, not {self}. Use the script type 'taproot' for {self}"
+                || (self.total > 1 && (1..=self.total).contains(&self.required)),
+            "A MuSig2 multisig needs at least two signers, like 2-of-2 or 2-of-3, not {self}"
         );
         Ok(())
     }
@@ -163,7 +163,8 @@ pub enum ScriptType {
     SegwitNative,
     /// The key path for a singlesig, and a script for a multisig
     Taproot,
-    /// Only for a multisig, whose signers are [`ScriptType::Taproot`] wallets
+    /// Only for a multisig, whose signers are [`ScriptType::Taproot`] wallets. All of them sign by the
+    /// key path. If fewer are required, those can sign by a script.
     TaprootMusig2,
 }
 
@@ -672,9 +673,20 @@ impl SingleSigWalletDescriptionV0 {
         }
     }
 
-    /// The key pair of the multisig account itself, which signs with MuSig2
-    pub(crate) fn multisig_keypair(&self, secp: &Secp256k1<All>) -> ErasedKeypair {
-        ErasedKeypair(self.multisig_xpriv.expose_secret().0.to_keypair(secp))
+    /// The public key of the multisig account, which takes part in MuSig2
+    pub(crate) fn multisig_public_key(&self) -> bitcoin::secp256k1::PublicKey {
+        self.multisig_xpub.public_key
+    }
+
+    /// The key pair at a path below the multisig account. That of the account itself signs with MuSig2.
+    pub(crate) fn multisig_keypair(
+        &self,
+        path: &[ChildNumber],
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<ErasedKeypair> {
+        let key = &self.multisig_xpriv.expose_secret().0;
+        let key = Zeroizing::new(WExtendedPrivKey(key.derive_priv(secp, &path)?));
+        Ok(ErasedKeypair(key.0.to_keypair(secp)))
     }
 
     pub fn receiving_multisig_public_descriptor(&self) -> DescriptorPublicKey {
@@ -2476,21 +2488,25 @@ mod tests {
         use EncryptedWalletVersion::*;
         let secp = get_secp(&mut rand::rng());
         let (script, musig) = (ScriptType::Taproot, ScriptType::TaprootMusig2);
-        for (network, script_type, compact) in [
-            (Network::Bitcoin, script, V0CompactMainnetTaproot),
-            (Network::Testnet, script, V0CompactTestnetTaproot),
-            (Network::Bitcoin, musig, V0CompactMainnetTaprootMusig2),
-            (Network::Testnet, musig, V0CompactTestnetTaprootMusig2),
+        for (network, script_type, required, compact) in [
+            (Network::Bitcoin, script, 2, V0CompactMainnetTaproot),
+            (Network::Testnet, script, 2, V0CompactTestnetTaproot),
+            (Network::Bitcoin, musig, 3, V0CompactMainnetTaprootMusig2),
+            (Network::Testnet, musig, 3, V0CompactTestnetTaprootMusig2),
+            (Network::Bitcoin, musig, 2, V0CompactMainnetTaprootMusig2),
+            (Network::Testnet, musig, 1, V0CompactTestnetTaprootMusig2),
         ] {
             let (path, prefix) = match network {
                 Network::Bitcoin => ("/48'/0'/0'/3']xpub", "bc1p"),
                 _ => ("/48'/1'/0'/3']tpub", "tb1p"),
             };
-            let (required, form) = match script_type {
-                ScriptType::TaprootMusig2 => (3, "tr(musig(["),
+            // A hybrid names the keys again in its script
+            let (form, named) = match (script_type, required) {
+                (ScriptType::TaprootMusig2, 3) => ("tr(musig([", 3),
+                (ScriptType::TaprootMusig2, _) => ("tr(musig([", 6),
                 _ => (
-                    2,
                     "tr(50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0,sortedmulti_a(2,[",
+                    3,
                 ),
             };
             let configuration = MultisigType::new(required, 3)?;
@@ -2522,7 +2538,7 @@ mod tests {
                 assert!(json.first_address.starts_with(prefix));
                 let text = &json.receiving_output_descriptor;
                 assert!(text.starts_with(form), "{text}");
-                assert_eq!(text.matches(path).count(), 3);
+                assert_eq!(text.matches(path).count(), named);
                 let open = |script_type| {
                     MultiSigWalletDescriptionV0::generate_from_ddpks(
                         signers.clone(),
@@ -2645,6 +2661,40 @@ mod tests {
     }
 
     #[test]
+    fn musig2_signers_are_counted_once_by_their_public_keys() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let network = Network::Bitcoin;
+        let mut signers = (0..3)
+            .map(|seed| signer(seed, network, ScriptType::Taproot, &secp))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // Before the user confirms anything, no private key may be read. These aren't of the wallet
+        for signer in &mut signers {
+            let other = bitcoin::bip32::Xpriv::new_master(network, &[7; 32])?;
+            signer.multisig_xpriv = Secret::from(Box::new(WExtendedPrivKey(other)));
+        }
+        for required in [2, 3] {
+            let mut wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+                inputs_of(signers.clone()),
+                MultisigType::new(required, 3)?,
+                network,
+                ScriptType::TaprootMusig2,
+            )?;
+            for (loaded, all) in [
+                (&[][..], false),
+                (&[0, 1], false),
+                (&[0, 0, 0], false),
+                (&[2, 1, 2], false),
+                (&[2, 0, 1], true),
+                (&[0, 1, 1, 2], true),
+            ] {
+                wallet.inputs.signers = loaded.iter().map(|i| signers[*i].clone()).collect();
+                assert_eq!(wallet.has_all_musig2_signers()?, all, "{loaded:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn musig2_multisig_keys_and_signers_are_validated() -> anyhow::Result<()> {
         use Network::{Bitcoin, Testnet};
         use ScriptType::{SegwitNative, Taproot, TaprootMusig2};
@@ -2663,12 +2713,34 @@ mod tests {
                 TaprootMusig2,
             )
         };
-        for (required, total) in [(2, 3), (1, 3), (1, 1)] {
-            let error = wallet(MultisigType::new(required, total)?).err().unwrap();
-            assert!(error.to_string().contains("all its signers"), "{error}");
+        let error = wallet(MultisigType::new(1, 1)?).err().unwrap();
+        assert!(error.to_string().contains("at least two signers"));
+        for required in [1, 2] {
+            let error = wallet(MultisigType::new(required, 2)?).err().unwrap();
+            assert!(error.to_string().contains("expected 2 keys but got 3"));
         }
-        let error = wallet(MultisigType::new(2, 2)?).err().unwrap();
-        assert!(error.to_string().contains("expected 2 keys but got 3"));
+        // Both descriptors must need the signatures that the configuration says
+        let wallets = [1, 2, 3].map(|k| (k, wallet(MultisigType::new(k, 3).unwrap()).unwrap()));
+        for ((a, receiving), (b, change)) in wallets.iter().cartesian_product(&wallets) {
+            for required in 1..=3 {
+                let opened = MultiSigWalletDescriptionV0::generate_from_ddpks(
+                    signers.clone(),
+                    receiving.receiving_descriptor.clone(),
+                    change.change_descriptor.clone(),
+                    MultisigType::new(required, 3)?,
+                    Bitcoin,
+                    TaprootMusig2,
+                );
+                let error = opened.err().map(|e| e.to_string());
+                match error {
+                    None => assert_eq!([*a, *b], [required; 2]),
+                    Some(error) => {
+                        assert_ne!([*a, *b], [required; 2], "{error}");
+                        assert!(error.contains("doesn't have the descriptor"), "{error}");
+                    }
+                }
+            }
+        }
         let error = signer(0, Bitcoin, TaprootMusig2, &secp).err().unwrap();
         assert!(error.to_string().contains("only for multisigs"), "{error}");
 

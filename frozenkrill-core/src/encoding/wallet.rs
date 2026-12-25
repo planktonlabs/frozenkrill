@@ -285,9 +285,11 @@ pub fn serialize_descriptor_descriptor_pk(
             return serialize_sorted_multi(required, keys, w);
         }
         OutputDescriptor::MusigTr(d) => {
-            VarInt(6).serialize(w)?;
+            // The keys of a hybrid are stored once, although its script has them too
+            let fallback = d.fallback_required();
+            VarInt(if fallback.is_some() { 7 } else { 6 }).serialize(w)?;
             VarInt::from(d.branch()).serialize(w)?;
-            return serialize_sorted_multi(d.keys().len(), d.keys(), w);
+            return serialize_sorted_multi(fallback.unwrap_or(d.keys().len()), d.keys(), w);
         }
     };
     match d {
@@ -365,12 +367,19 @@ pub fn deserialize_descriptor_descriptor_pk(
             return SortedTr::new(internal_key, keys.k(), keys.into_data())
                 .map(OutputDescriptor::SortedTr);
         }
-        VarInt(6) => {
+        VarInt(tag @ (6 | 7)) => {
             let branch = VarInt::deserialize(r)?.0.try_into()?;
             let keys: miniscript::Threshold<_, MAX_SORTED_MULTI_A_KEYS> =
                 deserialize_sorted_multi(r)?;
-            ensure!(keys.k() == keys.n(), "Every key of a MuSig2 must sign");
-            return MusigTr::new(keys.into_data(), branch).map(OutputDescriptor::MusigTr);
+            // Each descriptor has a single encoding
+            ensure!(
+                (keys.k() < keys.n()) == (tag == 7),
+                "A MuSig2 descriptor with the tag {tag} can't need {} of {} keys",
+                keys.k(),
+                keys.n()
+            );
+            let fallback = (tag == 7).then_some(keys.k());
+            return MusigTr::new(keys.into_data(), branch, fallback).map(OutputDescriptor::MusigTr);
         }
         kind => bail!("Unsupported descriptor tag {kind:?}"),
     };
@@ -444,6 +453,14 @@ mod tests {
                 format!("tr(musig({},{})/1/*)", xpub(0), xpub(1)),
                 &[6, 1, 2, 2][..],
             ),
+            (
+                format!(
+                    "tr(musig({0},{1})/1/*,sortedmulti_a(1,{0}/1/*,{1}/1/*))",
+                    xpub(0),
+                    xpub(1)
+                ),
+                &[7, 1, 1, 2][..],
+            ),
         ] {
             let descriptor = OutputDescriptor::from_str(&text)?;
             let mut writer = BufWriter::new(Vec::new());
@@ -490,24 +507,39 @@ mod tests {
         let error = decode(&repeated).expect_err("the same key twice");
         assert!(error.to_string().contains("repeated pubkeys"), "{error}");
         // tr(musig(a,b)/0/*): the tag, the branch, the threshold and the number of keys
-        let bytes = encode(&format!("tr(musig({},{})/0/*)", xpub(0), xpub(1)))?;
+        let (a_key, b_key) = (xpub(0), xpub(1));
+        let bytes = encode(&format!("tr(musig({a_key},{b_key})/0/*)"))?;
         assert_eq!(bytes[..4], [6, 0, 2, 2]);
-        assert!(decode(&bytes).is_ok());
-        for len in 0..bytes.len() {
-            assert!(decode(&bytes[..len]).is_err(), "{len} bytes");
-        }
-        // 254 introduces a number of 4 bytes, 2^31 in this case
-        let hardened = [&[6, 254, 0, 0, 0, 0x80], &bytes[2..]].concat();
-        let key = 4..4 + (bytes.len() - 4) / 2;
-        let mut repeated = bytes.clone();
-        repeated.copy_within(key.clone(), key.end);
-        for bad in [
-            hardened,
-            repeated,
-            [&[6, 0, 1, 2], &bytes[4..]].concat(),
-            [&[6, 0, 0, 0], &bytes[4..]].concat(),
-        ] {
-            assert!(decode(&bad).is_err(), "{:?}", &bad[..6]);
+        // The same with ,sortedmulti_a(1,a/0/*,b/0/*) has the same keys, once
+        let hybrid = encode(&format!(
+            "tr(musig({a_key},{b_key})/0/*,sortedmulti_a(1,{a_key}/0/*,{b_key}/0/*))"
+        ))?;
+        assert_eq!(hybrid, [&[7, 0, 1, 2], &bytes[4..]].concat());
+        for bytes in [bytes, hybrid] {
+            assert!(decode(&bytes).is_ok());
+            for len in 0..bytes.len() {
+                assert!(decode(&bytes[..len]).is_err(), "{len} bytes");
+            }
+            // 254 introduces a number of 4 bytes, 2^31 in this case
+            let hardened = [&[bytes[0], 254, 0, 0, 0, 0x80], &bytes[2..]].concat();
+            let key = 4..4 + (bytes.len() - 4) / 2;
+            let mut repeated = bytes.clone();
+            repeated.copy_within(key.clone(), key.end);
+            let with_header = |header: [u8; 4]| [&header, &bytes[4..]].concat();
+            for bad in [
+                hardened,
+                repeated,
+                with_header([6, 0, 1, 2]),
+                with_header([6, 0, 0, 0]),
+                with_header([7, 0, 0, 2]),
+                with_header([7, 0, 2, 2]),
+                with_header([7, 0, 3, 2]),
+                with_header([7, 0, 1, 1]),
+                with_header([7, 0, 0, 0]),
+                with_header([8, 0, 1, 2]),
+            ] {
+                assert!(decode(&bad).is_err(), "{:?}", &bad[..6]);
+            }
         }
         // The codec has no form for other scripts, so it must not write them
         for text in [

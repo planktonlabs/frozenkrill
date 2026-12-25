@@ -9,16 +9,18 @@ const AGGREGATE: &str = "030b58e337aa4d3852a8c29387c42408d8cfbe3a613a5e397e0a9f0
 /// Returns how many partial signatures it has.
 fn check_signatures(psbt: &Psbt, key: SpendKey, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
     let prevouts = spent_outputs(psbt).context("a spent output is missing")?;
-    let (sighash_type, message) = message(psbt, &prevouts, 0)?;
+    let (sighash_type, message) = message(psbt, &prevouts, 0, None)?;
     assert_eq!(key.script_pubkey(), prevouts[0].script_pubkey);
     let input = OwnedInput {
         index: 0,
+        path: [ChildNumber::from(0); 2],
+        script: None,
         aggregate: AGGREGATE.parse()?,
         key,
         sighash_type,
         message,
     };
-    input.check(&psbt.inputs[0])?;
+    input.check(&psbt.inputs[0], secp)?;
     let Ok(sessions) = sessions(std::slice::from_ref(&input), &[vec![]], psbt) else {
         let nonces = psbt.inputs[0].unknown.keys();
         assert_eq!(nonces.filter(|k| k.type_value == PUBLIC_NONCE).count(), 0);
@@ -138,7 +140,7 @@ fn bip373_vectors() -> anyhow::Result<()> {
             let (_, (_, path)) = &psbt.inputs[0].tap_key_origins[&internal];
             let path: &[ChildNumber] = path.as_ref();
             assert_eq!(path.is_empty(), !case.contains("derived"), "{case}");
-            check_signatures(&psbt, key.spend_key(path, &secp)?, &secp)
+            check_signatures(&psbt, key.spend_key(path, None, &secp)?, &secp)
         };
         spends.push(signatures.with_context(|| case.to_owned())?);
     }
