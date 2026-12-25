@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{BufReader, BufWriter, Read, Write},
     mem::size_of,
     path::Path,
@@ -33,6 +33,7 @@ use crate::{
     ms_ddpk_to_dpks, ms_dpks_to_ddpk,
     output_descriptor::OutputDescriptor,
     psbt::{
+        ErasedKeypair, musig2,
         sealed::{Sealed, SignatureCounts},
         sign_psbt, sign_psbt_inputs,
     },
@@ -671,6 +672,11 @@ impl SingleSigWalletDescriptionV0 {
         }
     }
 
+    /// The key pair of the multisig account itself, which signs with MuSig2
+    pub(crate) fn multisig_keypair(&self, secp: &Secp256k1<All>) -> ErasedKeypair {
+        ErasedKeypair(self.multisig_xpriv.expose_secret().0.to_keypair(secp))
+    }
+
     pub fn receiving_multisig_public_descriptor(&self) -> DescriptorPublicKey {
         match self.script_type {
             ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => {
@@ -1177,28 +1183,43 @@ impl MultiSigWalletDescriptionV0 {
         &self,
         input: &Input,
         spent: &TxOut,
-        scanned: &mut Option<HashSet<ScriptBuf>>,
+        scanned: &mut Option<HashMap<ScriptBuf, (u32, u32)>>,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<bool> {
         if input.bip32_derivation.is_empty() && input.tap_key_origins.is_empty() {
             return Ok(false);
         }
-        let scripts = |start, quantity| -> anyhow::Result<HashSet<ScriptBuf>> {
+        Ok(self.locate(input, spent, scanned, secp)?.is_some())
+    }
+
+    /// The branch (0 for receiving and 1 for change) and the index of the address of this wallet
+    /// that an input spends.
+    pub(crate) fn locate(
+        &self,
+        input: &Input,
+        spent: &TxOut,
+        scanned: &mut Option<HashMap<ScriptBuf, (u32, u32)>>,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<Option<(u32, u32)>> {
+        let scripts = |start, quantity| -> anyhow::Result<HashMap<ScriptBuf, (u32, u32)>> {
             let receiving = self.derive_receiving_addresses(start, quantity, secp)?;
             let change = self.derive_change_addresses(start, quantity, secp)?;
-            let addresses = receiving.iter().chain(&change);
-            Ok(addresses.map(|a| a.address.script_pubkey()).collect())
+            let receiving = receiving.iter().map(|a| (0, a));
+            let addresses = receiving.chain(change.iter().map(|a| (1, a)));
+            Ok(addresses
+                .map(|(branch, a)| (a.address.script_pubkey(), (branch, a.index)))
+                .collect())
         };
         for index in suggested_indexes(&input.bip32_derivation, &input.tap_key_origins) {
-            if scripts(index, 1)?.contains(&spent.script_pubkey) {
-                return Ok(true);
+            if let Some(found) = scripts(index, 1)?.get(&spent.script_pubkey) {
+                return Ok(Some(*found));
             }
         }
         let scanned = match scanned {
             Some(scanned) => scanned,
             None => scanned.insert(scripts(0, CHANGE_SCAN_QUANTITY)?),
         };
-        Ok(scanned.contains(&spent.script_pubkey))
+        Ok(scanned.get(&spent.script_pubkey).copied())
     }
 
     pub fn has_signers(&self) -> bool {
@@ -1282,6 +1303,9 @@ impl Sealed for MultiSigWalletDescriptionV0 {
         psbt: &mut Psbt,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<SignatureCounts> {
+        if self.script_type == ScriptType::TaprootMusig2 {
+            return musig2::sign_with_all(psbt, self, secp);
+        }
         let keys = self
             .inputs
             .signers

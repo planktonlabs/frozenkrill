@@ -37,6 +37,7 @@ use crate::{
     },
 };
 
+pub mod musig2;
 mod policy;
 mod v2;
 
@@ -363,7 +364,7 @@ pub(super) fn sign_psbt_inputs(
 
 /// A key pair erased on drop. Best effort: it is `Copy`, so libraries and the compiler can leave
 /// copies.
-struct ErasedKeypair(Keypair);
+pub(crate) struct ErasedKeypair(pub(crate) Keypair);
 
 impl Drop for ErasedKeypair {
     fn drop(&mut self) {

@@ -14,7 +14,7 @@ use miniscript::{
 };
 
 use crate::{
-    musig2::AggregateKey,
+    musig2::{AggregateKey, SpendKey},
     wallet_description::{MultisigType, ScriptType},
 };
 
@@ -218,6 +218,21 @@ impl MusigTr {
 
     pub(crate) fn branch(&self) -> u32 {
         self.branch
+    }
+
+    pub(crate) fn aggregate(&self) -> &AggregateKey {
+        &self.aggregate
+    }
+
+    /// The key that signs for the address at an index
+    pub(crate) fn spend_key<C: Verification>(
+        &self,
+        index: u32,
+        secp: &Secp256k1<C>,
+    ) -> anyhow::Result<SpendKey> {
+        let branch = ChildNumber::from_normal_idx(self.branch)?;
+        let index = ChildNumber::from_normal_idx(index)?;
+        self.aggregate.spend_key(&[branch, index], secp)
     }
 
     /// The same addresses as a descriptor of a single key, the extended key of the aggregate
@@ -656,8 +671,7 @@ mod tests {
                 let OutputDescriptor::MusigTr(musig) = &descriptor else {
                     panic!("{descriptor}");
                 };
-                let path = [branch, index].map(ChildNumber::from);
-                let key = musig.aggregate.spend_key(&path, &secp)?;
+                let key = musig.spend_key(index, &secp)?;
                 let address = Address::from_str(address)?.assume_checked();
                 assert_eq!(key.script_pubkey(), address.script_pubkey());
             }

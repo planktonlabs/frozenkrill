@@ -109,6 +109,19 @@ impl AggregateKey {
     }
 }
 
+#[cfg(test)]
+impl AggregateKey {
+    /// The aggregate as the key of an output or a script by itself, which no wallet here uses
+    pub(crate) fn untweaked(&self) -> SpendKey {
+        SpendKey {
+            participants: self.participants.clone(),
+            internal_key: self.public_key().x_only_public_key().0,
+            output_key: self.public_key(),
+            cache: self.cache,
+        }
+    }
+}
+
 fn scalar(bytes: [u8; 32]) -> anyhow::Result<upstream::Scalar> {
     upstream::Scalar::from_be_bytes(bytes).context("The tweak is out of range")
 }
