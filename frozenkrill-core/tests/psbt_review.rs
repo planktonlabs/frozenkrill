@@ -1042,7 +1042,7 @@ fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
             let mut psbt = SigningPsbt::from_bytes(&bytes)?;
             for wallet in &wallets {
                 assert_eq!(psbt.check_musig2(wallet, SpendPath::Key, &secp)?, 2);
-                assert_eq!(wallet.has_all_musig2_signers(&secp)?, sessions.len() == 1);
+                assert_eq!(wallet.has_all_musig2_signers()?, sessions.len() == 1);
             }
             if let [wallet] = &wallets[..] {
                 assert_eq!(psbt.sign(wallet, &secp)?, 2);
@@ -1370,7 +1370,7 @@ fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
 
     // The same signer twice isn't both of them
     let twice = musig2_of((2, 2), &[0, 0], &secp)?;
-    assert!(!twice.has_all_musig2_signers(&secp)?);
+    assert!(!twice.has_all_musig2_signers()?);
     let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
     let error = request.sign(&twice, &secp).unwrap_err().to_string();
     assert!(error.contains("Only 1 of the 2 signers"), "{error}");

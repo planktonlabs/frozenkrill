@@ -365,7 +365,7 @@ pub(crate) fn multisig_sign_non_interactive(
         let round1_path;
         let signing = if spend_path == SpendPath::Script {
             Musig2Signing::Script
-        } else if wallet.has_all_musig2_signers(secp)? {
+        } else if wallet.has_all_musig2_signers()? {
             ensure!(
                 round1_psbt_output_file_path.is_none(),
                 "--round1-psbt-output-file is only used when signing in two rounds, but all the signers are loaded"

@@ -5,7 +5,7 @@
 //! PSBT only suggests address indexes, and brings the nonces and signatures of the other signers.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     str::FromStr,
 };
 
@@ -664,11 +664,13 @@ fn sessions<'k>(
 }
 
 impl MultiSigWalletDescriptionV0 {
-    /// Whether every signer of a MuSig2 multisig is loaded, so that one round is enough
-    pub fn has_all_musig2_signers(&self, secp: &Secp256k1<All>) -> anyhow::Result<bool> {
+    /// Whether every signer of a MuSig2 multisig is loaded, so that one round is enough. This only
+    /// compares public keys, since the user hasn't confirmed anything yet.
+    pub fn has_all_musig2_signers(&self) -> anyhow::Result<bool> {
         let participants = descriptor(self, 0)?.aggregate().participants();
-        let signers = signers(self, &[], secp)?;
-        Ok(participants.iter().all(|key| signers.contains_key(key)))
+        let signers = self.inputs.signers.iter();
+        let loaded: BTreeSet<_> = signers.map(|s| s.multisig_public_key()).collect();
+        Ok(participants.iter().all(|key| loaded.contains(key)))
     }
 
     /// Whether this is a hybrid: a MuSig2 multisig that fewer signers can spend with a script

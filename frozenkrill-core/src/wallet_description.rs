@@ -673,6 +673,11 @@ impl SingleSigWalletDescriptionV0 {
         }
     }
 
+    /// The public key of the multisig account, which takes part in MuSig2
+    pub(crate) fn multisig_public_key(&self) -> bitcoin::secp256k1::PublicKey {
+        self.multisig_xpub.public_key
+    }
+
     /// The key pair at a path below the multisig account. That of the account itself signs with MuSig2.
     pub(crate) fn multisig_keypair(
         &self,
@@ -2651,6 +2656,40 @@ mod tests {
             ),
         ] {
             assert!(error.contains(says), "{says}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn musig2_signers_are_counted_once_by_their_public_keys() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let network = Network::Bitcoin;
+        let mut signers = (0..3)
+            .map(|seed| signer(seed, network, ScriptType::Taproot, &secp))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // Before the user confirms anything, no private key may be read. These aren't of the wallet
+        for signer in &mut signers {
+            let other = bitcoin::bip32::Xpriv::new_master(network, &[7; 32])?;
+            signer.multisig_xpriv = Secret::from(Box::new(WExtendedPrivKey(other)));
+        }
+        for required in [2, 3] {
+            let mut wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+                inputs_of(signers.clone()),
+                MultisigType::new(required, 3)?,
+                network,
+                ScriptType::TaprootMusig2,
+            )?;
+            for (loaded, all) in [
+                (&[][..], false),
+                (&[0, 1], false),
+                (&[0, 0, 0], false),
+                (&[2, 1, 2], false),
+                (&[2, 0, 1], true),
+                (&[0, 1, 1, 2], true),
+            ] {
+                wallet.inputs.signers = loaded.iter().map(|i| signers[*i].clone()).collect();
+                assert_eq!(wallet.has_all_musig2_signers()?, all, "{loaded:?}");
+            }
         }
         Ok(())
     }

@@ -73,7 +73,7 @@ pub(super) fn multisig_sign(
         let round1_psbt_path;
         let signing = if ask_spend_path(theme, term, wallet)? == SpendPath::Script {
             Musig2Signing::Script
-        } else if wallet.has_all_musig2_signers(secp)? {
+        } else if wallet.has_all_musig2_signers()? {
             Musig2Signing::OneRound
         } else {
             let prompt = "Where to save the PSBT of the first round?";
