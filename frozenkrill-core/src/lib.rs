@@ -319,20 +319,17 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
     encrypted_wallet_version.ensure_matches(network, script_type)?;
-    // The compact format drops the signers, so nothing after this would notice a wrong one
-    for signer in &inputs.signers {
-        signer.ensure_script_type(script_type)?;
-    }
+    // Compact files drop the signers and network, so check them for both formats
+    let wallet_description = MultiSigWalletDescriptionV0::generate_from_dpks(
+        inputs,
+        configuration,
+        network,
+        script_type,
+    )
+    .context("failure generating wallet")?;
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {
             debug!("Creating standard wallet");
-            let wallet_description = MultiSigWalletDescriptionV0::generate_from_dpks(
-                inputs,
-                configuration,
-                network,
-                script_type,
-            )
-            .context("failure generating wallet")?;
             let json: SecretBox<Vec<u8>> = {
                 let json_wallet_description =
                     MultisigJsonWalletDescriptionV0::from_wallet_description(
@@ -345,6 +342,7 @@ pub fn generate_encrypted_encoded_multisig_wallet(
         }
         Some(_) => {
             debug!("Creating compact wallet");
+            let inputs = wallet_description.inputs;
             let wallet = MultiSigCompactWalletDescriptionV0::new(
                 configuration,
                 inputs.receiving_descriptors,
