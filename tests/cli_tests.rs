@@ -1169,6 +1169,10 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         "b.json",
     ];
     run_taproot(dir, "multisig-generate", &not_all)?.expect("needs the signatures of all")?;
+    // Refused before the question about keyfiles
+    for command in ["singlesig-generate", "singlesig-batch-generate-export"] {
+        run_taproot(dir, command, &not_all[..2])?.expect("is only for multisigs")?;
+    }
 
     let mut s = run_taproot(dir, "interactive", &[])?;
     answer(
