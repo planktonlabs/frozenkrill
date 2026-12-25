@@ -381,6 +381,32 @@ fn a_nonce_only_signs_what_it_was_generated_for() {
     session.sign(b, &keys[1]).unwrap();
 }
 
+/// A signer who sees the nonce of another one can choose its own so that they cancel out. BIP 327 goes
+/// on with an aggregate at infinity, and the signature of the one who cheated is what fails.
+#[test]
+fn nonces_that_cancel_out_are_harmless() {
+    let secp = Secp256k1::new();
+    let (aggregate, keys) = signers(2);
+    let key = first_address(&aggregate);
+    let nonce = key.generate_nonce(&keys[0], [9; 32]).unwrap();
+    let mut negated = nonce.public().serialize();
+    negated[0] ^= 1;
+    negated[33] ^= 1;
+    let negated = PublicNonce::from_byte_array(&negated).unwrap();
+    let sum = aggregate_nonce(&[nonce.public(), negated]);
+    assert_eq!(sum.serialize(), [0; 66]);
+    let nonces = BTreeMap::from([
+        (nonce.signer(), nonce.public()),
+        (keys[1].public_key(), negated),
+    ]);
+    let session = key.session(nonces, [9; 32]).unwrap();
+    let signature = session.sign(nonce, &keys[0]).unwrap();
+    let signatures = keys.iter().map(|k| (k.public_key(), signature)).collect();
+    let error = session.aggregate(&signatures, &secp).unwrap_err();
+    let cheater = keys[1].public_key().to_string();
+    assert!(error.to_string().contains(&cheater), "{error}");
+}
+
 #[test]
 fn every_nonce_is_new_and_only_for_participants() {
     let (aggregate, keys) = signers(2);

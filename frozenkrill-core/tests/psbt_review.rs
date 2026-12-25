@@ -1041,7 +1041,7 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
     let wallets = [musig2_of(2, &[0], &secp)?, musig2_of(2, &[1], &secp)?];
     let unsigned = musig2_spend(2, &secp)?.serialize();
     type Change = fn(&mut Psbt, &Psbt);
-    let changes: [(&str, Change); 13] = [
+    let changes: [(&str, Change); 14] = [
         ("The transaction isn't", |p, _| {
             p.unsigned_tx.output[0].value -= Amount::from_sat(1)
         }),
@@ -1089,6 +1089,10 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
         }),
         ("another Taproot internal key", |p, _| {
             p.inputs[0].tap_internal_key = p.inputs[1].tap_internal_key
+        }),
+        ("Taproot internal key or scripts", |p, _| {
+            use bitcoin::{TapNodeHash, hashes::Hash};
+            p.inputs[1].tap_merkle_root = Some(TapNodeHash::from_byte_array([1; 32]))
         }),
     ];
     for (says, change) in changes {
@@ -1140,7 +1144,17 @@ fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
         .find(|key| !alone.inputs[1].unknown.contains_key(key))
         .unwrap();
     let mut no_point = nonces.clone();
-    no_point.inputs[1].unknown.insert(its_nonce, vec![5; 66]);
+    let mut short = nonces.clone();
+    let mut for_a_script = nonces.clone();
+    no_point.inputs[1]
+        .unknown
+        .insert(its_nonce.clone(), vec![5; 66]);
+    let fields = &mut for_a_script.inputs[1].unknown;
+    let nonce = fields.remove(&its_nonce).unwrap();
+    let mut with_leaf = its_nonce.clone();
+    with_leaf.key.extend([7; 32]);
+    fields.insert(with_leaf, nonce);
+    short.inputs[1].unknown.insert(its_nonce, vec![2; 65]);
     let mut bad_signature = signatures.as_psbt().clone();
     let field = musig2_fields(&bad_signature, 1, 0x1c).remove(0);
     let signature = bad_signature.inputs[1].unknown.get_mut(&field).unwrap();
@@ -1150,6 +1164,8 @@ fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
     for (psbt, says) in [
         (alone, "Input 0 lacks the public nonce"),
         (no_point, "Input 1 has an invalid public nonce"),
+        (short, "Input 1 has an invalid MuSig2 field"),
+        (for_a_script, "Input 1 lacks the public nonce"),
         (bad_signature, "Input 1 has an invalid partial signature"),
         (no_scalar, "Input 1 has an invalid partial signature"),
     ] {

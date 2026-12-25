@@ -185,7 +185,8 @@ fn descriptor(wallet: &MultiSigWalletDescriptionV0, branch: u32) -> anyhow::Resu
     }
 }
 
-/// Checks the whole PSBT and finds the inputs of the wallet. No private key is needed for that.
+/// Checks the whole PSBT and finds the inputs of the wallet, in order. No private key is needed for
+/// that.
 fn owned_inputs(
     psbt: &Psbt,
     wallet: &MultiSigWalletDescriptionV0,
@@ -198,7 +199,6 @@ fn owned_inputs(
     let mut owned = Vec::new();
     for (index, (input, spent)) in psbt.inputs.iter().zip(&prevouts).enumerate() {
         let Some((branch, address)) = wallet.locate(input, spent, &mut scanned, secp)? else {
-            warn!("Not signing input {index}: it doesn't belong to the opened wallet");
             continue;
         };
         let descriptor = descriptor(wallet, branch)?;
@@ -364,7 +364,6 @@ impl<'a> Ceremony<'a> {
     /// Whether a PSBT is the one of the first round, with the nonces that were made there.
     fn check(&self, psbt: &Psbt) -> anyhow::Result<()> {
         validate_for_signing(psbt)?;
-        check_fields(psbt)?;
         ensure!(
             serialize(&psbt.unsigned_tx) == self.transaction,
             "The transaction isn't the one of the first round"
@@ -461,6 +460,7 @@ fn sessions<'k>(
     nonces: &[Vec<SecretNonce>],
     psbt: &Psbt,
 ) -> anyhow::Result<Vec<SessionAndOthers<'k>>> {
+    check_fields(psbt)?;
     let sessions = inputs.iter().zip(nonces).map(|(input, own)| {
         let fields = &psbt.inputs[input.index];
         let participants = input.key.participants();
@@ -501,13 +501,20 @@ impl MultiSigWalletDescriptionV0 {
 }
 
 impl SigningPsbt {
-    /// Checks a PSBT for a MuSig2 multisig and returns how many inputs belong to it
+    /// Checks a PSBT for a MuSig2 multisig and returns how many inputs belong to it. Only this warns
+    /// about the others, since signing repeats the checks.
     pub fn check_musig2(
         &self,
         wallet: &MultiSigWalletDescriptionV0,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        Ok(owned_inputs(&self.psbt, wallet, secp)?.1.len())
+        let (prevouts, owned) = owned_inputs(&self.psbt, wallet, secp)?;
+        for index in 0..prevouts.len() {
+            if owned.binary_search_by_key(&index, |i| i.index).is_err() {
+                warn!("Not signing input {index}: it doesn't belong to the opened wallet");
+            }
+        }
+        Ok(owned.len())
     }
 
     /// The first round of a MuSig2 signature: adds a new public nonce of each loaded signer to each
