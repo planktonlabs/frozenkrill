@@ -123,9 +123,9 @@ file is written, four in the choice of the inputs to sign, six in the checks of 
 script before signing, four in the choice and use of its key, two in the v2
 write-back and one in the signature count of the command line.
 
-They also catch 55 faults in MuSig2 multisigs: 15 in the keys, signers and text
-of its descriptors, one in the checks of the first round and nine in those of the
-second, six in what a PSBT says about the keys or how it names its fields, four in
+They also catch 60 faults in MuSig2 multisigs: 17 in the keys, signers and text
+of its descriptors, one in the checks of the first round and eleven in those of the
+second, seven in what a PSBT says about the keys or how it names its fields, four in
 the choice of the inputs to sign, four in the derivation of the keys, five in the
 v2 write-back, four in the use of nonces (one doesn't compile), two in the signers
 of a single round, one in the sighash type of the signature and four in the
