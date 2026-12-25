@@ -5,11 +5,10 @@ use anyhow::{Context, bail, ensure};
 use bitcoin::{
     Address, Network,
     key::XOnlyPublicKey,
-    secp256k1::{All, Secp256k1},
+    secp256k1::{All, Secp256k1, Verification},
 };
 use miniscript::{
     DefiniteDescriptorKey, Descriptor, DescriptorPublicKey, Miniscript, Terminal, Threshold,
-    ToPublicKey,
     descriptor::{SinglePub, SinglePubKey, TapTree, Tr, checksum},
 };
 
@@ -76,13 +75,19 @@ impl SortedTr {
         Ok((self.0.internal_key(), keys.k(), keys.data()))
     }
 
-    fn at_derivation_index(&self, index: u32) -> anyhow::Result<Tr<DefiniteDescriptorKey>> {
+    /// Uses the given context for all the keys, instead of creating one for each.
+    fn at_derivation_index_with_secp<C: Verification>(
+        &self,
+        index: u32,
+        secp: &Secp256k1<C>,
+    ) -> anyhow::Result<Tr<DefiniteDescriptorKey>> {
         let (internal_key, required, keys) = self.parts()?;
         let mut keys = keys
             .iter()
             .map(|key| {
                 let key = key.clone().at_derivation_index(index)?;
-                Ok((key.to_x_only_pubkey().serialize(), key))
+                let (x_only, _) = key.derive_public_key(secp).inner.x_only_public_key();
+                Ok((x_only.serialize(), key))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         // BIP 387 sorts the 32 bytes that go into the script, without the parity
@@ -162,7 +167,9 @@ impl OutputDescriptor {
     ) -> anyhow::Result<Descriptor<DefiniteDescriptorKey>> {
         match self {
             Self::Miniscript(descriptor) => Ok(descriptor.at_derivation_index(index)?),
-            Self::SortedTr(descriptor) => descriptor.at_derivation_index(index).map(Descriptor::Tr),
+            Self::SortedTr(descriptor) => descriptor
+                .at_derivation_index_with_secp(index, &Secp256k1::verification_only())
+                .map(Descriptor::Tr),
         }
     }
 
@@ -172,7 +179,13 @@ impl OutputDescriptor {
         network: Network,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Address> {
-        let descriptor = self.at_derivation_index(index)?.derived_descriptor(secp);
+        let descriptor = match self {
+            Self::Miniscript(descriptor) => descriptor.at_derivation_index(index)?,
+            Self::SortedTr(descriptor) => {
+                Descriptor::Tr(descriptor.at_derivation_index_with_secp(index, secp)?)
+            }
+        };
+        let descriptor = descriptor.derived_descriptor(secp);
         descriptor.sanity_check()?;
         Ok(descriptor.address(network)?)
     }

@@ -111,13 +111,13 @@ inputs and one in the spent outputs given to the signer, which the fuzzer finds
 too, five more in the Taproot signer, one in the v2 write-back and one in change
 detection.
 
-The tests catch 38 faults in multisig wallets: eight in the checks and key order
-of descriptors, two in their codec and error text, two in the network and
-branches of keys, four in the coin type and depth of key origins, two in the
-script type and keys of signers, three in the checks before a file is written,
-four in the choice of the inputs to sign, six in the checks of a script before
-signing, four in the choice and use of its key, two in the v2 write-back and one
-in the signature count of the command line.
+The tests catch 41 faults in multisig wallets: eight in the checks and key order
+of descriptors, two in their codec and error text, four in the network, branches
+and accounts of keys, five in the coin type, depth and child number of key
+origins, two in the script type and keys of signers, three in the checks before a
+file is written, four in the choice of the inputs to sign, six in the checks of a
+script before signing, four in the choice and use of its key, two in the v2
+write-back and one in the signature count of the command line.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with SegWit multisig wallets, wrong Taproot key data
