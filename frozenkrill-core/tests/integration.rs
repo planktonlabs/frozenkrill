@@ -154,6 +154,49 @@ fn taproot_wallet_versions_round_trip() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A file of these versions would be written, but no version of the program could open it.
+#[test]
+fn no_singlesig_wallet_is_written_as_musig2() -> anyhow::Result<()> {
+    use EncryptedWalletVersion::*;
+    let mut rng = rand::rng();
+    let secp = get_secp(&mut rng);
+    let key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let mnemonic = Arc::new(generate_seeds(&mut rng, WordCount::W12, Language::English)?);
+    for (network, version) in [
+        (Network::Bitcoin, V0CompactMainnetTaprootMusig2),
+        (Network::Testnet, V0CompactTestnetTaprootMusig2),
+    ] {
+        let wallet = generate_encrypted_encoded_singlesig_wallet(
+            &key,
+            Secret::from(Box::new(get_random_key(&mut rng)?)),
+            Arc::clone(&mnemonic),
+            &None,
+            get_random_salt(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            get_padder(&mut rng, &PaddingParams::default())?,
+            ScriptType::TaprootMusig2,
+            network,
+            version,
+            &secp,
+        );
+        let compact = generate_encrypted_encoded_singlesig_wallet_compact(
+            &key,
+            Secret::from(Box::new(get_random_key(&mut rng)?)),
+            Arc::clone(&mnemonic),
+            get_random_salt(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            get_random_nonce(&mut rng)?,
+            version,
+        );
+        for file in [wallet, compact] {
+            let error = file.expect_err("MuSig2 version accepted").to_string();
+            assert!(error.contains("only for multisigs"), "{version:?}: {error}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_default_seed_password() -> anyhow::Result<()> {
     let mut rng = rand::rng();

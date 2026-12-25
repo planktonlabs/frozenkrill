@@ -93,6 +93,7 @@ pub(crate) fn singlesig_core_generate(
     ic: impl InternetChecker,
     args: SinglesigCoreGenerateArgs,
 ) -> anyhow::Result<()> {
+    args.script_type.ensure_singlesig()?;
     warn_difficulty_level(args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");

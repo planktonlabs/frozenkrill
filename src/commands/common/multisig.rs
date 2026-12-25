@@ -189,7 +189,7 @@ fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> any
                     | [Hardened { index: 48 }, _, _, Hardened { index: 3 }, ..]
             )
         }),
-        ScriptType::Taproot => {
+        ScriptType::Taproot | ScriptType::TaprootMusig2 => {
             let origin = match key {
                 DescriptorPublicKey::Single(key) => &key.origin,
                 DescriptorPublicKey::XPub(key) => &key.origin,
@@ -212,7 +212,7 @@ fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> any
         fits,
         "The path of the key {key} isn't one for a {script_type} multisig"
     );
-    if let (ScriptType::Taproot, Some(network)) = (script_type, key.xkey_network()) {
+    if let (ScriptType::Taproot, Some(network)) = (script_type.of_signers(), key.xkey_network()) {
         wallet_description::ensure_origin_matches(key, network)?;
     }
     Ok(())
@@ -236,7 +236,7 @@ pub(crate) fn parse_multisig_input(
                 let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
                 let signer = v.script_type()?;
                 ensure!(
-                    script_type.is_none_or(|multisig| multisig == signer),
+                    script_type.is_none_or(|multisig| multisig.of_signers() == signer),
                     "{i:?} is the public info of a {signer} wallet, which can't join a multisig of another script type"
                 );
                 receiving_descriptors.insert(v.receiving_multisig_public_descriptor()?);
@@ -259,7 +259,8 @@ pub(crate) fn parse_multisig_input(
                     match try_parse_input_as_coldcard_json(i) {
                         Ok((receiving, change)) => {
                             ensure!(
-                                script_type != Some(ScriptType::Taproot),
+                                script_type.map(ScriptType::of_signers)
+                                    != Some(ScriptType::Taproot),
                                 "{i:?} is a Coldcard export with keys for a segwit-native multisig, not for a taproot one"
                             );
                             receiving_descriptors.extend(receiving);
@@ -527,6 +528,7 @@ mod tests {
                 for (script_type, accepted) in [
                     (Some(ScriptType::SegwitNative), segwit),
                     (Some(ScriptType::Taproot), taproot),
+                    (Some(ScriptType::TaprootMusig2), taproot),
                     (None, true),
                 ] {
                     let label = format!("{origin} for {script_type:?}");
@@ -570,14 +572,16 @@ mod tests {
             let file = tempdir.path().join(index.to_string());
             let origin = |script| format!("[73c5da0a/48'/{coin}'/0'/{script}']");
             create_file(format!("{}{key}/<0;1>/*", origin(3)).as_bytes(), &file)?;
-            let taproot = Some(ScriptType::Taproot);
-            let error = parse_multisig_input(theme.as_ref(), &term, &secp, taproot, &file)
-                .err()
-                .map(|e| e.to_string());
-            match (&error, says) {
-                (None, None) => {}
-                (Some(error), Some(says)) if error.contains(says) => {}
-                _ => panic!("{coin} {key}: expected {says:?}, got {error:?}"),
+            for taproot in [ScriptType::Taproot, ScriptType::TaprootMusig2] {
+                let error =
+                    parse_multisig_input(theme.as_ref(), &term, &secp, Some(taproot), &file)
+                        .err()
+                        .map(|e| e.to_string());
+                match (&error, says) {
+                    (None, None) => {}
+                    (Some(error), Some(says)) if error.contains(says) => {}
+                    _ => panic!("{taproot} {coin} {key}: expected {says:?}, got {error:?}"),
+                }
             }
             // SegWit keys like these were always accepted, and wallets with them must still open
             let file = tempdir.path().join(format!("segwit{index}"));
@@ -640,11 +644,13 @@ mod tests {
         // This is coldcard/sparrow json export
         let input_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/tests/73C5DA0A_coldcard-generic-export.json");
-        let taproot = Some(ScriptType::Taproot);
-        let error = parse_multisig_input(theme.as_ref(), &term, &secp, taproot, &input_file)
-            .err()
-            .context("Coldcard's SegWit keys accepted for Taproot")?;
-        assert!(error.to_string().contains("is a Coldcard export"));
+        for taproot in [ScriptType::Taproot, ScriptType::TaprootMusig2] {
+            let error =
+                parse_multisig_input(theme.as_ref(), &term, &secp, Some(taproot), &input_file)
+                    .err()
+                    .context("Coldcard's SegWit keys accepted for Taproot")?;
+            assert!(error.to_string().contains("is a Coldcard export"));
+        }
         let input = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &input_file)?;
         assert_eq!(
             input.receiving_descriptors,

@@ -10,7 +10,10 @@ use bitcoin::{
     taproot,
 };
 
-use super::policy::{self, ItemError, MapError};
+use super::{
+    musig2::{PARTIAL_SIGNATURE, PUBLIC_NONCE},
+    policy::{self, ItemError, MapError},
+};
 
 pub(super) const MAGIC: &[u8] = b"psbt\xff";
 
@@ -176,6 +179,25 @@ impl V2 {
                 };
                 record_taproot(map, key, *sig);
             }
+        }
+    }
+
+    /// Adds the new public nonces and signatures of a MuSig2 round. Only the signatures commit to
+    /// the transaction, so the first round leaves the flags as they are.
+    pub(super) fn record_musig2(&mut self, psbt: &Psbt) {
+        let mut signed = false;
+        for (map, input) in self.inputs.iter_mut().zip(&psbt.inputs) {
+            for (key, value) in &input.unknown {
+                if matches!(key.type_value, PUBLIC_NONCE | PARTIAL_SIGNATURE)
+                    && map.get(key) != Some(value)
+                {
+                    map.insert(key.clone(), value.clone());
+                    signed |= key.type_value == PARTIAL_SIGNATURE;
+                }
+            }
+        }
+        if signed {
+            self.record_signatures(psbt);
         }
     }
 

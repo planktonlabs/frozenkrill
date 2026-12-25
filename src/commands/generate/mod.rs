@@ -197,6 +197,7 @@ pub(crate) fn singlesig_generate(
     ic: impl InternetChecker,
     args: SinglesigGenerateArgs,
 ) -> anyhow::Result<()> {
+    args.script_type.ensure_singlesig()?;
     let output_file_path = match args.wallet_output_file {
         Some(p) => p,
         None => generate_random_name("wallet_", "", rng)?,
@@ -280,6 +281,7 @@ pub(crate) fn multisig_generate(
     ic: impl InternetChecker,
     args: crate::MultisigGenerateArgs,
 ) -> anyhow::Result<()> {
+    args.configuration.ensure_fits(args.script_type)?;
     let output_file_path = match args.encrypted_wallet_output_file {
         Some(p) => p,
         None => generate_random_name("wallet_", "", rng)?,

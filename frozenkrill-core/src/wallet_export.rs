@@ -141,7 +141,9 @@ impl SinglesigJsonWalletPublicExportV0 {
     }
 
     pub fn script_type(&self) -> anyhow::Result<ScriptType> {
-        ScriptType::from_str(&self.script_type)
+        let script_type = ScriptType::from_str(&self.script_type)?;
+        script_type.ensure_singlesig()?;
+        Ok(script_type)
     }
 
     pub fn deserialize(reader: BufReader<impl Read>) -> anyhow::Result<Self> {
@@ -183,7 +185,9 @@ impl SinglesigJsonWalletPublicExportV0 {
     fn multisig_xpub(&self) -> anyhow::Result<Xpub> {
         match self.script_type()? {
             ScriptType::SegwitNative => slip132_decode_pub(&self.multisig_xpub),
-            ScriptType::Taproot => Ok(Xpub::from_str(&self.multisig_xpub)?),
+            ScriptType::Taproot | ScriptType::TaprootMusig2 => {
+                Ok(Xpub::from_str(&self.multisig_xpub)?)
+            }
         }
     }
 
@@ -200,20 +204,20 @@ impl SinglesigJsonWalletPublicExportV0 {
         child: ChildNumber,
     ) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => Ok(DescriptorPublicKey::XPub(
-                miniscript::descriptor::DescriptorXKey {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => Ok(
+                DescriptorPublicKey::XPub(miniscript::descriptor::DescriptorXKey {
                     origin: Some((self.master_fingerprint()?, self.multisig_derivation_path()?)),
                     xkey: self.multisig_xpub()?,
                     derivation_path: vec![child].into(),
                     wildcard: miniscript::descriptor::Wildcard::Unhardened,
-                },
-            )),
+                }),
+            ),
         }
     }
 
     pub fn receiving_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 0 })
             }
         }
@@ -221,7 +225,7 @@ impl SinglesigJsonWalletPublicExportV0 {
 
     pub fn change_multisig_public_descriptor(&self) -> anyhow::Result<DescriptorPublicKey> {
         match self.script_type()? {
-            ScriptType::SegwitNative | ScriptType::Taproot => {
+            ScriptType::SegwitNative | ScriptType::Taproot | ScriptType::TaprootMusig2 => {
                 self.multisig_public_descriptor(ChildNumber::Normal { index: 1 })
             }
         }
@@ -325,7 +329,7 @@ mod tests {
         )?;
         let receiving = w.derive_receiving_addresses(0, 2, &secp)?;
         let change = w.derive_change_addresses(0, 2, &secp)?;
-        let generated = SinglesigJsonWalletPublicExportV0::generate(&w, receiving, change)?;
+        let mut generated = SinglesigJsonWalletPublicExportV0::generate(&w, receiving, change)?;
         let expected = SinglesigJsonWalletPublicExportV0 {
             wallet: FROZENKRILL_WALLET.to_owned(),
             version: ZERO_SINGLESIG_WALLET_VERSION,
@@ -363,6 +367,9 @@ mod tests {
             multisig_derivation_path: "48'/0'/0'/2'".into(),
         };
         assert_eq!(generated, expected);
+        // No signer has the script type of a MuSig2 multisig
+        generated.script_type = ScriptType::TaprootMusig2.to_string();
+        assert!(generated.script_type().is_err());
         Ok(())
     }
 }

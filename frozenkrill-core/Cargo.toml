@@ -23,6 +23,7 @@ rand = { version = "0.9", features = ["unbiased"] }
 rand_core = "0.9"
 rayon = "1.11"
 regex = "1"
+secp256k1_musig = { package = "secp256k1", version = "0.33.1", default-features = false, features = ["std", "rand"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

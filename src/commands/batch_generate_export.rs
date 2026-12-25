@@ -89,6 +89,7 @@ pub(super) fn core_batch_generate_export(
     ic: impl InternetChecker,
     args: CoreBatchGenerateExportArgs,
 ) -> anyhow::Result<()> {
+    args.script_type.ensure_singlesig()?;
     if args.enable_duress_wallet && args.disable_public_info_export {
         bail!("--enable-duress-wallet is incompatible with --disable-public-info-export")
     }
@@ -419,6 +420,7 @@ pub(crate) fn batch_generate_export(
     ic: impl InternetChecker,
     args: &SinglesigBatchGenerateExportArgs,
 ) -> anyhow::Result<()> {
+    args.script_type.ensure_singlesig()?;
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
     let word_count = if args.use_12_words {

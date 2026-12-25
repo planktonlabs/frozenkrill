@@ -35,6 +35,7 @@ pub mod encoding;
 pub mod encryption;
 pub mod key_derivation;
 pub mod mnemonic_utils;
+pub mod musig2;
 pub mod output_descriptor;
 pub mod psbt;
 pub mod random_generation_utils;
@@ -128,6 +129,7 @@ pub fn generate_encrypted_encoded_singlesig_wallet(
     encrypted_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
+    script_type.ensure_singlesig()?;
     encrypted_version.ensure_matches(network, script_type)?;
     match encrypted_version.compact_params() {
         None => generate_encrypted_encoded_singlesig_wallet_standard(
@@ -226,10 +228,10 @@ pub fn generate_encrypted_encoded_singlesig_wallet_compact(
     header_nonce: [u8; NONCE_SIZE],
     header_version: EncryptedWalletVersion,
 ) -> anyhow::Result<Vec<u8>> {
-    ensure!(
-        header_version.compact_params().is_some(),
-        "{header_version:?} isn't a compact version, so the wallet couldn't be read back"
-    );
+    let Some((_, script_type)) = header_version.compact_params() else {
+        bail!("{header_version:?} isn't a compact version, so the wallet couldn't be read back");
+    };
+    script_type.ensure_singlesig()?;
     let wallet_description =
         SingleSigCompactWalletDescriptionV0::new(mnemonic).context("failure generating wallet")?;
     let ciphertext = default_encrypt(&header_key, &header_nonce, &wallet_description.serialize())
@@ -268,6 +270,7 @@ pub fn ms_dpks_to_ddpk(
     let keys = descriptors.into_iter().sorted_by(Ord::cmp).collect();
     match script_type {
         ScriptType::Taproot => OutputDescriptor::taproot_multisig(required, keys),
+        ScriptType::TaprootMusig2 => OutputDescriptor::musig2_multisig(configuration, keys),
         ScriptType::SegwitNative => Ok(miniscript::Descriptor::new_wsh_sortedmulti(
             miniscript::Threshold::new(required, keys)?,
         )?
@@ -282,6 +285,7 @@ pub fn ms_ddpk_to_dpks(
 ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
     match script_type {
         ScriptType::Taproot => descriptors.taproot_multisig_keys(configuration),
+        ScriptType::TaprootMusig2 => descriptors.musig2_multisig_keys(configuration),
         ScriptType::SegwitNative => match descriptors {
             OutputDescriptor::Miniscript(Descriptor::Wsh(d)) => match d.as_inner() {
                 miniscript::descriptor::WshInner::SortedMulti(dpks) => {

@@ -157,6 +157,24 @@ fn ask_multisig_configuration(theme: &dyn Theme, term: &Term) -> anyhow::Result<
     }
 }
 
+fn ask_multisig_script_type(theme: &dyn Theme, term: &Term) -> anyhow::Result<ScriptType> {
+    let items = [
+        ScriptType::SegwitNative,
+        ScriptType::Taproot,
+        ScriptType::TaprootMusig2,
+    ];
+    let item = dialoguer::Select::with_theme(theme)
+        .with_prompt("Pick an address type")
+        .items([
+            "Native SegWit (bech32, recommended)",
+            "Taproot with a script (bech32m)",
+            "Taproot with MuSig2 (bech32m, only if all the signers sign, like 2-of-2)",
+        ])
+        .default(0)
+        .interact_on(term)?;
+    Ok(items[item])
+}
+
 pub(crate) fn ask_create_multisig_inputs(
     theme: &dyn Theme,
     term: &Term,
@@ -227,7 +245,13 @@ pub(super) fn multisig_interactive_generate_single(
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let configuration = ask_multisig_configuration(theme, term)?;
-    let script_type = ask_script_type(theme, term)?;
+    let script_type = loop {
+        let script_type = ask_multisig_script_type(theme, term)?;
+        match configuration.ensure_fits(script_type) {
+            Ok(()) => break script_type,
+            Err(e) => eprintln!("{e}"),
+        }
+    };
     ic.check()?;
     let inputs = ask_create_multisig_inputs(theme, term, secp, &configuration, script_type)?;
     let output_file_path_encrypted = ask_generate_wallet_output_file(theme, term, rng)?;

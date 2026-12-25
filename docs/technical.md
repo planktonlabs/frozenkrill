@@ -20,7 +20,7 @@ The `key` encrypts/decrypts the first `length` bytes of `ciphertext` using the h
 
 Once decrypted we have two options depending on `version`:
 - for version = 0, a gzipped json containing exactly what's in show in the `show-secrets` command.
-- for version = 1 to 4, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones. A singlesig wallet is just the seed entropy. A multisig wallet is gzipped and has the number of required signatures, the total number of keys, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them
+- for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs. A singlesig wallet is just the seed entropy. A multisig wallet is gzipped and has the number of required signatures, the total number of keys, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them
 
 By default we use [libsodium](https://doc.libsodium.org/)'s implementation of `argon2id` and `XChaCha20-Poly1305`, but there are tests cross-checking alternative libraries. So they can easily be used in future releases if necessary.
 
@@ -35,9 +35,30 @@ A wallet with any other internal key, more scripts, another script, or another n
 
 The library behind frozenkrill's descriptors has `multi_a`, but not `sortedmulti_a`. The [output_descriptor.rs](../frozenkrill-core/src/output_descriptor.rs) file adds it by sorting the keys of each address before building the script. The binary descriptor codec in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs) writes such a descriptor with the tag 5. Wallet files don't use that codec: they hold the descriptor as text or, if compact, only the keys.
 
+## MuSig2 multisig
+
+An n-of-n MuSig2 multisig has the descriptors `tr(musig(...)/0/*)` for receiving addresses and `tr(musig(...)/1/*)` for change ([BIP 390](https://github.com/bitcoin/bips/blob/master/bip-0390.mediawiki)), with the same keys at `m/48'/0'/0'/3'` as the multisig above. An address is derived in these steps:
+
+1. The public keys of the signers' accounts are sorted and aggregated ([BIP 327](https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki)). Their order in the descriptor doesn't matter.
+2. The aggregate becomes an extended key with a fixed chain code ([BIP 328](https://github.com/bitcoin/bips/blob/master/bip-0328.mediawiki)), from which the branch and the index are derived.
+3. The result is the internal key of a Taproot output without scripts.
+
+Only this form is accepted: no scripts, no other steps after `musig(...)`, no steps or raw keys inside it, and as many required signatures as keys. The binary descriptor codec writes it with the tag 6.
+
+All the operations with private keys and nonces are those of [libsecp256k1](https://github.com/bitcoin-core/secp256k1), in a newer version than the one for the other signatures. [musig2.rs](../frozenkrill-core/src/musig2.rs) wraps them, so that signing takes the secret nonce away from the caller. The type of a secret nonce can't be copied, printed or serialized. Erasing it is best effort: the program keeps it in a single allocation that is erased when it's dropped, also if the ceremony is abandoned, but the library takes and returns nonces by value, and copies that those calls or the compiler leave on the stack can't be guaranteed to be erased. A program that is killed erases nothing. The operating system can still copy the memory of a program to the disk, by swapping or hibernating, so [disable that](./security.md).
+
+[psbt/musig2.rs](../frozenkrill-core/src/psbt/musig2.rs) makes the two rounds with the fields of [BIP 373](https://github.com/bitcoin/bips/blob/master/bip-0373.mediawiki), in PSBT versions 0 and 2:
+- The first round makes a new nonce for each input and loaded signer, from the generators of the program and of the operating system, the private key, the aggregate key and the message to sign. It adds the public nonces to the PSBT.
+- The second round needs the same transaction, spent outputs, sighash types and own public nonces as the first. An absent sighash type and an explicit `SIGHASH_DEFAULT` compare equal. In both rounds, the participants (field `0x1a`) and the internal key (`tap_internal_key`) of the wallet's inputs are checked against the wallet whenever the PSBT has them. If any of this is different, or a `0x1a` is malformed, the ceremony ends, the nonces are erased and a new one has to start.
+- It also needs a public nonce (`0x1b`) of every signer in every input of the wallet. If one of another signer is missing or malformed, or a partial signature (`0x1c`) of another signer is malformed or invalid, or one of them is for a script, nothing is signed and the ceremony stays open for another file.
+- Then it makes its own partial signatures and verifies them. If those of all the others are there, it also makes the final signature and verifies it.
+- In a PSBT version 2, the flags that allow changes to the transaction are cleared by the signatures, not by the nonces.
+
 ## Signing with a multisig
 
 An opened multisig signs an input only if it derives the script of the spent output itself, on its receiving or change branch. A signer's seed also controls its own accounts and its keys in other multisigs, and the PSBT says which key paths to use, so without this check a PSBT could get a signature for those coins. The PSBT's key origins only suggest which address indexes to try, and the first 100 of each branch are compared if none of them matches.
+
+The participants, the internal key and the script tree that a PSBT gives for a coin of a MuSig2 multisig must be those of the wallet, otherwise nothing is signed. Nonces and partial signatures of the coin's key for a script are refused too, since it has none.
 
 Before signing with a Taproot script, frozenkrill also checks that:
 - it's a BIP 342 script (leaf version `0xc0`) with the hash that the PSBT asks to sign,

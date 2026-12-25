@@ -11,7 +11,7 @@ use miniscript::{
 
 use crate::{
     OptOrigin,
-    output_descriptor::{OutputDescriptor, SortedTr},
+    output_descriptor::{MusigTr, OutputDescriptor, SortedTr},
 };
 
 use super::VarInt;
@@ -284,6 +284,11 @@ pub fn serialize_descriptor_descriptor_pk(
             serialize_descriptor_pk(internal_key, w)?;
             return serialize_sorted_multi(required, keys, w);
         }
+        OutputDescriptor::MusigTr(d) => {
+            VarInt(6).serialize(w)?;
+            VarInt::from(d.branch()).serialize(w)?;
+            return serialize_sorted_multi(d.keys().len(), d.keys(), w);
+        }
     };
     match d {
         Descriptor::Pkh(d) => {
@@ -360,6 +365,13 @@ pub fn deserialize_descriptor_descriptor_pk(
             return SortedTr::new(internal_key, keys.k(), keys.into_data())
                 .map(OutputDescriptor::SortedTr);
         }
+        VarInt(6) => {
+            let branch = VarInt::deserialize(r)?.0.try_into()?;
+            let keys: miniscript::Threshold<_, MAX_SORTED_MULTI_A_KEYS> =
+                deserialize_sorted_multi(r)?;
+            ensure!(keys.k() == keys.n(), "Every key of a MuSig2 must sign");
+            return MusigTr::new(keys.into_data(), branch).map(OutputDescriptor::MusigTr);
+        }
         kind => bail!("Unsupported descriptor tag {kind:?}"),
     };
     Ok(descriptor.into())
@@ -408,6 +420,12 @@ mod tests {
         Ok(())
     }
 
+    fn xpub(seed: u8) -> String {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Bitcoin, &[seed; 32]);
+        Xpub::from_priv(&secp, &key.unwrap()).to_string()
+    }
+
     #[test]
     fn full_descriptor_codec_keeps_supported_tags() -> anyhow::Result<()> {
         let key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -421,6 +439,10 @@ mod tests {
             (
                 format!("tr({key},sortedmulti_a(2,{key},{other}))"),
                 &[5][..],
+            ),
+            (
+                format!("tr(musig({},{})/1/*)", xpub(0), xpub(1)),
+                &[6, 1, 2, 2][..],
             ),
         ] {
             let descriptor = OutputDescriptor::from_str(&text)?;
@@ -467,6 +489,26 @@ mod tests {
         repeated.copy_within(count + 1..count + 1 + key_len, count + 1 + key_len);
         let error = decode(&repeated).expect_err("the same key twice");
         assert!(error.to_string().contains("repeated pubkeys"), "{error}");
+        // tr(musig(a,b)/0/*): the tag, the branch, the threshold and the number of keys
+        let bytes = encode(&format!("tr(musig({},{})/0/*)", xpub(0), xpub(1)))?;
+        assert_eq!(bytes[..4], [6, 0, 2, 2]);
+        assert!(decode(&bytes).is_ok());
+        for len in 0..bytes.len() {
+            assert!(decode(&bytes[..len]).is_err(), "{len} bytes");
+        }
+        // 254 introduces a number of 4 bytes, 2^31 in this case
+        let hardened = [&[6, 254, 0, 0, 0, 0x80], &bytes[2..]].concat();
+        let key = 4..4 + (bytes.len() - 4) / 2;
+        let mut repeated = bytes.clone();
+        repeated.copy_within(key.clone(), key.end);
+        for bad in [
+            hardened,
+            repeated,
+            [&[6, 0, 1, 2], &bytes[4..]].concat(),
+            [&[6, 0, 0, 0], &bytes[4..]].concat(),
+        ] {
+            assert!(decode(&bad).is_err(), "{:?}", &bad[..6]);
+        }
         // The codec has no form for other scripts, so it must not write them
         for text in [
             format!("tr({a})"),
