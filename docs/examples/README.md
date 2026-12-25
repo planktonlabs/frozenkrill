@@ -43,3 +43,7 @@ The check prints `true` when the decoded files, including the unsigned
 transaction in `.tx`, differ only by one partial signature in the signed file.
 To check the bundled signed PSBT, use `docs/examples/signed.psbt` in place of
 `example-signed.psbt`.
+
+This bundled example uses a Native SegWit singlesig wallet. For Taproot
+(`--script-type taproot`), MuSig2 (`--script-type taproot-musig2`), and hybrid
+k-of-n multisig walkthroughs, see [docs/usage.md](../usage.md).

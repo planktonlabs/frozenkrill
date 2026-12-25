@@ -19,7 +19,7 @@ Once decrypted, the header layout is:
 The `key` encrypts/decrypts the first `length` bytes of `ciphertext` using the header `nonce` and `XChaCha20-Poly1305`.
 
 Once decrypted we have two options depending on `version`:
-- for version = 0, a gzipped json containing exactly what's in show in the `show-secrets` command.
+- for version = 0, a gzipped json containing exactly what's shown in the `show-secrets` command.
 - for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs, with or without a script. A singlesig wallet is just the seed entropy. A multisig wallet is gzipped and has the number of required signatures, the total number of keys, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them
 
 By default we use [libsodium](https://doc.libsodium.org/)'s implementation of `argon2id` and `XChaCha20-Poly1305`, but there are tests cross-checking alternative libraries. So they can easily be used in future releases if necessary.
@@ -62,7 +62,7 @@ The same file signs for the script of a hybrid, in one round:
 - Each signature (`0x14`) is verified before any of them is added, and clears the flags of a PSBT version 2 that allow changes.
 
 `multisig-open` doesn't sign a hybrid in both ways at once:
-- The script path refuses inputs with a final or partial signature of the wallet's key, or with any nonce or partial signature of that key for a script. It leaves well-formed public nonces (`0x1b`) for the key path as they are, also in a PSBT version 2: they sign nothing, and Bitcoin Core always adds them together with its signatures for the script.
+- The script path refuses inputs with a final or partial signature of the wallet's key, or with any nonce or partial signature of that key for a script. It leaves structurally valid public nonces (`0x1b`, checked for BIP 373 lengths and header public keys) for the key path as they are, also in a PSBT version 2: they sign nothing, and Bitcoin Core always adds them together with its signatures for the script.
 - The first round of the key path refuses inputs with signatures for the script (`0x14`).
 - The second round accepts them, since Bitcoin Core adds them together with its nonces. It keeps them in the PSBT for other programs, but neither verifies nor uses them to sign by the key path.
 
