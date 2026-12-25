@@ -35,6 +35,7 @@ pub mod encoding;
 pub mod encryption;
 pub mod key_derivation;
 pub mod mnemonic_utils;
+pub mod musig2;
 pub mod output_descriptor;
 pub mod psbt;
 pub mod random_generation_utils;
