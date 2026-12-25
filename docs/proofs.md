@@ -95,9 +95,10 @@ case with its verdict. Shrunk cases go in
 check, builds the proofs and fuzzes for five minutes on each pull request and
 daily.
 
-On one machine under load the fuzzer checks about 6,000 cases a second;
-1,669,578 cases in 300 seconds found no disagreement, and the wallet signed
-100,166 of them.
+On one machine under load the fuzzer checks about 1,000 cases a second;
+290,669 cases in 300 seconds found no disagreement. The multisig signed 7,091 of
+them and its signer alone 17,558. Most of the time goes to the 200 addresses that
+the multisig compares with each coin of its signer before refusing it.
 Before Taproot signing was added, each of 24 deliberate faults was found within
 1,100 cases: removing any one of the 15 checks of the guard and
 signing rule, and nine changed rules (ANYONECANPAY masked, the nested witness
@@ -110,16 +111,19 @@ inputs and one in the spent outputs given to the signer, which the fuzzer finds
 too, five more in the Taproot signer, one in the v2 write-back and one in change
 detection.
 
-The tests catch 23 faults in Taproot multisig: eight in the checks and key order
-of descriptors, two in the network and branches of keys, one in the script type
-of signers, five in the checks of a script before signing, four in the choice
-and use of its key, two in the v2 write-back and one in the signature count of
-the command line.
+The tests catch 38 faults in multisig wallets: eight in the checks and key order
+of descriptors, two in their codec and error text, two in the network and
+branches of keys, four in the coin type and depth of key origins, two in the
+script type and keys of signers, three in the checks before a file is written,
+four in the choice of the inputs to sign, six in the checks of a script before
+signing, four in the choice and use of its key, two in the v2 write-back and one
+in the signature count of the command line.
 
 The generator only writes well-formed maps, so map framing is left to Kani.
 It does not cover signing with SegWit multisig wallets, wrong Taproot key data
 or scripts, existing signatures, or global extended keys. The review suite tests
-the Taproot ones.
+the Taproot ones, and that neither kind of multisig signs the other coins of its
+signers.
 
 ## Bounded Rust checks
 

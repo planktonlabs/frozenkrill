@@ -11,7 +11,7 @@ Loved both by whales 🐋 and small fish 🐟
 - Safe [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed generation with the option for the user to **input 12/24 words** (complete seed) or **11/23 words** (automatically generation of the last word/checksum)
 - Also implements the following wallet standards:
   -  [BIP-84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki) and [BIP-86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki) (Taproot) for singlesig
-  -  [BIP-48](https://github.com/bitcoin/bips/blob/master/bip-0048.mediawiki) for multisig, with SegWit or Taproot scripts
+  -  [BIP-48](https://github.com/bitcoin/bips/blob/master/bip-0048.mediawiki) paths for multisig: its script type `2'` for SegWit, and `3'` for Taproot, which BIP-48 doesn't define
   -  [Output Descriptors](https://github.com/bitcoin/bitcoin/blob/master/doc/descriptors.md) for future-proof compatibility
 - Support for any number of [keyfiles](./docs/keyfiles.md), including large ones
 - Single, lightweight binary with reduced dependencies

@@ -20,20 +20,20 @@ The `key` encrypts/decrypts the first `length` bytes of `ciphertext` using the h
 
 Once decrypted we have two options depending on `version`:
 - for version = 0, a gzipped json containing exactly what's in show in the `show-secrets` command.
-- for version = 1 to 4, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones. A singlesig wallet is just the seed entropy. A multisig wallet is a gzipped list of the number of required signatures and the public keys, from which the descriptors are rebuilt
+- for version = 1 to 4, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones. A singlesig wallet is just the seed entropy. A multisig wallet is gzipped and has the number of required signatures, the total number of keys, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them
 
 By default we use [libsodium](https://doc.libsodium.org/)'s implementation of `argon2id` and `XChaCha20-Poly1305`, but there are tests cross-checking alternative libraries. So they can easily be used in future releases if necessary.
 
 ## Taproot multisig
 
-A k-of-n Taproot multisig has the descriptors `tr(H,sortedmulti_a(k,...))` for receiving and change addresses, with the keys at `m/48'/0'/0'/3'` (`m/48'/1'/0'/3'` on testnet).
+A k-of-n Taproot multisig has the descriptors `tr(H,sortedmulti_a(k,...))` for receiving and change addresses, with the keys at `m/48'/0'/0'/3'` (`m/48'/1'/0'/3'` on testnet). [BIP 48](https://github.com/bitcoin/bips/blob/master/bip-0048.mediawiki) defines only the SegWit script types `1'` and `2'`, so `3'` for Taproot is an extension of it and other wallets may use another path.
 
 - `H` is `50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`, the point that [BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki) suggests as an internal key without a known private key. It's the hash of the curve's generator, so anyone can check that nobody chose it. The key path is therefore unusable, and only the script can spend.
 - The script is the only one in the tree: `sortedmulti_a` of [BIP 387](https://github.com/bitcoin/bips/blob/master/bip-0387.mediawiki), which sorts the 32-byte public keys of each address and requires exactly k signatures.
 
 A wallet with any other internal key, more scripts, another script, or another number of keys or signatures is refused, because it could be spent in ways that the configuration doesn't show. The test suite compares the addresses and descriptor checksums with Bitcoin Core's.
 
-The library behind frozenkrill's descriptors has `multi_a`, but not `sortedmulti_a`. The [output_descriptor.rs](../frozenkrill-core/src/output_descriptor.rs) file adds it by sorting the keys of each address before building the script.
+The library behind frozenkrill's descriptors has `multi_a`, but not `sortedmulti_a`. The [output_descriptor.rs](../frozenkrill-core/src/output_descriptor.rs) file adds it by sorting the keys of each address before building the script. The binary descriptor codec in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs) writes such a descriptor with the tag 5. Wallet files don't use that codec: they hold the descriptor as text or, if compact, only the keys.
 
 ## Signing with a multisig
 
