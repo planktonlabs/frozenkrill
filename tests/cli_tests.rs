@@ -1231,6 +1231,7 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         let mut s = open(wallet, &[signer], &sign)?;
         confirm_spend_to_change(&mut s)?;
         s.expect("Saved the PSBT of the first round")?;
+        s.expect("Do not snapshot, clone, or hibernate this machine")?;
         anyhow::Ok(s)
     };
 
@@ -1347,12 +1348,40 @@ fn test_musig2_multisig_of_keys_without_origins() -> anyhow::Result<()> {
         &dir.join("unsigned.psbt"),
     )?;
 
+    // All the signers make a single round, whatever is left from another attempt with two
+    let left = dir.join("unsigned_round1.psbt");
+    create_file(b"left", &left)?;
     let sign = ["sign-psbt", "unsigned.psbt", "signed.psbt"];
-    let mut s = open_taproot_multisig(dir, "multisig", &["a", "b"], &sign)?;
+    let open =
+        |signers: &[&str], action: &[&str]| open_taproot_multisig(dir, "multisig", signers, action);
+    let two_rounds = ["sign-psbt", "--round1-psbt-output-file", "1.psbt"];
+    let two_rounds = [&two_rounds[..], &sign[1..]].concat();
+    let same = [&two_rounds[..2], &["signed.psbt"], &sign[1..]].concat();
+    // None of these gets to the review
+    let refused = [
+        (
+            &["a", "b"][..],
+            &two_rounds[..],
+            "only used when signing in two rounds",
+        ),
+        (&["a"], &sign, "already exists"),
+        (&[], &two_rounds, "No signer is loaded"),
+        (&["a"], &same, "must have different file names"),
+    ];
+    std::thread::scope(|scope| {
+        let sessions = refused.map(|(signers, action, says)| {
+            scope.spawn(move || anyhow::Ok(open(signers, action)?.expect(says).map(drop)?))
+        });
+        let mut results = sessions.into_iter().map(|s| s.join().unwrap());
+        results.try_for_each(|result| result)
+    })?;
+    let mut s = open(&["a", "b"], &sign)?;
     confirm_spend_to_change(&mut s)?;
     s.expect("Signed 1 inputs, and 1 of them")?;
     s.expect(Eof)?;
     assert_eq!(witness_size(&dir.join("signed.psbt"), 0)?, 1);
+    assert_eq!(fs::read(left)?, b"left");
+    assert!(!dir.join("1.psbt").exists());
     Ok(())
 }
 

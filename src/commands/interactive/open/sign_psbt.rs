@@ -70,18 +70,20 @@ pub(super) fn multisig_sign(
     let suggested_output_psbt_path = from_input_to_signed_psbt(&input_path)?;
     let output_psbt_path = ask_psbt_output_file(theme, term, PROMPT, &suggested_output_psbt_path)?;
     if wallet.script_type == ScriptType::TaprootMusig2 {
-        let mut round1_psbt_path = from_input_to_round1_psbt(&input_path)?;
-        if !wallet.has_all_musig2_signers(secp)? {
+        let round1_psbt_path = if wallet.has_all_musig2_signers(secp)? {
+            None
+        } else {
             let prompt = "Where to save the PSBT of the first round?";
-            round1_psbt_path = ask_psbt_output_file(theme, term, prompt, &round1_psbt_path)?;
-        }
+            let suggested = from_input_to_round1_psbt(&input_path)?;
+            Some(ask_psbt_output_file(theme, term, prompt, &suggested)?)
+        };
         return crate::commands::psbt::musig2_sign_core(
             theme,
             term,
             secp,
             wallet,
             psbt,
-            &round1_psbt_path,
+            round1_psbt_path.as_deref(),
             &output_psbt_path,
         );
     }
