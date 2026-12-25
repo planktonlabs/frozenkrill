@@ -331,17 +331,33 @@ fn refusal_error(psbt: &Psbt, refusal: policy::Refusal<Txid>) -> anyhow::Error {
     }
 }
 
+/// Signs every input that the keys can sign.
 pub(super) fn sign_psbt(
     psbt: &mut Psbt,
     key_groups: &[KeyGroup<'_>],
     secp: &Secp256k1<All>,
+) -> anyhow::Result<SignatureCounts> {
+    sign_psbt_inputs(psbt, key_groups, secp, |_, _| Ok(true))
+}
+
+/// Signs only the inputs that belong to the wallet, which `is_ours` tells from the input and the
+/// output it spends, for all of them before anything is signed.
+pub(super) fn sign_psbt_inputs(
+    psbt: &mut Psbt,
+    key_groups: &[KeyGroup<'_>],
+    secp: &Secp256k1<All>,
+    mut is_ours: impl FnMut(&Input, &TxOut) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SignatureCounts> {
     anyhow::ensure!(
         key_groups.iter().any(|keys| !keys.is_empty()),
         "No keys given for sign psbt"
     );
     validate_for_signing(psbt)?;
-    Ok(psbt.sign_partial(key_groups, secp))
+    let prevouts = spent_outputs(psbt).context("a spent output is missing")?;
+    let ours = std::iter::zip(&psbt.inputs, &prevouts)
+        .map(|(input, spent)| is_ours(input, spent))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(psbt.sign_partial(key_groups, &prevouts, &ours, secp))
 }
 
 /// A key pair erased on drop. Best effort: it is `Copy`, so libraries and the compiler can leave
@@ -461,6 +477,8 @@ trait PsbtExt {
     fn sign_partial<C>(
         &mut self,
         key_groups: &[KeyGroup<'_>],
+        prevouts: &[TxOut],
+        ours: &[bool],
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
@@ -777,10 +795,13 @@ impl PsbtExt for Psbt {
         Err(SignError::UnknownOutputType)
     }
 
-    // like sign, but won't generate an error if some input can't be signed
+    // like sign, but won't generate an error if some input can't be signed, and leaves the inputs
+    // that aren't ours unsigned
     fn sign_partial<C>(
         &mut self,
         key_groups: &[KeyGroup<'_>],
+        prevouts: &[TxOut],
+        ours: &[bool],
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> SignatureCounts
     where
@@ -788,11 +809,14 @@ impl PsbtExt for Psbt {
     {
         let tx = self.unsigned_tx.clone(); // clone because we need to mutably borrow when signing.
         let mut cache = SighashCache::new(&tx);
-        let prevouts = spent_outputs(self);
 
         let mut counts = SignatureCounts::default();
 
         for i in 0..self.inputs.len() {
+            if ours.get(i) != Some(&true) {
+                warn!("Not signing input {i}: it doesn't belong to the opened wallet");
+                continue;
+            }
             match self.signing_algorithm(i) {
                 Ok(SigningAlgorithm::Ecdsa) => {
                     match self.bip32_sign_ecdsa(key_groups, i, &mut cache, secp) {
@@ -806,10 +830,6 @@ impl PsbtExt for Psbt {
                     }
                 }
                 Ok(SigningAlgorithm::Schnorr) => {
-                    let Some(prevouts) = &prevouts else {
-                        warn!("Can't sign input {i}: a spent output is missing");
-                        continue;
-                    };
                     match self.bip32_sign_schnorr(key_groups, i, prevouts, &mut cache, secp) {
                         Ok(input) => {
                             counts.signed += input.signed;

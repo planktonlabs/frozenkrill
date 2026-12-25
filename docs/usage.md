@@ -133,6 +133,8 @@ $ frozenkrill multisig-open ms -i wallet_1xyk7ma3kh6d5z9x sign-psbt wallet_1-00d
 
 This will generate `wallet_1-00ded6dd_signed.psbt`, which can be loaded on other wallets for additional signatures and eventually be broadcasted to the network.
 
+Only inputs that spend an address of the multisig itself are signed. Others stay unsigned with a warning, even if they belong to a signer you loaded, so nobody can slip a signer's personal coins into a multisig payment.
+
 A signer opened alone with `singlesig-open` can sign too, but it doesn't know the other keys, so it shows the multisig's change as **Output**. Use `multisig-open` to have the change recognized.
 
 ## Recovering the seed phrase

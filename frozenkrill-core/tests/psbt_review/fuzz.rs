@@ -19,8 +19,8 @@ use bitcoin::{
     secp256k1::{All, Secp256k1},
 };
 use frozenkrill_core::{
-    psbt::{SigningPsbt, validate_for_signing, verified_fee},
-    wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet},
+    psbt::{SigningPsbt, SigningWallet, validate_for_signing, verified_fee},
+    wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet, SingleSigWalletDescriptionV0},
 };
 use miniscript::psbt::PsbtExt;
 use serde::{Deserialize, Serialize};
@@ -77,8 +77,8 @@ struct Verdict {
     locked: Option<u8>,
 }
 
-/// The receiving addresses that cases can spend from of each account the test wallet can sign for:
-/// the SegWit and Taproot accounts of its first signer, and the Taproot multisig itself.
+/// The receiving addresses that cases can spend from of each account that a test wallet signs for:
+/// the SegWit and Taproot accounts of the multisig's first signer, and the Taproot multisig itself.
 const OWN: u64 = 4;
 
 /// The Taproot scripts of the generator: those of the two accounts, then foreign ones.
@@ -131,7 +131,7 @@ fn taproot(k: u64) -> u64 {
     6 * k + 3
 }
 
-/// The position in `Harness::own` of a script, if the test wallet has a key of it.
+/// The position in `Harness::own` of a script, if the test wallets have a key of it.
 fn own_index(script: u64) -> Option<usize> {
     let k = script / 6;
     match script % 6 {
@@ -416,25 +416,39 @@ fn generate(seed: u64) -> Case {
 /// Builds the real scripts, transactions and key origins of a case.
 struct Harness {
     secp: Secp256k1<All>,
-    /// A 2-of-3 Taproot multisig with two signers, whose root keys sign for their accounts too.
-    wallet: MultiSigWalletDescriptionV0,
-    /// Scripts the wallet can sign for, each with an input map holding its key origins and the
+    /// A 2-of-3 Taproot multisig with two signers. It must sign only for itself, though their root
+    /// keys could sign for their accounts too.
+    multisig: MultiSigWalletDescriptionV0,
+    /// The first signer alone, which signs for all of its keys.
+    signer: SingleSigWalletDescriptionV0,
+    /// Scripts the wallets can sign for, each with an input map holding its key origins and the
     /// number of signatures to expect.
-    own: Vec<(ScriptBuf, Input, usize)>,
+    own: Vec<(ScriptBuf, Input, Signatures)>,
+}
+
+/// How many signatures each test wallet makes.
+#[derive(Clone, Copy, Default, Debug)]
+struct Signatures {
+    multisig: usize,
+    signer: usize,
 }
 
 impl Harness {
     fn new() -> anyhow::Result<Self> {
         let secp = get_secp(&mut rand::rng());
-        let wallet = multisig_of(ScriptType::Taproot, &[0, 1], &secp)?;
+        let multisig = multisig_of(ScriptType::Taproot, &[0, 1], &secp)?;
         let segwit = wallet_of(SEEDS[0], ScriptType::SegwitNative, &secp)?;
-        let taproot = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
+        let signer = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
         let mut own = vec![];
-        for (descriptor, signatures) in [
-            (segwit.receiving_singlesig_output_descriptor()?.into(), 1),
-            (taproot.receiving_singlesig_output_descriptor()?.into(), 1),
-            (wallet.receiving_descriptor.clone(), 2),
+        for (descriptor, by_multisig) in [
+            (segwit.receiving_singlesig_output_descriptor()?.into(), 0),
+            (signer.receiving_singlesig_output_descriptor()?.into(), 0),
+            (multisig.receiving_descriptor.clone(), 2),
         ] {
+            let signatures = Signatures {
+                multisig: by_multisig,
+                signer: 1,
+            };
             for index in 0..OWN as u32 {
                 let derived = descriptor.at_derivation_index(index)?;
                 let script = derived.script_pubkey();
@@ -450,7 +464,12 @@ impl Harness {
                 own.push((script, psbt.inputs.remove(0), signatures));
             }
         }
-        Ok(Self { secp, wallet, own })
+        Ok(Self {
+            secp,
+            multisig,
+            signer,
+            own,
+        })
     }
 
     fn script(&self, n: u64) -> ScriptBuf {
@@ -483,9 +502,9 @@ impl Harness {
         }
     }
 
-    /// The PSBT of a case, and how many signatures the test wallet can make: one for each input
-    /// map and key origin of its own.
-    fn build(&self, case: &Case) -> anyhow::Result<(Psbt, usize)> {
+    /// The PSBT of a case, and how many signatures the test wallets must make: one for each input
+    /// map and key origin of their own.
+    fn build(&self, case: &Case) -> anyhow::Result<(Psbt, Signatures)> {
         // Previous transaction n spends a different made-up output, so IDs differ.
         let previous: Vec<Transaction> = case
             .txs
@@ -523,7 +542,7 @@ impl Harness {
             .collect();
         let mut psbt = Psbt::from_unsigned_tx(transaction(inputs, outputs))?;
         psbt.unsigned_tx.lock_time = LockTime::from_consensus(case.fallback);
-        let mut owned = 0;
+        let mut owned = Signatures::default();
         psbt.inputs = case
             .inputs
             .iter()
@@ -538,8 +557,10 @@ impl Harness {
                 });
                 let origin = match spent.and_then(own_index) {
                     Some(own) => {
-                        owned += self.own[own].2;
-                        self.own[own].1.clone()
+                        let (_, origin, signatures) = &self.own[own];
+                        owned.multisig += signatures.multisig;
+                        owned.signer += signatures.signer;
+                        origin.clone()
                     }
                     None => Input::default(),
                 };
@@ -574,23 +595,29 @@ impl Harness {
     }
 
     /// Checks one case against the oracle's verdict in memory, as PSBT version 0 and as
-    /// version 2, then signs.
-    fn check(&self, case: &Case, verdict: &Verdict) -> Result<bool, String> {
+    /// version 2, then signs with each wallet. Returns the signatures made.
+    fn check(&self, case: &Case, verdict: &Verdict) -> Result<Signatures, String> {
         let (psbt, owned) = self.build(case).map_err(|e| format!("building: {e:#}"))?;
         compare("in memory", &psbt, verdict)?;
         if case.points.len() != case.inputs.len() {
             // The wire format has exactly one input map per input.
-            let mut psbt = psbt;
-            let result = self.wallet.sign_psbt(&mut psbt, &self.secp);
-            return signs("in memory", result, verdict, owned).map(|signed| signed > 0);
+            let sign = |wallet: &dyn PsbtWallet, owned| {
+                let result = wallet.sign_psbt(&mut psbt.clone(), &self.secp);
+                signs("in memory", result, verdict, owned)
+            };
+            return Ok(Signatures {
+                multisig: sign(&self.multisig, owned.multisig)?,
+                signer: sign(&self.signer, owned.signer)?,
+            });
         }
-        let v0 = SigningPsbt::from_bytes(&psbt.serialize())
-            .map_err(|e| format!("version 0 refused: {e:#}"))?;
+        let v0_bytes = psbt.serialize();
+        let v0 =
+            SigningPsbt::from_bytes(&v0_bytes).map_err(|e| format!("version 0 refused: {e:#}"))?;
         if v0.version() != 0 {
             return Err("version 0 decoded as another version".into());
         }
         compare("version 0", v0.as_psbt(), verdict)?;
-        let signed = self.sign(v0, verdict, owned, None)?;
+        let signed = self.sign(&v0_bytes, verdict, owned, None)?;
         let bytes = self
             .v2(case, &psbt)
             .map_err(|e| format!("encoding: {e:#}"))?;
@@ -604,24 +631,42 @@ impl Harness {
                     return Err(format!("version 2 locktime {actual}, oracle {lock}"));
                 }
                 compare("version 2", v2.as_psbt(), verdict)?;
-                self.sign(v2, verdict, owned, Some(case.flags))?;
+                self.sign(&bytes, verdict, owned, Some(case.flags))?;
                 Ok(signed)
             }
         }
     }
 
-    /// Signs a decoded request: refused requests stay unchanged, and version 2 flags lose
-    /// bits 0 and 1 exactly when a signature is added.
+    /// Signs a request with each wallet by itself.
     fn sign(
         &self,
-        mut request: SigningPsbt,
+        request: &[u8],
+        verdict: &Verdict,
+        owned: Signatures,
+        flags: Option<Option<u8>>,
+    ) -> Result<Signatures, String> {
+        let multisig = self.sign_with(&self.multisig, request, verdict, owned.multisig, flags);
+        let signer = self.sign_with(&self.signer, request, verdict, owned.signer, flags);
+        Ok(Signatures {
+            multisig: multisig.map_err(|e| format!("multisig, {e}"))?,
+            signer: signer.map_err(|e| format!("signer, {e}"))?,
+        })
+    }
+
+    /// Decodes a request and signs it: refused requests stay unchanged, and version 2 flags lose
+    /// bits 0 and 1 exactly when a signature is added.
+    fn sign_with(
+        &self,
+        wallet: &impl SigningWallet,
+        request: &[u8],
         verdict: &Verdict,
         owned: usize,
         flags: Option<Option<u8>>,
-    ) -> Result<bool, String> {
+    ) -> Result<usize, String> {
+        let mut request = SigningPsbt::from_bytes(request).map_err(|e| format!("{e:#}"))?;
         let before = request.serialize();
         let label = format!("version {}", request.version());
-        let result = request.sign(&self.wallet, &self.secp);
+        let result = request.sign(wallet, &self.secp);
         let signed = signs(&label, result, verdict, owned)?;
         let after = request.serialize();
         if signed == 0 && after != before {
@@ -639,7 +684,7 @@ impl Harness {
                 return Err(format!("{label}: flags {actual:?}, expected {expected:?}"));
             }
         }
-        Ok(signed > 0)
+        Ok(signed)
     }
 }
 
@@ -852,7 +897,8 @@ struct Counts {
     signing_accepted: u64,
     refused_only_for_signing: u64,
     v2_refused: u64,
-    signed: u64,
+    signed_by_multisig: u64,
+    signed_by_signer: u64,
     witness_only: u64,
 }
 
@@ -893,7 +939,8 @@ fn oracle_fuzz() -> anyhow::Result<()> {
         counts.refused_only_for_signing +=
             u64::from(verdict.review.is_some() && verdict.signing.is_none());
         counts.v2_refused += u64::from(verdict.lock.is_none());
-        counts.signed += u64::from(signed);
+        counts.signed_by_multisig += u64::from(signed.multisig > 0);
+        counts.signed_by_signer += u64::from(signed.signer > 0);
         counts.witness_only += u64::from(
             verdict.signing.is_some() && case.inputs.iter().any(|i| i.previous.is_none()),
         );
@@ -905,7 +952,8 @@ fn oracle_fuzz() -> anyhow::Result<()> {
             ("review accepted", counts.review_accepted),
             ("refused only for signing", counts.refused_only_for_signing),
             ("version 2 refused", counts.v2_refused),
-            ("signed", counts.signed),
+            ("signed by the multisig", counts.signed_by_multisig),
+            ("signed by its signer alone", counts.signed_by_signer),
             (
                 "accepted without a previous transaction",
                 counts.witness_only,

@@ -35,7 +35,11 @@ A wallet with any other internal key, more scripts, another script, or another n
 
 The library behind frozenkrill's descriptors has `multi_a`, but not `sortedmulti_a`. The [output_descriptor.rs](../frozenkrill-core/src/output_descriptor.rs) file adds it by sorting the keys of each address before building the script.
 
-Before signing with a script, frozenkrill checks that:
+## Signing with a multisig
+
+An opened multisig signs an input only if it derives the script of the spent output itself, on its receiving or change branch. A signer's seed also controls its own accounts and its keys in other multisigs, and the PSBT says which key paths to use, so without this check a PSBT could get a signature for those coins. The PSBT's key origins only suggest which address indexes to try, and the first 100 of each branch are compared if none of them matches.
+
+Before signing with a Taproot script, frozenkrill also checks that:
 - it's a BIP 342 script (leaf version `0xc0`) with the hash that the PSBT asks to sign,
 - its control block leads to the output being spent, and has the input's internal key if the PSBT gives one,
 - it contains the signer's public key.

@@ -71,12 +71,13 @@ long-running
 refusal), the v2 locktime and the flags after signing. Rust checks review with
 `verified_fee`. It checks signing acceptance with `validate_for_signing`, which
 returns unit, and compares the accepted fee using `verified_fee`. Both checks
-run in memory and after decoding v0 and accepted v2 requests. The test wallet
-then signs the decoded requests, or the in-memory request when the input/map
-counts differ. It is a 2-of-3 Taproot multisig with two signers, so it makes two
-script-path signatures for each of its own coins, and one for each SegWit or
-Taproot coin of its first signer. The test checks the signature count and the
-v2 flags.
+run in memory and after decoding v0 and accepted v2 requests. Two test wallets
+then sign the decoded requests, or the in-memory request when the input/map
+counts differ. One is a 2-of-3 Taproot multisig with two signers. It must make
+two script-path signatures for each of its own coins, and none for the SegWit and
+Taproot coins of its first signer, whose keys it has loaded. The other is that
+signer alone, which makes one signature for each of these coins. The test checks
+the signature counts and the v2 flags.
 
 ```sh
 (cd proofs && lake build)

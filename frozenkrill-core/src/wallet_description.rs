@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::{BufReader, BufWriter, Read, Write},
     mem::size_of,
     path::Path,
@@ -9,11 +9,12 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use bip39::Mnemonic;
-use bitcoin::secp256k1::{All, Secp256k1};
+use bitcoin::secp256k1::{All, PublicKey, Secp256k1};
 use bitcoin::{
-    Address, Network,
-    bip32::{ChildNumber, DerivationPath, Fingerprint},
-    psbt::Psbt,
+    Address, Network, ScriptBuf, TapLeafHash, TxOut,
+    bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource},
+    key::XOnlyPublicKey,
+    psbt::{Input, Psbt},
 };
 use itertools::Itertools;
 use miniscript::{Descriptor, DescriptorPublicKey};
@@ -33,7 +34,7 @@ use crate::{
     output_descriptor::OutputDescriptor,
     psbt::{
         sealed::{Sealed, SignatureCounts},
-        sign_psbt,
+        sign_psbt, sign_psbt_inputs,
     },
     utils,
 };
@@ -54,7 +55,8 @@ pub const COMPACT_ENCRYPTED_TESTNET_TAPROOT_WALLET_VERSION: HeaderVersionType = 
 
 pub const MAX_TOTAL_SIGS_MULTISIG: u32 = 15;
 
-/// How many change addresses are checked against each PSBT output without needing a key origin.
+/// How many addresses of a branch are checked against a PSBT's inputs or outputs without needing a
+/// key origin.
 pub const CHANGE_SCAN_QUANTITY: u32 = 100;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -1044,6 +1046,42 @@ impl MultiSigWalletDescriptionV0 {
             .expect("code to be correct"))
     }
 
+    /// Whether an input with key origins spends an address that this wallet derives itself, on either
+    /// branch.
+    ///
+    /// The root keys of the signers can also sign for their own accounts and other multisigs, where
+    /// one signature may be enough to spend. The PSBT chooses the key paths, so only the script of
+    /// the spent output tells whose coin it is. The origins just suggest where to look for it. If they
+    /// don't help, the first [`CHANGE_SCAN_QUANTITY`] addresses are compared, which `scanned` keeps
+    /// for the next input. Without origins there is no key to sign with.
+    fn owns_input(
+        &self,
+        input: &Input,
+        spent: &TxOut,
+        scanned: &mut Option<HashSet<ScriptBuf>>,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<bool> {
+        if input.bip32_derivation.is_empty() && input.tap_key_origins.is_empty() {
+            return Ok(false);
+        }
+        let scripts = |start, quantity| -> anyhow::Result<HashSet<ScriptBuf>> {
+            let receiving = self.derive_receiving_addresses(start, quantity, secp)?;
+            let change = self.derive_change_addresses(start, quantity, secp)?;
+            let addresses = receiving.iter().chain(&change);
+            Ok(addresses.map(|a| a.address.script_pubkey()).collect())
+        };
+        for index in suggested_indexes(&input.bip32_derivation, &input.tap_key_origins) {
+            if scripts(index, 1)?.contains(&spent.script_pubkey) {
+                return Ok(true);
+            }
+        }
+        let scanned = match scanned {
+            Some(scanned) => scanned,
+            None => scanned.insert(scripts(0, CHANGE_SCAN_QUANTITY)?),
+        };
+        Ok(scanned.contains(&spent.script_pubkey))
+    }
+
     pub fn has_signers(&self) -> bool {
         !self.inputs.signers.is_empty()
     }
@@ -1107,7 +1145,10 @@ impl Sealed for MultiSigWalletDescriptionV0 {
             .iter()
             .flat_map(|s| [&s.root_key, &s.multisig_xpriv])
             .collect_vec();
-        sign_psbt(psbt, &[&keys], secp)
+        let mut scanned = None;
+        sign_psbt_inputs(psbt, &[&keys], secp, |input, spent| {
+            self.owns_input(input, spent, &mut scanned, secp)
+        })
     }
 }
 
@@ -1353,6 +1394,25 @@ impl MultisigJsonWalletDescriptionV0 {
     }
 }
 
+/// The address indexes in the key origins of a PSBT input or output, lowest first: up to
+/// [`MAX_TOTAL_SIGS_MULTISIG`] distinct non-hardened ones. A real one has an origin per key, so more
+/// only cost time.
+fn suggested_indexes(
+    bip32_derivation: &BTreeMap<PublicKey, KeySource>,
+    tap_key_origins: &BTreeMap<XOnlyPublicKey, (Vec<TapLeafHash>, KeySource)>,
+) -> impl Iterator<Item = u32> {
+    let taproot = tap_key_origins.values().map(|(_, origin)| origin);
+    let indexes: BTreeSet<u32> = bip32_derivation
+        .values()
+        .chain(taproot)
+        .filter_map(|(_, path)| match path.as_ref().last() {
+            Some(ChildNumber::Normal { index }) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    indexes.into_iter().take(MAX_TOTAL_SIGS_MULTISIG as usize)
+}
+
 pub trait PsbtWallet {
     /// Returns the number of new signatures: (input, public key) pairs added to partial signatures,
     /// inputs that gained a Taproot key-path signature, and (input, public key, script) triples
@@ -1389,21 +1449,11 @@ pub trait PsbtWallet {
                 .find(|(_, a)| is_ours(a))
                 .map(|(i, _)| i);
             if found.is_none() {
-                let suggested: BTreeSet<u32> = psbt
+                let suggested = psbt
                     .outputs
                     .get(position)
-                    .into_iter()
-                    .flat_map(|o| {
-                        let taproot = o.tap_key_origins.values().map(|(_, origin)| origin);
-                        o.bip32_derivation.values().chain(taproot)
-                    })
-                    .filter_map(|(_, path)| match path.as_ref().last() {
-                        Some(ChildNumber::Normal { index }) => Some(*index),
-                        _ => None,
-                    })
-                    .collect();
-                // A real output has one key origin per key, so more only cost time
-                for index in suggested.into_iter().take(MAX_TOTAL_SIGS_MULTISIG as usize) {
+                    .map(|o| suggested_indexes(&o.bip32_derivation, &o.tap_key_origins));
+                for index in suggested.into_iter().flatten() {
                     if self
                         .derive_change_addresses(index, 1, secp)?
                         .iter()

@@ -58,7 +58,17 @@ fn multisig_of(
     loaded: &[usize],
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<MultiSigWalletDescriptionV0> {
-    let signers = SEEDS
+    multisig_with(MultisigType::new(2, 3)?, script_type, loaded, secp)
+}
+
+/// A multisig of the first test seeds.
+fn multisig_with(
+    configuration: MultisigType,
+    script_type: ScriptType,
+    loaded: &[usize],
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<MultiSigWalletDescriptionV0> {
+    let signers = SEEDS[..configuration.total as usize]
         .iter()
         .map(|seed| wallet_of(seed, script_type, secp))
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -75,7 +85,7 @@ fn multisig_of(
     };
     MultiSigWalletDescriptionV0::generate_from_dpks(
         inputs,
-        MultisigType::new(2, 3)?,
+        configuration,
         Network::Testnet,
         script_type,
     )
@@ -144,15 +154,25 @@ fn two_coins(wallet: &SingleSigWalletDescriptionV0, secp: &Secp256k1<All>) -> an
 }
 
 fn two_coins_of(descriptor: &OutputDescriptor) -> anyhow::Result<Psbt> {
-    let script = |index| -> anyhow::Result<ScriptBuf> {
-        Ok(descriptor.at_derivation_index(index)?.script_pubkey())
-    };
-    let mut psbt = spend(
-        vec![(script(0)?, 100_000_000), (script(1)?, 100_000_000)],
-        vec![(foreign_script(1), 90_000_000)],
-    )?;
-    for index in 0..2 {
-        psbt.update_input_with_descriptor(index, &descriptor.at_derivation_index(index as u32)?)?;
+    spend_from(
+        &[(descriptor, 0), (descriptor, 1)],
+        (foreign_script(1), 90_000_000),
+    )
+}
+
+/// Spends a coin of 1 BTC from each of the addresses, with their key origins.
+fn spend_from(
+    addresses: &[(&OutputDescriptor, u32)],
+    output: (ScriptBuf, u64),
+) -> anyhow::Result<Psbt> {
+    let derived = addresses
+        .iter()
+        .map(|(descriptor, index)| descriptor.at_derivation_index(*index))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let coins = derived.iter().map(|d| (d.script_pubkey(), 100_000_000));
+    let mut psbt = spend(coins.collect(), vec![output])?;
+    for (index, descriptor) in derived.iter().enumerate() {
+        psbt.update_input_with_descriptor(index, descriptor)?;
     }
     Ok(psbt)
 }
@@ -720,6 +740,92 @@ fn taproot_multisig_signs_by_script_path_in_v0_and_v2() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Anybody who knows the public keys of a signer can ask a multisig session for a signature that
+/// spends the signer's other coins, with real change of the multisig as the only output.
+#[test]
+fn multisig_never_signs_the_other_coins_of_its_signers() -> anyhow::Result<()> {
+    use ScriptType::{SegwitNative, Taproot};
+    let secp = get_secp(&mut rand::rng());
+    for script_type in [SegwitNative, Taproot] {
+        let multisig = multisig_of(script_type, &[0, 1], &secp)?;
+        let (receiving, change) = (&multisig.receiving_descriptor, &multisig.change_descriptor);
+        let to_change = (change.at_derivation_index(2)?.script_pubkey(), 90_000_000);
+        // One signature of the first signer is enough for all of these
+        let bip84 = wallet_of(SEEDS[0], SegwitNative, &secp)?;
+        let bip86 = wallet_of(SEEDS[0], Taproot, &secp)?;
+        let of_two = MultisigType::new(1, 2)?;
+        for (name, theirs) in [
+            (
+                "BIP 84",
+                bip84.receiving_singlesig_output_descriptor()?.into(),
+            ),
+            (
+                "BIP 86",
+                bip86.receiving_singlesig_output_descriptor()?.into(),
+            ),
+            (
+                "another SegWit multisig",
+                multisig_with(of_two, SegwitNative, &[], &secp)?.receiving_descriptor,
+            ),
+            (
+                "another Taproot multisig",
+                multisig_with(of_two, Taproot, &[], &secp)?.receiving_descriptor,
+            ),
+        ] {
+            for index in [0, 150] {
+                let coin = (&theirs, index);
+                let alone = spend_from(&[coin], to_change.clone())?;
+                let mixed = [(receiving, 3), coin, (change, 150)];
+                let mixed = spend_from(&mixed, to_change.clone())?;
+                for (psbt, expected) in [(&alone, &[false][..]), (&mixed, &[true, false, true][..])]
+                {
+                    let label = format!("{name} {index} with a {script_type} multisig");
+                    let signatures = 2 * expected.iter().filter(|ours| **ours).count();
+                    for bytes in [psbt.serialize(), v2_for(psbt, 0)?] {
+                        let mut request = SigningPsbt::from_bytes(&bytes)?;
+                        let made = request.sign(&multisig, &secp)?;
+                        assert_eq!(made, signatures, "{label}");
+                        assert_eq!(signed_inputs(request.as_psbt()), expected, "{label}");
+                    }
+                    let mut psbt = psbt.clone();
+                    assert_eq!(multisig.sign_psbt(&mut psbt, &secp)?, signatures, "{label}");
+                    // The request is good: the signer's own wallet accepts it
+                    let made = bip84.sign_psbt(&mut psbt, &secp)?;
+                    assert_eq!(made, 1, "{label}");
+                    assert!(signed_inputs(&psbt).iter().all(|signed| *signed));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multisig_finds_its_coins_behind_forged_origins() -> anyhow::Result<()> {
+    use bitcoin::secp256k1::{PublicKey, SecretKey};
+    let secp = get_secp(&mut rand::rng());
+    for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
+        let multisig = multisig_of(script_type, &[0], &secp)?;
+        let coin = (&multisig.receiving_descriptor, 50);
+        let mut psbt = spend_from(&[coin], (foreign_script(1), 1))?;
+        // More indexes than are tried, all below the real one
+        for index in 0..16 {
+            let key = SecretKey::from_slice(&[index + 1; 32])?;
+            let key = PublicKey::from_secret_key(&secp, &key);
+            let origin = (Default::default(), format!("0/{index}").parse()?);
+            let input = &mut psbt.inputs[0];
+            if script_type == ScriptType::Taproot {
+                let key = key.x_only_public_key().0;
+                input.tap_key_origins.insert(key, (vec![], origin));
+            } else {
+                input.bip32_derivation.insert(key, origin);
+            }
+        }
+        assert_eq!(multisig.sign_psbt(&mut psbt, &secp)?, 1, "{script_type}");
+    }
+    Ok(())
+}
+
 #[test]
 fn v2_rewrites_only_the_script_path_signatures_it_makes() -> anyhow::Result<()> {
     use bitcoin::hashes::Hash;
@@ -854,6 +960,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
     assert_eq!(signed.inputs[1].tap_script_sigs.len(), 1);
 
     // Real coins with other scripts, all named in our key's origin
+    let signer = wallet_of(SEEDS[0], ScriptType::Taproot, &secp)?;
     let nums = honest.inputs[1].tap_internal_key.unwrap();
     let check = |key: XOnlyPublicKey| {
         ScriptBuf::builder()
@@ -913,7 +1020,10 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
             .map(|(script, version)| TapLeafHash::from_script(script, *version));
         let origin = &input.tap_key_origins[&ours].1;
         input.tap_key_origins = [(ours, (hashes.collect(), origin.clone()))].into();
-        let (made, signed) = sign(&psbt)?;
+        // They aren't the multisig's own script, so only the signer's own wallet signs them
+        assert_eq!(sign(&psbt)?.0, 1, "{name}");
+        let mut signed = psbt.clone();
+        let made = signer.sign_psbt(&mut signed, &secp)?;
         assert_eq!(made, 1 + expected, "{name}");
         assert_eq!(signed.inputs[1].tap_script_sigs.len(), expected, "{name}");
         assert_eq!(signed.inputs[1].tap_key_sig, None, "{name}");
