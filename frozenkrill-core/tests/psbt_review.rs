@@ -1396,7 +1396,7 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
     };
     let (by_key, by_script) = (signed_by(SpendPath::Key)?, signed_by(SpendPath::Script)?);
     let mut started = SigningPsbt::from_bytes(&honest.serialize())?;
-    let ceremony = started.start_musig2(&wallet, &secp)?;
+    drop(started.start_musig2(&wallet, &secp)?);
     let nonce = musig2_fields(started.as_psbt(), 1, 0x1b).remove(0);
     let change_control = |input: &mut Input, change: &dyn Fn(&mut ControlBlock)| {
         let (mut control, script) = input.tap_scripts.pop_first().unwrap();
@@ -1587,14 +1587,35 @@ fn hybrids_refuse_other_scripts_and_the_other_path() -> anyhow::Result<()> {
     }
 
     // Bitcoin Core signs by the script together with its nonces, so the second round allows it
-    let mut with_scripts = started.as_psbt().clone();
-    for (input, by_script) in with_scripts.inputs.iter_mut().zip(&by_script.inputs) {
-        input.tap_script_sigs = by_script.tap_script_sigs.clone();
+    let (first, rest) = (signer(0)?, musig2_of((2, 3), &[1, 2], &secp)?);
+    for version in [0, 2] {
+        let mut started = SigningPsbt::from_bytes(&honest.serialize())?;
+        let ours = started.start_musig2(&first, &secp)?;
+        let others = started.start_musig2(&rest, &secp)?;
+        let mut with_scripts = started.as_psbt().clone();
+        for (input, by_script) in with_scripts.inputs.iter_mut().zip(&by_script.inputs) {
+            input.tap_script_sigs = by_script.tap_script_sigs.clone();
+        }
+        let bytes = match version {
+            0 => with_scripts.serialize(),
+            _ => v2_for(&with_scripts, 3)?,
+        };
+        let mut request = SigningPsbt::from_bytes(&bytes)?;
+        assert_eq!(request.version(), version);
+        // One round only adds partial signatures and the other one also the final signature
+        for (ceremony, partial, complete) in [(ours, 1, 0), (others, 3, 2)] {
+            assert_eq!(signed(ceremony.finish(&mut request, &secp)?), (2, complete));
+            request = SigningPsbt::from_bytes(&request.serialize())?;
+            assert_eq!(request.version(), version);
+            for (index, input) in request.as_psbt().inputs.iter().enumerate() {
+                let kept = &by_script.inputs[index].tap_script_sigs;
+                assert_eq!((kept.len(), &input.tap_script_sigs), (3, kept));
+                let made = musig2_fields(request.as_psbt(), index, 0x1c).len();
+                assert_eq!((made, input.tap_key_sig.is_some()), (partial, complete > 0));
+            }
+        }
+        assert!(verifies(request.as_psbt().clone(), &secp));
     }
-    let mut with_scripts = SigningPsbt::from_bytes(&with_scripts.serialize())?;
-    let ended = ceremony.finish(&mut with_scripts, &secp)?;
-    assert_eq!(signed(ended), (2, 2));
-    assert!(verifies(with_scripts.as_psbt().clone(), &secp));
 
     let watch_only = musig2_of((2, 3), &[], &secp)?;
     let mut request = SigningPsbt::from_bytes(&honest.serialize())?;
