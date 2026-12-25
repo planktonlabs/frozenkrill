@@ -12,12 +12,12 @@ use bip39::Mnemonic;
 use bitcoin::secp256k1::{All, PublicKey, Secp256k1};
 use bitcoin::{
     Address, Network, NetworkKind, ScriptBuf, TapLeafHash, TxOut,
-    bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource},
+    bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource, Xpub},
     key::XOnlyPublicKey,
     psbt::{Input, Psbt},
 };
 use itertools::Itertools;
-use miniscript::{Descriptor, DescriptorPublicKey};
+use miniscript::{Descriptor, DescriptorPublicKey, descriptor::Wildcard};
 use rand_core::{CryptoRng, RngCore};
 use regex::Regex;
 use secrecy::{CloneableSecret, ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
@@ -962,6 +962,24 @@ pub fn ensure_origin_matches(
     Ok(())
 }
 
+/// The accounts behind the keys of one branch of a multisig: each key without the path of its branch.
+/// Refuses two keys of one account, and raw keys, whose account can't be known.
+fn cosigner_accounts(
+    keys: &HashSet<DescriptorPublicKey>,
+) -> anyhow::Result<HashSet<(&Option<KeySource>, Xpub, Wildcard)>> {
+    let mut accounts = HashSet::with_capacity(keys.len());
+    for key in keys {
+        let DescriptorPublicKey::XPub(xpub) = key else {
+            bail!("The key {key} isn't an extended public key that ends with /0/* or /1/*");
+        };
+        ensure!(
+            accounts.insert((&xpub.origin, xpub.xkey, xpub.wildcard)),
+            "The account of the key {key} has more than one key in the same descriptor"
+        );
+    }
+    Ok(accounts)
+}
+
 pub struct MultiSigWalletDescriptionV0 {
     pub inputs: MultisigInputs,
     pub receiving_descriptor: OutputDescriptor,
@@ -1160,7 +1178,7 @@ impl MultiSigWalletDescriptionV0 {
         );
         let receiving = ms_ddpk_to_dpks(receiving, configuration, script_type)?;
         let change = ms_ddpk_to_dpks(change, configuration, script_type)?;
-        // SegWit files that break these two rules can exist, and must still open
+        // SegWit files that break the rules of this block can exist, and must still open
         if *script_type == ScriptType::Taproot {
             for key in receiving.iter().chain(&change) {
                 ensure!(
@@ -1174,6 +1192,11 @@ impl MultiSigWalletDescriptionV0 {
                     "The key {key} is the same for receiving and change addresses. It should end with /<0;1>/*"
                 );
             }
+            // Without all the signers loaded, nothing else tells whose keys the change goes to
+            ensure!(
+                cosigner_accounts(&receiving)? == cosigner_accounts(&change)?,
+                "The receiving and change descriptors don't have the same signers"
+            );
         }
         for signer in signers {
             signer.ensure_script_type(*script_type)?;
@@ -2529,40 +2552,47 @@ mod tests {
                 "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
             ];
             let parity = |key: &str| [format!("02{key}"), format!("03{key}")];
+            let underivable = Some("Can't derive the addresses");
             let taproot = script_type == ScriptType::Taproot;
-            for (name, receiving, change, accepted) in [
+            let for_taproot = |says| if taproot { Some(says) } else { underivable };
+            for (name, receiving, change, says) in [
                 (
                     "different keys",
                     [a.clone(), b.clone()],
                     [a_change.clone(), b_change.clone()],
-                    true,
+                    None,
                 ),
                 (
                     "another origin",
                     [a.clone(), renamed(&a)],
                     [a_change.clone(), renamed(&a_change)],
-                    false,
+                    underivable,
                 ),
                 (
                     "no origin",
                     [a.clone(), bare(&a)],
                     [a_change.clone(), bare(&a_change)],
-                    false,
+                    underivable,
                 ),
                 (
                     "only the change",
                     [a.clone(), b.clone()],
                     [a_change.clone(), bare(&a_change)],
-                    false,
+                    for_taproot("don't have the same signers"),
                 ),
                 (
                     "hardened children",
                     [a.clone(), hardened(&b)],
-                    [a_change.clone(), b_change.clone()],
-                    false,
+                    [a_change.clone(), hardened(&b_change)],
+                    underivable,
                 ),
                 // SegWit scripts have the parity, so they are different keys there
-                ("both parities", parity(g), parity(g2), !taproot),
+                (
+                    "both parities",
+                    parity(g),
+                    parity(g2),
+                    taproot.then_some("isn't an extended public key"),
+                ),
             ] {
                 let keys = |keys: [String; 2]| {
                     let keys = keys.iter().map(|key| DescriptorPublicKey::from_str(key));
@@ -2583,16 +2613,69 @@ mod tests {
                         &secp,
                     );
                     let label = format!("{name}, {version:?} for {network}");
-                    match file {
-                        Ok(_) => assert!(accepted, "{label} accepted"),
-                        Err(error) => {
-                            let error = format!("{error:#}");
-                            assert!(!accepted, "{label} refused: {error}");
-                            assert!(error.starts_with("Can't derive the addresses"), "{error}");
-                        }
+                    let error = file.err().map(|error| format!("{error:#}"));
+                    match (&error, says) {
+                        (None, None) => {}
+                        (Some(error), Some(says)) if error.contains(says) => {}
+                        _ => panic!("{label}: expected {says:?}, got {error:?}"),
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The change of a multisig opened with some of its signers must go to all of them.
+    #[test]
+    fn taproot_multisig_branches_have_the_same_signers() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let [a, b, c, d] = [0, 1, 2, 3].map(|seed| {
+            let signer = signer(seed, Network::Bitcoin, ScriptType::Taproot, &secp);
+            signer.expect("a valid signer")
+        });
+        let error = |receiving: [String; 3], change: [String; 3]| {
+            let [receiving, change] = [receiving, change].map(|keys| {
+                let keys = keys.map(|key| DescriptorPublicKey::from_str(&key).unwrap());
+                OutputDescriptor::taproot_multisig(2, keys.to_vec()).unwrap()
+            });
+            MultiSigWalletDescriptionV0::generate_from_ddpks(
+                vec![a.clone()],
+                receiving,
+                change,
+                MultisigType::new(2, 3).unwrap(),
+                Network::Bitcoin,
+                ScriptType::Taproot,
+            )
+            .map_or_else(|e| e.to_string(), |_| "accepted".into())
+        };
+        let [ours, other] = [[&a, &b, &c], [&a, &b, &d]];
+        let receiving = |signers: [&SingleSigWalletDescriptionV0; 3]| {
+            signers.map(|s| s.receiving_multisig_public_descriptor().to_string())
+        };
+        let change = |signers: [&SingleSigWalletDescriptionV0; 3]| {
+            signers.map(|s| s.change_multisig_public_descriptor().to_string())
+        };
+        // Another branch of the second signer in the place of the third
+        let twice = |[a, b, _]: [String; 3]| {
+            let (key, _) = b.rsplit_once("/*").unwrap();
+            [a, format!("{key}/7/*"), b]
+        };
+        let renamed = |[a, b, c]: [String; 3]| [a, b, format!("[00000001{}", &c[9..])];
+        let different = "don't have the same signers";
+        for (receiving, change, says) in [
+            (receiving(ours), change(ours), "accepted"),
+            (receiving(ours), change(other), different),
+            (receiving(other), change(ours), different),
+            // The same key, but with the origin of another signer
+            (receiving(ours), renamed(change(ours)), different),
+            (
+                twice(receiving(ours)),
+                twice(change(ours)),
+                "more than one key",
+            ),
+        ] {
+            let error = error(receiving, change);
+            assert!(error.contains(says), "{says}: {error}");
         }
         Ok(())
     }
@@ -2613,11 +2696,18 @@ mod tests {
             // The signer in only one of the descriptors
             let ours_without_a = [receiving(&c), receiving(&b)];
             let other_without_a = [change(&c), change(&b)];
-            for (receiving, change, missing) in [
+            // Taproot refuses descriptors with different signers before it looks at the loaded ones
+            let other_signers = |says| match script_type {
+                ScriptType::SegwitNative => Some(says),
+                ScriptType::Taproot => Some("don't have the same signers"),
+            };
+            let [no_receiving, no_change] =
+                ["not found on the receiving", "not found on the change"];
+            for (receiving, change, says) in [
                 (&ours, &other, None),
-                (&other, &ours, Some("receiving")),
-                (&ours, &other_without_a, Some("change")),
-                (&ours_without_a, &other, Some("receiving")),
+                (&other, &ours, Some(no_receiving)),
+                (&ours, &other_without_a, other_signers(no_change)),
+                (&ours_without_a, &other, other_signers(no_receiving)),
             ] {
                 let inputs = MultisigInputs {
                     receiving_descriptors: receiving.iter().cloned().collect(),
@@ -2631,8 +2721,7 @@ mod tests {
                     script_type,
                 );
                 let error = wallet.err().map(|e| e.to_string());
-                let says = missing.map(|branch| format!("not found on the {branch} list"));
-                match (&error, &says) {
+                match (&error, says) {
                     (None, None) => {}
                     (Some(error), Some(says)) if error.contains(says) => {}
                     _ => panic!("{script_type}: expected {says:?}, got {error:?}"),
