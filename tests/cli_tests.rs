@@ -1179,6 +1179,38 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     Ok(())
 }
 
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_multisig_keys_are_checked_before_the_password() -> anyhow::Result<()> {
+    const KEY: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
+    let temp = tempfile::tempdir()?;
+    for name in ["1", "2"] {
+        let key = format!("[0000000{name}/48'/0'/0'/3']{KEY}/<0;1>/*");
+        create_file(key.as_bytes(), &temp.path().join(name))?;
+    }
+    let mut s = run_cli_in(
+        Some(temp.path()),
+        &[
+            "--disable-internet-check",
+            "--use-simple-theme",
+            "multisig-generate",
+            "--script-type",
+            "taproot",
+            "--keyfile",
+            "1",
+            "2-of-2",
+            "1",
+            "2",
+        ],
+    )?;
+    // A password prompt would wait forever
+    s.set_expect_timeout(Some(Duration::from_secs(60)));
+    s.expect("Can't derive the addresses of this multisig")?;
+    s.expect(Eof)?;
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    Ok(())
+}
+
 /// A version 0 PSBT with one input and one output as version 2.
 #[cfg(feature = "cli_tests")]
 fn v2_of(psbt: &Psbt) -> anyhow::Result<Vec<u8>> {

@@ -462,6 +462,11 @@ mod tests {
             bytes[position] = value;
             assert!(decode(&bytes).is_err(), "{value} at {position}");
         }
+        // The second key replaced by a copy of the first
+        let mut repeated = bytes.clone();
+        repeated.copy_within(count + 1..count + 1 + key_len, count + 1 + key_len);
+        let error = decode(&repeated).expect_err("the same key twice");
+        assert!(error.to_string().contains("repeated pubkeys"), "{error}");
         // The codec has no form for other scripts, so it must not write them
         for text in [
             format!("tr({a})"),

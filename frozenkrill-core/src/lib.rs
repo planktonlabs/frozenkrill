@@ -327,6 +327,7 @@ pub fn generate_encrypted_encoded_multisig_wallet(
         script_type,
     )
     .context("failure generating wallet")?;
+    wallet_description.ensure_derivable(secp)?;
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {
             debug!("Creating standard wallet");

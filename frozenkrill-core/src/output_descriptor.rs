@@ -34,7 +34,7 @@ fn nums_internal_key() -> anyhow::Result<DescriptorPublicKey> {
 /// `multi_a` stands for `sortedmulti_a` in the inner descriptor. They differ in the text and in
 /// the order of the derived keys, so the inner descriptor must never be shown or derived by
 /// itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SortedTr(Tr<DescriptorPublicKey>);
 
 /// An output descriptor of a wallet.
@@ -56,6 +56,8 @@ impl SortedTr {
         keys: Vec<DescriptorPublicKey>,
     ) -> anyhow::Result<Self> {
         let leaf = Miniscript::from_ast(Terminal::MultiA(Threshold::new(required, keys)?))?;
+        // The parser does this too. It refuses repeated keys, among others
+        leaf.sanity_check()?;
         Ok(Self(Tr::new(internal_key, Some(TapTree::leaf(leaf)))?))
     }
 
@@ -103,6 +105,13 @@ impl fmt::Display for SortedTr {
         let mut f = checksum::Formatter::new(f);
         f.write_str(&text)?;
         f.write_checksum_if_not_alt()
+    }
+}
+
+/// The descriptor's text, because the inner descriptor would show `multi_a`.
+impl fmt::Debug for SortedTr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -338,6 +347,14 @@ mod tests {
             let error = format!("{:#}", check(&bad).expect_err(&bad));
             assert!(error.contains(says), "{bad}: {error}");
         }
+        // Errors show the descriptor by its real name
+        let descriptor = OutputDescriptor::from_str(&format!("tr({h},{good})"))?;
+        let segwit = crate::wallet_description::ScriptType::SegwitNative;
+        let error = crate::ms_ddpk_to_dpks(&descriptor, &configuration, &segwit).unwrap_err();
+        for text in [error.to_string(), format!("{descriptor:?}")] {
+            assert!(text.contains(&descriptor.to_string()), "{text}");
+            assert!(!text.replace(SORTED, "").contains(UNSORTED), "{text}");
+        }
         // The same key with both parities, which are the same 32 bytes
         let x = &GENERATOR_X
             .iter()
@@ -361,7 +378,8 @@ mod tests {
             format!("tr({h},sortedmulti_a(4,{a},{b},{c}))"),
             format!("tr({h},sortedmulti_a(0,{a}))"),
         ] {
-            assert!(OutputDescriptor::from_str(&bad).is_err(), "{bad}");
+            let error = format!("{:#}", OutputDescriptor::from_str(&bad).expect_err(&bad));
+            assert!(!error.replace(SORTED, "").contains(UNSORTED), "{error}");
         }
         Ok(())
     }

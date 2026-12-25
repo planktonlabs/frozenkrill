@@ -1048,6 +1048,16 @@ impl MultiSigWalletDescriptionV0 {
             .expect("code to be correct"))
     }
 
+    /// Checks that the first address of each branch can be derived. Keys that differ as text can still
+    /// be the same public key or have no public children, and a compact file with them could be
+    /// written but not opened.
+    pub fn ensure_derivable(&self, secp: &Secp256k1<All>) -> anyhow::Result<()> {
+        self.derive_receiving_addresses(0, 1, secp)
+            .and_then(|_| self.derive_change_addresses(0, 1, secp))
+            .context("Can't derive the addresses of this multisig")?;
+        Ok(())
+    }
+
     /// Whether an input with key origins spends an address that this wallet derives itself, on either
     /// branch.
     ///
@@ -2411,6 +2421,108 @@ mod tests {
             ),
         ] {
             assert!(error.contains(says), "{says}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_file_is_written_for_keys_without_addresses() -> anyhow::Result<()> {
+        use EncryptedWalletVersion::*;
+        let secp = get_secp(&mut rand::rng());
+        for (network, script_type, compact) in [
+            (
+                Network::Bitcoin,
+                ScriptType::Taproot,
+                V0CompactMainnetTaproot,
+            ),
+            (
+                Network::Testnet,
+                ScriptType::Taproot,
+                V0CompactTestnetTaproot,
+            ),
+            (Network::Bitcoin, ScriptType::SegwitNative, V0CompactMainnet),
+        ] {
+            let of = |seed| -> anyhow::Result<[String; 2]> {
+                let signer = signer(seed, network, script_type, &secp)?;
+                Ok([
+                    signer.receiving_multisig_public_descriptor().to_string(),
+                    signer.change_multisig_public_descriptor().to_string(),
+                ])
+            };
+            let ([a, a_change], [b, b_change]) = (of(0)?, of(1)?);
+            let renamed = |key: &str| format!("[00000001{}", &key[9..]);
+            let bare = |key: &str| key.split_once(']').unwrap().1.to_string();
+            let hardened = |key: &str| format!("{key}h");
+            // The same x-only public keys, of G and 2G
+            let [g, g2] = [
+                "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            ];
+            let parity = |key: &str| [format!("02{key}"), format!("03{key}")];
+            let taproot = script_type == ScriptType::Taproot;
+            for (name, receiving, change, accepted) in [
+                (
+                    "different keys",
+                    [a.clone(), b.clone()],
+                    [a_change.clone(), b_change.clone()],
+                    true,
+                ),
+                (
+                    "another origin",
+                    [a.clone(), renamed(&a)],
+                    [a_change.clone(), renamed(&a_change)],
+                    false,
+                ),
+                (
+                    "no origin",
+                    [a.clone(), bare(&a)],
+                    [a_change.clone(), bare(&a_change)],
+                    false,
+                ),
+                (
+                    "only the change",
+                    [a.clone(), b.clone()],
+                    [a_change.clone(), bare(&a_change)],
+                    false,
+                ),
+                (
+                    "hardened children",
+                    [a.clone(), hardened(&b)],
+                    [a_change.clone(), b_change.clone()],
+                    false,
+                ),
+                // SegWit scripts have the parity, so they are different keys there
+                ("both parities", parity(g), parity(g2), !taproot),
+            ] {
+                let keys = |keys: [String; 2]| {
+                    let keys = keys.iter().map(|key| DescriptorPublicKey::from_str(key));
+                    keys.collect::<Result<HashSet<_>, _>>()
+                };
+                let inputs = MultisigInputs {
+                    receiving_descriptors: keys(receiving)?,
+                    change_descriptors: keys(change)?,
+                    signers: vec![],
+                };
+                for version in [V0Standard, compact] {
+                    let file = encrypt_multisig(
+                        inputs.clone(),
+                        MultisigType::new(2, 2)?,
+                        network,
+                        script_type,
+                        version,
+                        &secp,
+                    );
+                    let label = format!("{name}, {version:?} for {network}");
+                    match file {
+                        Ok(_) => assert!(accepted, "{label} accepted"),
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            assert!(!accepted, "{label} refused: {error}");
+                            assert!(error.starts_with("Can't derive the addresses"), "{error}");
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
