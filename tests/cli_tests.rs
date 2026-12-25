@@ -11,8 +11,11 @@ use std::{
 use frozenkrill_core::{
     anyhow,
     bitcoin::{
-        Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut, absolute::LockTime, bip32::Xpub,
-        secp256k1::Secp256k1, transaction,
+        Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut,
+        absolute::LockTime,
+        bip32::{ChildNumber, Xpub},
+        secp256k1::Secp256k1,
+        transaction,
     },
     log,
     miniscript::{Descriptor, DescriptorPublicKey, psbt::PsbtExt},
@@ -1098,9 +1101,10 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     const SIGNER_PASSWORD: &str = "Public-Frozenkrill-Example-42!";
     let temp = tempfile::tempdir()?;
     for (n, key) in KEYS.iter().enumerate() {
-        // Their depth has to fit the origin. It doesn't change the addresses
+        // Their depth and child number have to fit the origin. They don't change the addresses
         let mut key = Xpub::from_str(key)?;
         key.depth = 4;
+        key.child_number = ChildNumber::from_hardened_idx(3)?;
         let key = format!("[0000000{n}/48'/0'/0'/3']{key}/<0;1>/*");
         create_file(key.as_bytes(), &temp.path().join(format!("{n}.txt")))?;
     }
@@ -1185,7 +1189,7 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
 #[test]
 #[cfg(feature = "cli_tests")]
 fn test_multisig_keys_are_checked_before_the_password() -> anyhow::Result<()> {
-    const KEY: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
+    const KEY: &str = "xpub6DkFAXWQ2dHxr7LX1ByDVebj6u3C5KSKTVXWkiVKb3tdYfh9t7FhXzvUVSxNSikoVTRb2bGjvYoW8PqYBReMeswi3megtqDwRCeVs3vxMeH";
     let temp = tempfile::tempdir()?;
     for name in ["1", "2"] {
         let key = format!("[0000000{name}/48'/0'/0'/3']{KEY}/<0;1>/*");

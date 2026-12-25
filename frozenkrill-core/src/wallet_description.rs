@@ -919,27 +919,36 @@ impl SingleSigCompactWalletDescriptionV0 {
 /// Checks the origin that a key claims against what the key itself says. A signer looks for its
 /// private key at the path of the origin, so with a wrong one it couldn't sign.
 ///
-/// An extended key has as many steps below the master key as its origin, and the coin type of a BIP
-/// 48 path is 0' on mainnet and 1' on the other networks. A key without an origin claims nothing.
+/// An extended key has as many steps below the master key as its origin and its own child number is
+/// the last of them. The coin type of a BIP 48 path is 0' on mainnet and 1' on the other networks. A
+/// key without an origin claims nothing.
 pub fn ensure_origin_matches(
     key: &DescriptorPublicKey,
     network: NetworkKind,
 ) -> anyhow::Result<()> {
     use ChildNumber::Hardened;
-    let (origin, depth) = match key {
+    let (origin, xkey) = match key {
         DescriptorPublicKey::Single(key) => (&key.origin, None),
-        DescriptorPublicKey::XPub(key) => (&key.origin, Some(key.xkey.depth)),
-        DescriptorPublicKey::MultiXPub(key) => (&key.origin, Some(key.xkey.depth)),
+        DescriptorPublicKey::XPub(key) => (&key.origin, Some(key.xkey)),
+        DescriptorPublicKey::MultiXPub(key) => (&key.origin, Some(key.xkey)),
     };
     let Some((_, path)) = origin else {
         return Ok(());
     };
-    if let Some(depth) = depth {
+    if let Some(xkey) = xkey {
         ensure!(
-            usize::from(depth) == path.len(),
-            "The origin of the key {key} has {} steps, but the key is at depth {depth}",
-            path.len()
+            usize::from(xkey.depth) == path.len(),
+            "The origin of the key {key} has {} steps, but the key is at depth {}",
+            path.len(),
+            xkey.depth
         );
+        if let Some(last) = path.as_ref().last() {
+            ensure!(
+                xkey.child_number == *last,
+                "The origin of the key {key} ends with {last}, but the key is the child {}",
+                xkey.child_number
+            );
+        }
     }
     if let [Hardened { index: 48 }, coin_type, ..] = path.as_ref() {
         let expected = Hardened {
@@ -2449,6 +2458,10 @@ mod tests {
         };
         let testnet_path = edited("/48'/0'/0'/3']", "/48'/1'/0'/3']")?;
         let short_path = edited("/48'/0'/0'/3']", "/48'/0'/0']")?;
+        // The SegWit account of the same signer, with the path of the Taproot one
+        let segwit = signer(0, Bitcoin, SegwitNative, &secp)?;
+        let segwit = segwit.receiving_multisig_public_descriptor().to_string();
+        let relabeled = edited(&owner.to_string(), &segwit.replace("/2']", "/3']"))?;
         for (error, says) in [
             (error(ours, &signers, Bitcoin, Taproot), "accepted"),
             (error(ours, &stranger, Bitcoin, Taproot), "Wrong signer"),
@@ -2461,6 +2474,10 @@ mod tests {
             (
                 error([&short_path, change], &[], Bitcoin, Taproot),
                 "has 3 steps, but the key is at depth 4",
+            ),
+            (
+                error([&relabeled, change], &[], Bitcoin, Taproot),
+                "ends with 3', but the key is the child 2'",
             ),
             // As with keys that have no branch
             (error([receiving; 2], &[], Bitcoin, Taproot), "is the same"),

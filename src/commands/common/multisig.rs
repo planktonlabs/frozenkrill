@@ -178,7 +178,7 @@ pub(crate) fn multisig_core_open(
 /// the coins of this multisig at another path. A key without an origin can't be checked.
 ///
 /// SegWit refuses the paths of Taproot: a BIP 86 account, or script type 3' after BIP 48. Taproot
-/// accepts only the latter, with the coin type and depth of the key.
+/// accepts only the latter, with the coin type, depth and child number of the key.
 fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> anyhow::Result<()> {
     use ChildNumber::Hardened;
     let fits = match script_type {
@@ -494,26 +494,28 @@ mod tests {
 
     use super::*;
 
+    // The keys at 48'/0'/0'/3' and 48'/1'/0'/3' of the seed phrase "abandon ... about"
+    const XPUB: &str = "xpub6DkFAXWQ2dHxr7LX1ByDVebj6u3C5KSKTVXWkiVKb3tdYfh9t7FhXzvUVSxNSikoVTRb2bGjvYoW8PqYBReMeswi3megtqDwRCeVs3vxMeH";
+    const TPUB: &str = "tpubDFH9dgzveyD94P86sEzUzWtd2wxFkUoK78rSBqSWyXNuFq46dy4HbPTEZEP4fbSY4L5Vb2LFnm23JeGQppq5SPcPDNuHZU3JQwMSFXLdudh";
+
     #[test]
     fn pasted_keys_need_an_origin_of_the_script_type() -> anyhow::Result<()> {
-        const XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
-        const TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
         let secp = get_secp(&mut rand::rng());
         let (term, theme) = get_term_theme(true);
         let tempdir = tempfile::tempdir()?;
         for (index, (origin, key, segwit, taproot)) in [
-            ("[7f4d5c70/48'/0'/0'/3']", XPUB, false, true),
-            ("[7f4d5c70/48'/1'/0'/3']", TPUB, false, true),
-            ("[7f4d5c70/48'/1'/5'/3']", TPUB, false, true),
-            ("[7f4d5c70/86'/0'/0']", XPUB, false, false),
-            ("[7f4d5c70/48'/0'/0'/1']", XPUB, true, false),
-            ("[7f4d5c70/48'/0'/0'/2']", XPUB, true, false),
-            ("[7f4d5c70/48'/0'/3'/2']", XPUB, true, false),
-            ("[7f4d5c70/84'/0'/0']", XPUB, true, false),
-            ("[7f4d5c70/45'/0'/0'/3']", XPUB, true, false),
-            ("[7f4d5c70/48'/0'/0'/3'/0']", XPUB, false, false),
-            ("[7f4d5c70/48'/0'/0'/3]", XPUB, true, false),
-            ("[7f4d5c70]", XPUB, true, false),
+            ("[73c5da0a/48'/0'/0'/3']", XPUB, false, true),
+            ("[73c5da0a/48'/1'/0'/3']", TPUB, false, true),
+            ("[73c5da0a/48'/1'/5'/3']", TPUB, false, true),
+            ("[73c5da0a/86'/0'/0']", XPUB, false, false),
+            ("[73c5da0a/48'/0'/0'/1']", XPUB, true, false),
+            ("[73c5da0a/48'/0'/0'/2']", XPUB, true, false),
+            ("[73c5da0a/48'/0'/3'/2']", XPUB, true, false),
+            ("[73c5da0a/84'/0'/0']", XPUB, true, false),
+            ("[73c5da0a/45'/0'/0'/3']", XPUB, true, false),
+            ("[73c5da0a/48'/0'/0'/3'/0']", XPUB, false, false),
+            ("[73c5da0a/48'/0'/0'/3]", XPUB, true, false),
+            ("[73c5da0a]", XPUB, true, false),
             ("", XPUB, true, true),
         ]
         .into_iter()
@@ -542,14 +544,16 @@ mod tests {
     }
 
     #[test]
-    fn taproot_key_origins_match_the_network_and_depth() -> anyhow::Result<()> {
-        const XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
-        const TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
+    fn taproot_key_origins_match_the_key() -> anyhow::Result<()> {
+        // Keys at 48'/0'/0'/2' and 48'/1'/0'/2'
+        const SEGWIT_XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
+        const SEGWIT_TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
         const MASTER: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
         let secp = get_secp(&mut rand::rng());
         let (term, theme) = get_term_theme(true);
         let tempdir = tempfile::tempdir()?;
         let coin_type = "but its network uses";
+        let child = "ends with 3', but the key is the child 2'";
         for (index, (coin, key, says)) in [
             (0, XPUB, None),
             (1, TPUB, None),
@@ -557,12 +561,14 @@ mod tests {
             (0, TPUB, Some(coin_type)),
             (2, XPUB, Some(coin_type)),
             (0, MASTER, Some("but the key is at depth 0")),
+            (0, SEGWIT_XPUB, Some(child)),
+            (1, SEGWIT_TPUB, Some(child)),
         ]
         .into_iter()
         .enumerate()
         {
             let file = tempdir.path().join(index.to_string());
-            let origin = |script| format!("[7f4d5c70/48'/{coin}'/0'/{script}']");
+            let origin = |script| format!("[73c5da0a/48'/{coin}'/0'/{script}']");
             create_file(format!("{}{key}/<0;1>/*", origin(3)).as_bytes(), &file)?;
             let taproot = Some(ScriptType::Taproot);
             let error = parse_multisig_input(theme.as_ref(), &term, &secp, taproot, &file)
