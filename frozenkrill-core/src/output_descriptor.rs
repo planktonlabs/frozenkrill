@@ -152,7 +152,11 @@ impl MusigTr {
                 _ => bail!("Expected an extended public key without a path in musig(), got {key}"),
             }
         }
-        let distinct: HashSet<_> = participants.iter().collect();
+        // Whoever has the private key of a point also has that of its negation
+        let distinct: HashSet<_> = participants
+            .iter()
+            .map(|key| key.x_only_public_key().0)
+            .collect();
         ensure!(
             distinct.len() == participants.len(),
             "The same public key appears twice in musig()"
@@ -756,6 +760,8 @@ mod tests {
         let mut engine = checksum::Engine::new();
         engine.input(&good)?;
         let raw = BIP390_RAW;
+        let mut negated = bitcoin::bip32::Xpub::from_str(a)?;
+        negated.public_key = negated.public_key.negate(&Secp256k1::new());
         for bad in [
             // The checksum of the text with its checksum
             format!("{good}#{}", engine.checksum()),
@@ -789,6 +795,7 @@ mod tests {
             // Malformed or ambiguous
             format!("tr(musig({a},{a})/0/*)"),
             format!("tr(musig({a},[00000001/0]{a})/0/*)"),
+            format!("tr(musig({a},{negated})/0/*)"),
             format!("tr(musig(musig({a},{b}),{b})/0/*)"),
             format!("tr(musig({a},{b})/00/*)"),
             format!("tr(musig({a},{b})/+0/*)"),

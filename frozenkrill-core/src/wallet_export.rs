@@ -141,7 +141,9 @@ impl SinglesigJsonWalletPublicExportV0 {
     }
 
     pub fn script_type(&self) -> anyhow::Result<ScriptType> {
-        ScriptType::from_str(&self.script_type)
+        let script_type = ScriptType::from_str(&self.script_type)?;
+        script_type.ensure_singlesig()?;
+        Ok(script_type)
     }
 
     pub fn deserialize(reader: BufReader<impl Read>) -> anyhow::Result<Self> {
@@ -327,7 +329,7 @@ mod tests {
         )?;
         let receiving = w.derive_receiving_addresses(0, 2, &secp)?;
         let change = w.derive_change_addresses(0, 2, &secp)?;
-        let generated = SinglesigJsonWalletPublicExportV0::generate(&w, receiving, change)?;
+        let mut generated = SinglesigJsonWalletPublicExportV0::generate(&w, receiving, change)?;
         let expected = SinglesigJsonWalletPublicExportV0 {
             wallet: FROZENKRILL_WALLET.to_owned(),
             version: ZERO_SINGLESIG_WALLET_VERSION,
@@ -365,6 +367,9 @@ mod tests {
             multisig_derivation_path: "48'/0'/0'/2'".into(),
         };
         assert_eq!(generated, expected);
+        // No signer has the script type of a MuSig2 multisig
+        generated.script_type = ScriptType::TaprootMusig2.to_string();
+        assert!(generated.script_type().is_err());
         Ok(())
     }
 }
