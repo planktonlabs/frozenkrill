@@ -1041,7 +1041,7 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
     let wallets = [musig2_of(2, &[0], &secp)?, musig2_of(2, &[1], &secp)?];
     let unsigned = musig2_spend(2, &secp)?.serialize();
     type Change = fn(&mut Psbt, &Psbt);
-    let changes: [(&str, Change); 14] = [
+    let changes: [(&str, Change); 16] = [
         ("The transaction isn't", |p, _| {
             p.unsigned_tx.output[0].value -= Amount::from_sat(1)
         }),
@@ -1084,8 +1084,14 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
             let of_the_output = p.inputs[0].witness_utxo.as_ref().unwrap();
             let output = &of_the_output.script_pubkey.as_bytes()[2..];
             let key = [&[2], output].concat();
+            let fields = &mut p.inputs[0].unknown;
+            let participants = fields.iter().find(|(key, _)| key.type_value == 0x1a);
+            let participants = participants.unwrap().1.clone();
             let type_value = 0x1a;
-            p.inputs[0].unknown.insert(Key { type_value, key }, vec![]);
+            fields.insert(Key { type_value, key }, participants);
+        }),
+        ("has no participants", |p, _| {
+            change_participants(p, Vec::clear)
         }),
         ("another Taproot internal key", |p, _| {
             p.inputs[0].tap_internal_key = p.inputs[1].tap_internal_key
@@ -1093,6 +1099,9 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
         ("Taproot internal key or scripts", |p, _| {
             use bitcoin::{TapNodeHash, hashes::Hash};
             p.inputs[1].tap_merkle_root = Some(TapNodeHash::from_byte_array([1; 32]))
+        }),
+        ("Taproot internal key or scripts", |p, _| {
+            add_script(&mut p.inputs[1])
         }),
     ];
     for (says, change) in changes {
@@ -1118,11 +1127,29 @@ fn musig2_second_round_refuses_another_request() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The script of a single leaf, which commits to nothing here
+fn add_script(input: &mut Input) {
+    use bitcoin::{
+        secp256k1::Parity,
+        taproot::{ControlBlock, LeafVersion, TaprootMerkleBranch},
+    };
+    let control_block = ControlBlock {
+        leaf_version: LeafVersion::TapScript,
+        output_key_parity: Parity::Even,
+        internal_key: input.tap_internal_key.unwrap(),
+        merkle_branch: TaprootMerkleBranch::default(),
+    };
+    let script = (ScriptBuf::new(), LeafVersion::TapScript);
+    input.tap_scripts.insert(control_block, script);
+}
+
 fn change_participants(psbt: &mut Psbt, change: impl Fn(&mut Vec<u8>)) {
     let mut fields = psbt.inputs[0].unknown.iter_mut();
     let (_, participants) = fields.find(|(key, _)| key.type_value == 0x1a).unwrap();
     change(participants);
 }
+
+const FOR_A_SCRIPT: &str = "Input 1 has a MuSig2 nonce or signature for a script";
 
 /// Nothing is signed until all that the other signers provide is there and valid, and the same
 /// first round can still be completed.
@@ -1153,7 +1180,15 @@ fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
     let nonce = fields.remove(&its_nonce).unwrap();
     let mut with_leaf = its_nonce.clone();
     with_leaf.key.extend([7; 32]);
-    fields.insert(with_leaf, nonce);
+    fields.insert(with_leaf.clone(), nonce.clone());
+    // The same next to the nonce that it should have, and a signature like that
+    let mut also_for_a_script = nonces.clone();
+    let fields = &mut also_for_a_script.inputs[1].unknown;
+    fields.insert(with_leaf.clone(), nonce);
+    let mut signature_for_a_script = signatures.as_psbt().clone();
+    with_leaf.type_value = 0x1c;
+    let fields = &mut signature_for_a_script.inputs[1].unknown;
+    fields.insert(with_leaf, vec![1; 32]);
     short.inputs[1].unknown.insert(its_nonce, vec![2; 65]);
     let mut bad_signature = signatures.as_psbt().clone();
     let field = musig2_fields(&bad_signature, 1, 0x1c).remove(0);
@@ -1165,7 +1200,9 @@ fn musig2_second_round_waits_for_the_other_signers() -> anyhow::Result<()> {
         (alone, "Input 0 lacks the public nonce"),
         (no_point, "Input 1 has an invalid public nonce"),
         (short, "Input 1 has an invalid MuSig2 field"),
-        (for_a_script, "Input 1 lacks the public nonce"),
+        (also_for_a_script, FOR_A_SCRIPT),
+        (signature_for_a_script, FOR_A_SCRIPT),
+        (for_a_script, FOR_A_SCRIPT),
         (bad_signature, "Input 1 has an invalid partial signature"),
         (no_scalar, "Input 1 has an invalid partial signature"),
     ] {
@@ -1204,6 +1241,43 @@ fn musig2_first_round_refuses_what_it_cannot_sign() -> anyhow::Result<()> {
     let mut single = psbt.clone();
     single.inputs[0].sighash_type = Some(bitcoin::TapSighashType::Single.into());
     refused(&single, &wallet, "SIGHASH")?;
+
+    // Fields for a script. Those of other keys, which `musig2_spend` adds, are accepted
+    let mut started = SigningPsbt::from_bytes(&psbt.serialize())?;
+    drop(started.start_musig2(&wallet, &secp)?);
+    let nonce = musig2_fields(started.as_psbt(), 1, 0x1b).remove(0);
+    for (type_value, size) in [(0x1b, 66), (0x1c, 32)] {
+        let mut field = nonce.clone();
+        field.type_value = type_value;
+        field.key.extend([7; 32]);
+        let mut for_a_script = psbt.clone();
+        let fields = &mut for_a_script.inputs[1].unknown;
+        fields.insert(field, vec![2; size]);
+        refused(&for_a_script, &wallet, FOR_A_SCRIPT)?;
+    }
+    let mut with_script = psbt.clone();
+    add_script(&mut with_script.inputs[1]);
+    refused(&with_script, &wallet, "internal key or scripts")?;
+
+    // No participants, even for the keys of somebody else
+    let mut empty = [psbt.clone(), psbt.clone()];
+    let somebody = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[1; 32])?);
+    empty[0].inputs[0]
+        .unknown
+        .insert(field(0x1a, &[somebody]), vec![]);
+    empty[1].outputs[0]
+        .unknown
+        .insert(field(0x08, &[somebody]), vec![]);
+    refused(&empty[0], &wallet, "Input 0 has an invalid MuSig2 field")?;
+    refused(&empty[1], &wallet, "Output 0 has an invalid MuSig2 field")?;
+
+    // Another kind of multisig is refused even if no input is of it
+    for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
+        let request = SigningPsbt::from_bytes(&psbt.serialize())?;
+        let other = multisig_of(script_type, &[0], &secp)?;
+        let error = request.check_musig2(&other, &secp).unwrap_err().to_string();
+        assert!(error.contains("This isn't a MuSig2 multisig"), "{error}");
+    }
 
     // Signatures for nonces that a new first round would replace
     let mut started = SigningPsbt::from_bytes(&psbt.serialize())?;

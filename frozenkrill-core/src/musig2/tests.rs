@@ -429,6 +429,20 @@ fn every_nonce_is_new_and_only_for_participants() {
     assert!(extra.to_string().contains("isn't a participant"), "{extra}");
 }
 
+/// BIP 327 allows the same key twice, and its vectors have such aggregates, but the wallets don't
+#[test]
+fn repeated_participants_have_no_session() {
+    let (_, keys) = signers(2);
+    let [a, b] = [0, 1].map(|i| keys[i].public_key());
+    let key = first_address(&AggregateKey::new(vec![a, b, a]).unwrap());
+    let nonces = keys.iter().map(|k| {
+        let nonce = key.generate_nonce(k, [9; 32]).unwrap();
+        (nonce.signer(), nonce.public())
+    });
+    let error = key.session(nonces.collect(), [9; 32]).err().unwrap();
+    assert!(error.to_string().contains("is repeated"), "{error}");
+}
+
 /// This doesn't compile if a secret nonce could be copied or printed: the
 /// path to `check` is then ambiguous.
 #[test]

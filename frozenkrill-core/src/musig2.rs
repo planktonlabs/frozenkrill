@@ -165,13 +165,14 @@ impl SpendKey {
             self.participants.contains(&public_key),
             "The signer isn't a participant of the aggregate key"
         );
-        // Two sources, so that a repeated state in one of them can't repeat a nonce
-        let session = musig::SessionSecretRand::from_rng(&mut rand::rng());
+        // Two sources, so that a repeated state in one of them can't repeat a nonce. The one that can
+        // fail comes first, so that nothing fails between making and using the session randomness
         let mut extra = Zeroizing::new([0; 32]);
         rand::rngs::OsRng
             .try_fill_bytes(extra.as_mut())
             .context("failure getting randomness from the operating system")?;
         let signer = Signer::new(signer);
+        let session = musig::SessionSecretRand::from_rng(&mut rand::rng());
         let (nonce, public) = musig::new_nonce_pair(
             session,
             Some(&self.cache),
@@ -198,6 +199,11 @@ impl SpendKey {
         nonces: BTreeMap<PublicKey, PublicNonce>,
         message: [u8; 32],
     ) -> anyhow::Result<Session<'_>> {
+        // BIP 327 allows repeated keys, but no wallet has them. The participants are sorted
+        ensure!(
+            self.participants.windows(2).all(|pair| pair[0] != pair[1]),
+            "A participant of the aggregate key is repeated"
+        );
         for participant in &self.participants {
             ensure!(
                 nonces.contains_key(participant),

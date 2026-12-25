@@ -48,6 +48,7 @@ fn participants(
         .iter()
         .filter(move |(key, _)| key.type_value == field)
         .map(|(key, value)| {
+            ensure!(!value.is_empty(), "an aggregate key has no participants");
             let participants = value.chunks(33).map(public_key).collect::<Result<_, _>>()?;
             Ok((public_key(&key.key)?, participants))
         })
@@ -114,8 +115,25 @@ impl OwnedInput {
             input
                 .tap_internal_key
                 .is_none_or(|key| key == self.key.internal_key())
-                && input.tap_merkle_root.is_none(),
+                && input.tap_merkle_root.is_none()
+                && input.tap_scripts.is_empty(),
             "Input {} has another Taproot internal key or scripts, which the wallet doesn't have, refusing to sign",
+            self.index
+        );
+        Ok(())
+    }
+
+    /// Refuses nonces and signatures of our key for a script, which the output doesn't have. Those
+    /// of other keys are left alone.
+    fn check_no_script_fields(&self, input: &Input) -> anyhow::Result<()> {
+        let output_key = self.key.output_key().serialize();
+        ensure!(
+            !input.unknown.keys().any(|field| {
+                matches!(field.type_value, PUBLIC_NONCE | PARTIAL_SIGNATURE)
+                    && field.key.len() == 98
+                    && field.key[33..66] == output_key
+            }),
+            "Input {} has a MuSig2 nonce or signature for a script, which the wallet doesn't have",
             self.index
         );
         Ok(())
@@ -192,6 +210,9 @@ fn owned_inputs(
     wallet: &MultiSigWalletDescriptionV0,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<(Vec<TxOut>, Vec<OwnedInput>)> {
+    // Also if no input is of the wallet
+    descriptor(wallet, 0)?;
+    descriptor(wallet, 1)?;
     validate_for_signing(psbt)?;
     check_fields(psbt)?;
     let prevouts = spent_outputs(psbt).context("a spent output is missing")?;
@@ -216,6 +237,7 @@ fn owned_inputs(
             message,
         };
         input_to_sign.check(input)?;
+        input_to_sign.check_no_script_fields(input)?;
         owned.push(input_to_sign);
     }
     Ok((prevouts, owned))
@@ -463,6 +485,7 @@ fn sessions<'k>(
     check_fields(psbt)?;
     let sessions = inputs.iter().zip(nonces).map(|(input, own)| {
         let fields = &psbt.inputs[input.index];
+        input.check_no_script_fields(fields)?;
         let participants = input.key.participants();
         let public = participants
             .iter()
