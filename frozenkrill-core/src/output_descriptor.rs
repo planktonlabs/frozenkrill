@@ -236,7 +236,7 @@ impl MusigTr {
     ) -> anyhow::Result<SpendKey> {
         let branch = ChildNumber::from_normal_idx(self.branch)?;
         let index = ChildNumber::from_normal_idx(index)?;
-        self.aggregate.spend_key(&[branch, index], secp)
+        self.aggregate.spend_key(&[branch, index], None, secp)
     }
 
     /// The same addresses as a descriptor of a single key, the extended key of the aggregate
@@ -700,7 +700,7 @@ mod tests {
         let key = |participants: &[PublicKey], path: &[u32]| {
             let path: Vec<_> = path.iter().map(|i| ChildNumber::from(*i)).collect();
             let key = AggregateKey::new(participants.to_vec()).unwrap();
-            key.spend_key(&path, &secp).unwrap()
+            key.spend_key(&path, None, &secp).unwrap()
         };
         let rawtr = |key: XOnlyPublicKey| format!("5120{key}");
         let tr = |internal: XOnlyPublicKey, leaf: XOnlyPublicKey| {

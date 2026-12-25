@@ -138,7 +138,7 @@ fn bip373_vectors() -> anyhow::Result<()> {
             let (_, (_, path)) = &psbt.inputs[0].tap_key_origins[&internal];
             let path: &[ChildNumber] = path.as_ref();
             assert_eq!(path.is_empty(), !case.contains("derived"), "{case}");
-            check_signatures(&psbt, key.spend_key(path, &secp)?, &secp)
+            check_signatures(&psbt, key.spend_key(path, None, &secp)?, &secp)
         };
         spends.push(signatures.with_context(|| case.to_owned())?);
     }

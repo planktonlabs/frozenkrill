@@ -1,5 +1,5 @@
 //! MuSig2 (BIP 327) for keys derived from an aggregate key (BIP 328) and spent
-//! by the Taproot key path without scripts (BIP 341).
+//! by the Taproot key path (BIP 341), whether the output also has scripts or not.
 //!
 //! All operations on secrets are libsecp256k1's. This module only decides what
 //! they are applied to, and makes a secret nonce impossible to use twice: two
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, bail, ensure};
 use bitcoin::{
-    NetworkKind, ScriptBuf, TapTweakHash, XOnlyPublicKey,
+    NetworkKind, ScriptBuf, TapNodeHash, TapTweakHash, XOnlyPublicKey,
     bip32::{ChainCode, ChildNumber, Fingerprint, Xpub},
     key::TweakedPublicKey,
     secp256k1::{Keypair, PublicKey, Secp256k1, Verification, schnorr},
@@ -80,10 +80,11 @@ impl AggregateKey {
         }
     }
 
-    /// Derives the key at an unhardened path and commits it to an empty script tree
+    /// Derives the key at an unhardened path and commits it to a script tree, or to having none
     pub fn spend_key<C: Verification>(
         &self,
         path: &[ChildNumber],
+        merkle_root: Option<TapNodeHash>,
         secp: &Secp256k1<C>,
     ) -> anyhow::Result<SpendKey> {
         let mut cache = self.cache;
@@ -98,11 +99,12 @@ impl AggregateKey {
             );
         }
         let internal_key = xpub.public_key.x_only_public_key().0;
-        let tweak = TapTweakHash::from_key_and_tweak(internal_key, None).to_scalar();
+        let tweak = TapTweakHash::from_key_and_tweak(internal_key, merkle_root).to_scalar();
         let output_key = cache.pubkey_xonly_tweak_add(&scalar(tweak.to_be_bytes())?)?;
         Ok(SpendKey {
             participants: self.participants.clone(),
             internal_key,
+            merkle_root,
             output_key: from_upstream(&output_key),
             cache,
         })
@@ -116,6 +118,7 @@ impl AggregateKey {
         SpendKey {
             participants: self.participants.clone(),
             internal_key: self.public_key().x_only_public_key().0,
+            merkle_root: None,
             output_key: self.public_key(),
             cache: self.cache,
         }
@@ -131,6 +134,7 @@ fn scalar(bytes: [u8; 32]) -> anyhow::Result<upstream::Scalar> {
 pub struct SpendKey {
     participants: Vec<PublicKey>,
     internal_key: XOnlyPublicKey,
+    merkle_root: Option<TapNodeHash>,
     output_key: PublicKey,
     cache: musig::KeyAggCache,
 }
@@ -142,6 +146,11 @@ impl SpendKey {
 
     pub fn internal_key(&self) -> XOnlyPublicKey {
         self.internal_key
+    }
+
+    /// The script tree that the output commits to
+    pub fn merkle_root(&self) -> Option<TapNodeHash> {
+        self.merkle_root
     }
 
     /// The key in the output, with the parity that x-only keys lack
