@@ -25,7 +25,9 @@ use frozenkrill_core::{
     },
     custom_logger,
     key_derivation::{self, KeyDerivationDifficulty, default_derive_key},
-    log, mnemonic_utils, rand,
+    log, mnemonic_utils,
+    psbt::musig2::SpendPath,
+    rand,
     rand_core::CryptoRng,
     random_generation_utils::get_secp,
     wallet_description::{EncryptedWalletVersion, KEY_SIZE, MultisigType, SALT_SIZE, ScriptType},
@@ -68,7 +70,7 @@ const REENCODE_USE_TESTNET_HELP: &str =
     "Verify the wallet is on testnet (reencoding always keeps the wallet's network)";
 const SCRIPT_TYPE_HELP: &str =
     "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...)";
-const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...), 'taproot' (bc1p..., spent with a script) or 'taproot-musig2' (bc1p..., spent with a single signature that all the signers make together, so only for 2-of-2, 3-of-3, etc). The signers must be wallets of the same script type, which is 'taproot' for 'taproot-musig2'";
+const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...), 'taproot' (bc1p..., spent with a script) or 'taproot-musig2' (bc1p..., spent with a single signature that all the signers make together or, if fewer are required, also with a script like in 'taproot'). The signers must be wallets of the same script type, which is 'taproot' for 'taproot-musig2'";
 const ADDRESSES_QUANTITY_HELP: &str = "How many addresses to export on public info json";
 const DIFFICULTY_HELP: &str = {
     const EASY: KeyDerivationDifficulty = KeyDerivationDifficulty::Easy;
@@ -379,6 +381,12 @@ struct MultisigSignPsbtArgs {
         help = "Where to save the PSBT with the public nonces, when a MuSig2 multisig is signed in two rounds"
     )]
     round1_psbt_output_file: Option<String>,
+    #[clap(
+        long,
+        value_name = "key|script",
+        help = "How to spend from a MuSig2 multisig like 2-of-3: 'key' (the default) needs all the signers, who make a single signature together, and 'script' only needs the required ones"
+    )]
+    spend_path: Option<SpendPath>,
 }
 
 #[derive(clap::Args)]

@@ -168,11 +168,27 @@ fn ask_multisig_script_type(theme: &dyn Theme, term: &Term) -> anyhow::Result<Sc
         .items([
             "Native SegWit (bech32, recommended)",
             "Taproot with a script (bech32m)",
-            "Taproot with MuSig2 (bech32m, only if all the signers sign, like 2-of-2)",
+            "Taproot with MuSig2 (bech32m, all the signers make one signature together)",
         ])
         .default(0)
         .interact_on(term)?;
     Ok(items[item])
+}
+
+fn explain_musig2(configuration: &MultisigType) {
+    let MultisigType { required, total } = configuration;
+    eprintln!(
+        "To spend, all {total} signers make a single signature together. It's as cheap and private as one signer's."
+    );
+    if required < total {
+        eprintln!(
+            "If some of them aren't available, any {required} can still recover the coins with a script, which costs more."
+        );
+    } else {
+        eprintln!(
+            "There is no other way to spend: if a signer is lost, the coins are lost. A multisig like 2-of-3 also has a script for that."
+        );
+    }
 }
 
 pub(crate) fn ask_create_multisig_inputs(
@@ -248,7 +264,12 @@ pub(super) fn multisig_interactive_generate_single(
     let script_type = loop {
         let script_type = ask_multisig_script_type(theme, term)?;
         match configuration.ensure_fits(script_type) {
-            Ok(()) => break script_type,
+            Ok(()) => {
+                if script_type == ScriptType::TaprootMusig2 {
+                    explain_musig2(&configuration);
+                }
+                break script_type;
+            }
             Err(e) => eprintln!("{e}"),
         }
     };
