@@ -348,7 +348,7 @@ mod tests {
     use std::str::FromStr;
 
     use frozenkrill_core::{
-        miniscript::{Descriptor, DescriptorPublicKey},
+        output_descriptor::OutputDescriptor,
         rand,
         wallet_description::{MultisigType, ScriptType},
     };
@@ -362,11 +362,14 @@ mod tests {
             "[98d0d15a/48'/1'/0'/2']tpubDF83NP8zFt9V85eg5zWKNHu5R17i6kAwEocvLcEGFctCB1VJrqupjvGDwepLTDVNTDZkPjzwTNgvVijmvKhsDreMjGLbAadaUCaDoXDoMeB",
         ];
         let secp = get_secp(&mut rand::rng());
-        let wallet = |required, [a, b]: [&str; 2], change, network| {
+        const NUMS: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+        let wallet = |script_type, required, [a, b]: [&str; 2], change, network| {
             let descriptor = |branch| {
-                Descriptor::<DescriptorPublicKey>::from_str(&format!(
-                    "wsh(sortedmulti({required},{a}/{branch}/*,{b}/{branch}/*))"
-                ))
+                let keys = format!("({required},{a}/{branch}/*,{b}/{branch}/*)");
+                OutputDescriptor::from_str(&match script_type {
+                    ScriptType::SegwitNative => format!("wsh(sortedmulti{keys})"),
+                    ScriptType::Taproot => format!("tr({NUMS},sortedmulti_a{keys})"),
+                })
             };
             MultiSigWalletDescriptionV0::generate_from_ddpks(
                 vec![],
@@ -374,16 +377,22 @@ mod tests {
                 descriptor(change)?,
                 MultisigType::new(required, 2)?,
                 network,
-                ScriptType::SegwitNative,
+                script_type,
             )
         };
         let [a, b] = KEYS;
-        let original = wallet(1, [a, b], 1, Network::Testnet)?;
-        let same = |other| ensure_same_multisig(&original, &other, &secp).is_ok();
-        assert!(same(wallet(1, [b, a], 1, Network::Testnet)?));
-        assert!(!same(wallet(2, [a, b], 1, Network::Testnet)?));
-        assert!(!same(wallet(1, [a, b], 2, Network::Testnet)?));
-        assert!(!same(wallet(1, [a, b], 1, Network::Signet)?));
+        for (this, other) in [
+            (ScriptType::SegwitNative, ScriptType::Taproot),
+            (ScriptType::Taproot, ScriptType::SegwitNative),
+        ] {
+            let original = wallet(this, 1, [a, b], 1, Network::Testnet)?;
+            let same = |other| ensure_same_multisig(&original, &other, &secp).is_ok();
+            assert!(same(wallet(this, 1, [b, a], 1, Network::Testnet)?));
+            assert!(!same(wallet(other, 1, [a, b], 1, Network::Testnet)?));
+            assert!(!same(wallet(this, 2, [a, b], 1, Network::Testnet)?));
+            assert!(!same(wallet(this, 1, [a, b], 2, Network::Testnet)?));
+            assert!(!same(wallet(this, 1, [a, b], 1, Network::Signet)?));
+        }
         Ok(())
     }
 

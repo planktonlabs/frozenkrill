@@ -9,7 +9,10 @@ use miniscript::{
     descriptor::{DerivPaths, Wildcard},
 };
 
-use crate::OptOrigin;
+use crate::{
+    OptOrigin,
+    output_descriptor::{OutputDescriptor, SortedTr},
+};
 
 use super::VarInt;
 
@@ -268,11 +271,20 @@ pub fn deserialize_fingerprint(r: &mut BufReader<impl Read>) -> anyhow::Result<F
 }
 
 pub fn serialize_descriptor_descriptor_pk(
-    d: &Descriptor<DescriptorPublicKey>,
+    d: &OutputDescriptor,
     w: &mut BufWriter<impl Write>,
 ) -> anyhow::Result<()> {
     use miniscript::descriptor::{ShInner, WshInner};
 
+    let d = match d {
+        OutputDescriptor::Miniscript(d) => d,
+        OutputDescriptor::SortedTr(d) => {
+            let (internal_key, required, keys) = d.parts()?;
+            VarInt(5).serialize(w)?;
+            serialize_descriptor_pk(internal_key, w)?;
+            return serialize_sorted_multi(required, keys, w);
+        }
+    };
     match d {
         Descriptor::Pkh(d) => {
             VarInt::ONE.serialize(w)?;
@@ -322,17 +334,15 @@ fn serialize_sorted_multi(
 
 pub fn deserialize_descriptor_descriptor_pk(
     r: &mut BufReader<impl Read>,
-) -> anyhow::Result<Descriptor<DescriptorPublicKey>> {
+) -> anyhow::Result<OutputDescriptor> {
     use miniscript::descriptor::{Pkh, Sh, Wpkh, Wsh};
 
-    match VarInt::deserialize(r)? {
-        VarInt::ONE => Ok(Descriptor::Pkh(Pkh::new(deserialize_descriptor_pk(r)?)?)),
-        VarInt(2) => Ok(Descriptor::Wpkh(Wpkh::new(deserialize_descriptor_pk(r)?)?)),
+    let descriptor = match VarInt::deserialize(r)? {
+        VarInt::ONE => Descriptor::Pkh(Pkh::new(deserialize_descriptor_pk(r)?)?),
+        VarInt(2) => Descriptor::Wpkh(Wpkh::new(deserialize_descriptor_pk(r)?)?),
         VarInt(3) => match VarInt::deserialize(r)? {
-            VarInt::ONE => Ok(Descriptor::Sh(Sh::new_wpkh(deserialize_descriptor_pk(r)?)?)),
-            VarInt(2) => Ok(Descriptor::Sh(Sh::new_sortedmulti(
-                deserialize_sorted_multi(r)?,
-            )?)),
+            VarInt::ONE => Descriptor::Sh(Sh::new_wpkh(deserialize_descriptor_pk(r)?)?),
+            VarInt(2) => Descriptor::Sh(Sh::new_sortedmulti(deserialize_sorted_multi(r)?)?),
             kind => bail!("Unsupported Sh descriptor tag {kind:?}"),
         },
         VarInt(4) => {
@@ -341,13 +351,22 @@ pub fn deserialize_descriptor_descriptor_pk(
                 kind == VarInt::ZERO,
                 "Unsupported Wsh descriptor tag {kind:?}"
             );
-            Ok(Descriptor::Wsh(Wsh::new_sortedmulti(
-                deserialize_sorted_multi(r)?,
-            )?))
+            Descriptor::Wsh(Wsh::new_sortedmulti(deserialize_sorted_multi(r)?)?)
+        }
+        VarInt(5) => {
+            let internal_key = deserialize_descriptor_pk(r)?;
+            let keys: miniscript::Threshold<_, MAX_SORTED_MULTI_A_KEYS> =
+                deserialize_sorted_multi(r)?;
+            return SortedTr::new(internal_key, keys.k(), keys.into_data())
+                .map(OutputDescriptor::SortedTr);
         }
         kind => bail!("Unsupported descriptor tag {kind:?}"),
-    }
+    };
+    Ok(descriptor.into())
 }
+
+/// The consensus limit on the keys of a `multi_a` script.
+const MAX_SORTED_MULTI_A_KEYS: usize = 999;
 
 fn deserialize_sorted_multi<const MAX: usize>(
     r: &mut BufReader<impl Read>,
@@ -392,14 +411,19 @@ mod tests {
     #[test]
     fn full_descriptor_codec_keeps_supported_tags() -> anyhow::Result<()> {
         let key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let other = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
         for (text, tags) in [
             (format!("pkh({key})"), &[1][..]),
             (format!("wpkh({key})"), &[2][..]),
             (format!("sh(wpkh({key}))"), &[3, 1][..]),
             (format!("sh(sortedmulti(1,{key}))"), &[3, 2][..]),
             (format!("wsh(sortedmulti(1,{key}))"), &[4, 0][..]),
+            (
+                format!("tr({key},sortedmulti_a(2,{key},{other}))"),
+                &[5][..],
+            ),
         ] {
-            let descriptor = Descriptor::from_str(&text)?;
+            let descriptor = OutputDescriptor::from_str(&text)?;
             let mut writer = BufWriter::new(Vec::new());
             serialize_descriptor_descriptor_pk(&descriptor, &mut writer)?;
             let bytes = writer.into_inner()?;
@@ -409,7 +433,48 @@ mod tests {
                 deserialize_descriptor_descriptor_pk(&mut BufReader::new(&bytes[..]))?
             );
         }
-        assert!(deserialize_descriptor_descriptor_pk(&mut BufReader::new(&[5][..])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn taproot_descriptor_codec_refuses_malformed_bytes() -> anyhow::Result<()> {
+        let a = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let b = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let encode = |text: &str| -> anyhow::Result<Vec<u8>> {
+            let mut writer = BufWriter::new(Vec::new());
+            let descriptor = OutputDescriptor::from_str(text)?;
+            serialize_descriptor_descriptor_pk(&descriptor, &mut writer)?;
+            Ok(writer.into_inner()?)
+        };
+        let decode =
+            |bytes: &[u8]| deserialize_descriptor_descriptor_pk(&mut BufReader::new(bytes));
+        let bytes = encode(&format!("tr({a},sortedmulti_a(1,{a},{b}))"))?;
+        assert!(decode(&bytes).is_ok());
+        for len in 0..bytes.len() {
+            assert!(decode(&bytes[..len]).is_err(), "{len} bytes");
+        }
+        // The threshold and the number of keys follow the tag and the internal key
+        let key_len = (bytes.len() - 3) / 3;
+        let (required, count) = (1 + key_len, 2 + key_len);
+        assert_eq!((bytes[required], bytes[count]), (1, 2));
+        for (position, value) in [(required, 0), (required, 3), (count, 0), (count, 3)] {
+            let mut bytes = bytes.clone();
+            bytes[position] = value;
+            assert!(decode(&bytes).is_err(), "{value} at {position}");
+        }
+        // The second key replaced by a copy of the first
+        let mut repeated = bytes.clone();
+        repeated.copy_within(count + 1..count + 1 + key_len, count + 1 + key_len);
+        let error = decode(&repeated).expect_err("the same key twice");
+        assert!(error.to_string().contains("repeated pubkeys"), "{error}");
+        // The codec has no form for other scripts, so it must not write them
+        for text in [
+            format!("tr({a})"),
+            format!("tr({a},multi_a(1,{a},{b}))"),
+            format!("tr({a},{{sortedmulti_a(1,{a},{b}),pk({b})}})"),
+        ] {
+            assert!(encode(&text).is_err(), "{text}");
+        }
         Ok(())
     }
 }

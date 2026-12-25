@@ -299,8 +299,9 @@ pub(crate) fn multisig_generate(
     } else {
         Network::Bitcoin
     };
-    let inputs = parse_multisig_inputs(theme, term, secp, ic, &args.input_files)?;
-    let script_type = frozenkrill_core::wallet_description::ScriptType::SegwitNative;
+    let script_type = args.script_type;
+    let inputs =
+        parse_multisig_inputs(theme, term, secp, ic, Some(script_type), &args.input_files)?;
     let password = args
         .common
         .password

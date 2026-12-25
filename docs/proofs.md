@@ -71,10 +71,13 @@ long-running
 refusal), the v2 locktime and the flags after signing. Rust checks review with
 `verified_fee`. It checks signing acceptance with `validate_for_signing`, which
 returns unit, and compares the accepted fee using `verified_fee`. Both checks
-run in memory and after decoding v0 and accepted v2 requests. The test wallet
-then signs the decoded requests, or the in-memory request when the input/map
-counts differ. It owns SegWit and Taproot coins. The test checks the signature
-count and the v2 flags.
+run in memory and after decoding v0 and accepted v2 requests. Two test wallets
+then sign the decoded requests, or the in-memory request when the input/map
+counts differ. One is a 2-of-3 Taproot multisig with two signers. It must make
+two script-path signatures for each of its own coins, and none for the SegWit and
+Taproot coins of its first signer, whose keys it has loaded. The other is that
+signer alone, which makes one signature for each of these coins. The test checks
+the signature counts and the v2 flags.
 
 ```sh
 (cd proofs && lake build)
@@ -92,8 +95,10 @@ case with its verdict. Shrunk cases go in
 check, builds the proofs and fuzzes for five minutes on each pull request and
 daily.
 
-On one machine the fuzzer checks about 8,000 cases a second; 2,487,234 cases
-in 300 seconds found no disagreement, and the wallet signed 137,326 of them.
+On one machine under load the fuzzer checks about 1,000 cases a second;
+290,669 cases in 300 seconds found no disagreement. The multisig signed 7,091 of
+them and its signer alone 17,558. Most of the time goes to the 200 addresses that
+the multisig compares with each coin of its signer before refusing it.
 Before Taproot signing was added, each of 24 deliberate faults was found within
 1,100 cases: removing any one of the 15 checks of the guard and
 signing rule, and nine changed rules (ANYONECANPAY masked, the nested witness
@@ -106,9 +111,19 @@ inputs and one in the spent outputs given to the signer, which the fuzzer finds
 too, five more in the Taproot signer, one in the v2 write-back and one in change
 detection.
 
+The tests catch 41 faults in multisig wallets: eight in the checks and key order
+of descriptors, two in their codec and error text, four in the network, branches
+and accounts of keys, five in the coin type, depth and child number of key
+origins, two in the script type and keys of signers, three in the checks before a
+file is written, four in the choice of the inputs to sign, six in the checks of a
+script before signing, four in the choice and use of its key, two in the v2
+write-back and one in the signature count of the command line.
+
 The generator only writes well-formed maps, so map framing is left to Kani.
-It does not cover signing with multisig wallets, wrong Taproot key data,
-Taproot script paths, existing signatures, or global extended keys.
+It does not cover signing with SegWit multisig wallets, wrong Taproot key data
+or scripts, existing signatures, or global extended keys. The review suite tests
+the Taproot ones, and that neither kind of multisig signs the other coins of its
+signers.
 
 ## Bounded Rust checks
 

@@ -214,6 +214,14 @@ pub(crate) fn multisig_core_generate(
     warn_difficulty_level(args.difficulty);
     let output_file_path_encrypted = &args.output_file_path_encrypted;
     args.inputs.validate(&args.configuration)?;
+    // Refuse bad keys before asking for a password and deriving a key from it, which is slow
+    MultiSigWalletDescriptionV0::generate_from_dpks(
+        args.inputs.clone(),
+        args.configuration,
+        args.network,
+        args.script_type,
+    )?
+    .ensure_derivable(secp)?;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
     let password = args
         .password

@@ -429,8 +429,13 @@ mod tests {
         let (term, theme) = get_term_theme(true);
         let mut multisig_inputs = MultisigInputs::default();
         for input_file in input_files_descriptors {
-            let input =
-                common::multisig::parse_multisig_input(theme.as_ref(), &term, &secp, &input_file)?;
+            let input = common::multisig::parse_multisig_input(
+                theme.as_ref(),
+                &term,
+                &secp,
+                Some(script_type),
+                &input_file,
+            )?;
             assert_eq!(multisig_inputs.merge(input)?, 1);
         }
         let total = 3;

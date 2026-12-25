@@ -5,6 +5,7 @@ use bitcoin::{
     Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt, absolute,
     consensus::{Decodable, Encodable, deserialize, deserialize_partial},
     ecdsa,
+    hashes::Hash,
     psbt::{Input, raw::Key},
     taproot,
 };
@@ -29,6 +30,7 @@ const SEQUENCE: u8 = 0x10;
 const REQUIRED_TIME: u8 = 0x11;
 const REQUIRED_HEIGHT: u8 = 0x12;
 const TAP_KEY_SIG: u8 = 0x13;
+const TAP_SCRIPT_SIG: u8 = 0x14;
 
 const AMOUNT: u8 = 0x03;
 const SCRIPT: u8 = 0x04;
@@ -165,14 +167,14 @@ impl V2 {
                 }
             }
             if let Some(sig) = key_path_signature(input) {
-                let key = unkeyed(TAP_KEY_SIG);
-                if map
-                    .get(&key)
-                    .and_then(|old| taproot::Signature::from_slice(old).ok())
-                    != Some(sig)
-                {
-                    map.insert(key, sig.to_vec());
-                }
+                record_taproot(map, unkeyed(TAP_KEY_SIG), sig);
+            }
+            for ((public_key, leaf_hash), sig) in &input.tap_script_sigs {
+                let key = Key {
+                    type_value: TAP_SCRIPT_SIG,
+                    key: [public_key.serialize(), leaf_hash.to_byte_array()].concat(),
+                };
+                record_taproot(map, key, *sig);
             }
         }
     }
@@ -186,6 +188,17 @@ impl V2 {
             write_map(map, &mut bytes, |_| true);
         }
         bytes
+    }
+}
+
+/// Writes a signature unless the map already has it, perhaps in another signer's malformed bytes.
+fn record_taproot(map: &mut Map, key: Key, sig: taproot::Signature) {
+    if map
+        .get(&key)
+        .and_then(|old| taproot::Signature::from_slice(old).ok())
+        != Some(sig)
+    {
+        map.insert(key, sig.to_vec());
     }
 }
 
