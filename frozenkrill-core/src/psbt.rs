@@ -416,9 +416,15 @@ where
         {
             continue;
         }
-        let pushes_our_key = script.instructions().any(|instruction| {
-            matches!(instruction, Ok(Instruction::PushBytes(bytes)) if bytes.as_bytes() == public_key.serialize())
-        });
+        // No script of ours has an invalid instruction, which no signature could satisfy
+        let pushes_our_key = script
+            .instructions()
+            .collect::<Result<Vec<_>, _>>()
+            .is_ok_and(|script| {
+                script.iter().any(|instruction| {
+                    matches!(instruction, Instruction::PushBytes(bytes) if bytes.as_bytes() == public_key.serialize())
+                })
+            });
         problem = if input
             .tap_internal_key
             .is_some_and(|key| key != control_block.internal_key)

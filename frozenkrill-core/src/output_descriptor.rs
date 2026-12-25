@@ -193,6 +193,7 @@ impl FromStr for OutputDescriptor {
         }
         // The checksum covers the text before the replacement
         let text = checksum::verify_checksum(s)?;
+        ensure!(!text.contains('#'), "A descriptor has only one checksum");
         ensure!(
             !text.replace(SORTED, "").contains(UNSORTED),
             "A descriptor can't mix multi_a and sortedmulti_a"
@@ -210,7 +211,7 @@ impl FromStr for OutputDescriptor {
 mod tests {
     use bitcoin::{
         hashes::{Hash, sha256},
-        secp256k1::{PublicKey, constants::GENERATOR_X, constants::GENERATOR_Y},
+        secp256k1::constants::{GENERATOR_X, GENERATOR_Y},
     };
 
     use super::*;
@@ -238,10 +239,6 @@ mod tests {
         assert_eq!(
             h(),
             "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
-        );
-        PublicKey::from_x_only_public_key(
-            XOnlyPublicKey::from_slice(&hash)?,
-            bitcoin::secp256k1::Parity::Even,
         );
         Ok(())
     }
@@ -341,8 +338,21 @@ mod tests {
             let error = format!("{:#}", check(&bad).expect_err(&bad));
             assert!(error.contains(says), "{bad}: {error}");
         }
+        // The same key with both parities, which are the same 32 bytes
+        let x = &GENERATOR_X
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let same = OutputDescriptor::from_str(&format!("tr({h},sortedmulti_a(1,02{x},03{x}))"))?;
+        assert!(same.at_derivation_index(0).is_err());
         // Refused by the parser
+        let with_checksum = |text: &str| -> anyhow::Result<String> {
+            let mut engine = checksum::Engine::new();
+            engine.input(text)?;
+            Ok(format!("{text}#{}", engine.checksum()))
+        };
         for bad in [
+            with_checksum(&with_checksum(&format!("tr({h},{good})"))?)?,
             format!("wsh({good})"),
             format!("tr({h},{{{good},multi_a(2,{a},{b})}})"),
             format!("tr({h},sortedmulti_a(4,{a},{b},{c}))"),

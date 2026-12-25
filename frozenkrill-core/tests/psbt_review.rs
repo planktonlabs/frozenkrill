@@ -879,6 +879,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
     let tapscript = LeafVersion::TapScript;
     let two_checks =
         ScriptBuf::from_bytes([check(theirs).as_bytes(), check(ours).as_bytes()].concat());
+    let truncated = ScriptBuf::from_bytes([check(ours).as_bytes(), &[32, 1]].concat());
     // Our key's bytes inside a longer push aren't a use of the key
     let hidden = [&[33, 32], &ours.serialize()[..], &[0xac]].concat();
     for (name, internal, leaves, expected) in [
@@ -896,6 +897,7 @@ fn taproot_signs_only_scripts_proven_to_be_ours() -> anyhow::Result<()> {
             0,
         ),
         ("without our key", nums, vec![(check(theirs), tapscript)], 0),
+        ("a truncated push", nums, vec![(truncated, tapscript)], 0),
         (
             "our key only as data",
             nums,
