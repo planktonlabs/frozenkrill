@@ -370,6 +370,18 @@ struct SignPsbtArgs {
 }
 
 #[derive(clap::Args)]
+#[command(about = "Sign a PSBT file")]
+struct MultisigSignPsbtArgs {
+    #[clap(flatten)]
+    common: SignPsbtArgs,
+    #[clap(
+        long,
+        help = "Where to save the PSBT with the public nonces, when a MuSig2 multisig is signed in two rounds"
+    )]
+    round1_psbt_output_file: Option<String>,
+}
+
+#[derive(clap::Args)]
 #[command(about = "Reencode the wallet with new password and other parameters")]
 struct SinglesigReencodeArgs {
     #[clap(flatten)]
@@ -405,7 +417,7 @@ enum MultisigOpenCommands {
     ShowSecrets(MultisigShowSecretsArgs),
     ShowReceivingQrCode(ShowReceivingQrCodeArgs),
     ExportPublicInfo(MultisigExportPublicInfoArgs),
-    SignPsbt(SignPsbtArgs),
+    SignPsbt(MultisigSignPsbtArgs),
     Reencode(MultisigReencodeArgs),
 }
 

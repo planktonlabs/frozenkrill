@@ -1,27 +1,29 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    anyhow::{self, bail},
+    anyhow::{self, bail, ensure},
     bitcoin::{
         Address, Network, Psbt,
         secp256k1::{All, Secp256k1},
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{SigningPsbt, SigningWallet, validate_for_signing, verified_fee},
-    wallet_description::PsbtWallet,
+    psbt::{SigningPsbt, SigningWallet, musig2::SecondRound, validate_for_signing, verified_fee},
+    wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet, ScriptType},
 };
 
 use crate::open_multisig_wallet_non_interactive;
 use crate::open_singlesig_wallet_non_interactive;
 
 use crate::{
-    InternetChecker, MultisigOpenArgs, SignPsbtArgs, SinglesigOpenArgs, handle_input_path,
-    handle_output_path,
+    InternetChecker, MultisigOpenArgs, MultisigSignPsbtArgs, SignPsbtArgs, SinglesigOpenArgs,
+    handle_input_path, handle_output_path,
 };
 
-use super::common::{double_check_non_duress_password, from_input_to_signed_psbt};
+use super::common::{
+    double_check_non_duress_password, from_input_to_round1_psbt, from_input_to_signed_psbt,
+};
 
 /// What the user reads before confirming: every output, then the fee.
 fn review_lines(
@@ -138,6 +140,88 @@ pub(super) fn sign_core(
     }
 }
 
+/// Signs for a MuSig2 multisig, in one round if all the signers are loaded. Nothing is done with
+/// a private key before the user confirms the PSBT.
+pub(super) fn musig2_sign_core(
+    theme: &dyn Theme,
+    term: &Term,
+    secp: &Secp256k1<All>,
+    wallet: &MultiSigWalletDescriptionV0,
+    mut psbt: SigningPsbt,
+    round1_psbt_output_file_path: &Path,
+    signed_psbt_output_file_path: &Path,
+) -> anyhow::Result<()> {
+    ensure!(
+        psbt.check_musig2(wallet, secp)? > 0,
+        "This PSBT file has no input of this wallet"
+    );
+    ensure!(
+        round1_psbt_output_file_path != signed_psbt_output_file_path,
+        "The PSBTs of the two rounds must have different file names"
+    );
+    let one_round = wallet.has_all_musig2_signers(secp)?;
+    for line in review_lines(psbt.as_psbt(), wallet, wallet.network, secp)? {
+        eprintln!("{line}");
+    }
+    eprintln!("The signed PSBT will be saved in binary format.");
+    if !dialoguer::Confirm::with_theme(theme)
+        .with_prompt("Sign the transaction with the above outputs?")
+        .interact_on(term)?
+    {
+        return Ok(());
+    }
+    let (signed, complete) = if one_round {
+        let signed = psbt.sign(wallet, secp)?;
+        (signed, signed)
+    } else {
+        let mut ceremony = psbt.start_musig2(wallet, secp)?;
+        psbt.save(round1_psbt_output_file_path)?;
+        log::info!("Saved the PSBT of the first round to {round1_psbt_output_file_path:?}");
+        eprintln!("Not all the signers are here, so signing takes two rounds:");
+        eprintln!("1. Each of the other signers has to add its public nonces to the PSBT.");
+        eprintln!("2. Then enter here the PSBT that has the nonces of all of them.");
+        eprintln!(
+            "Keep this program open until then. Its secret nonces exist only in memory, so closing it means starting again."
+        );
+        loop {
+            let input = dialoguer::Input::<String>::with_theme(theme)
+                .with_prompt("PSBT with the nonces of all the signers (empty to cancel)")
+                .allow_empty(true)
+                .interact_text_on(term)?;
+            if input.trim().is_empty() {
+                bail!("Cancelled. The secret nonces were erased");
+            }
+            let opened = handle_input_path(input.trim()).and_then(|path| SigningPsbt::open(&path));
+            psbt = match opened {
+                Ok(psbt) => psbt,
+                Err(e) => {
+                    log::error!("Error reading PSBT: {e:#}");
+                    continue;
+                }
+            };
+            match ceremony.finish(&mut psbt, secp)? {
+                SecondRound::Signed { signed, complete } => break (signed, complete),
+                SecondRound::Incomplete(same, problem) => {
+                    log::error!("{problem:#}. Nothing was signed, so you can enter another PSBT");
+                    ceremony = *same;
+                }
+            }
+        }
+    };
+    // The nonces are gone, so losing the signatures now would mean another ceremony
+    let mut path = signed_psbt_output_file_path.to_path_buf();
+    while let Err(e) = psbt.save(&path) {
+        log::error!("Error saving the signed PSBT to {path:?}: {e:#}");
+        path = dialoguer::Input::<String>::with_theme(theme)
+            .with_prompt("Another place to save the signed PSBT")
+            .interact_text_on(term)?
+            .into();
+    }
+    log::info!("Saved signed PSBT to {path:?}");
+    log::info!("Signed {signed} inputs, and {complete} of them have the signatures of all signers");
+    Ok(())
+}
+
 pub(crate) fn singlesig_sign_non_interactive(
     theme: &dyn Theme,
     term: &Term,
@@ -187,12 +271,12 @@ pub(crate) fn multisig_sign_non_interactive(
     secp: &Secp256k1<All>,
     ic: impl InternetChecker,
     open_args: &MultisigOpenArgs,
-    args: &SignPsbtArgs,
+    args: &MultisigSignPsbtArgs,
 ) -> anyhow::Result<()> {
-    let input_psbt_file_path = handle_input_path(&args.input_psbt_file)?;
+    let input_psbt_file_path = handle_input_path(&args.common.input_psbt_file)?;
     let psbt = SigningPsbt::open(&input_psbt_file_path)?;
     validate_for_signing(psbt.as_psbt())?;
-    let signed_psbt_output_file_path = match &args.signed_output_psbt_file {
+    let signed_psbt_output_file_path = match &args.common.signed_output_psbt_file {
         Some(s) => s.to_owned(),
         None => from_input_to_signed_psbt(&input_psbt_file_path)?
             .display()
@@ -200,7 +284,32 @@ pub(crate) fn multisig_sign_non_interactive(
     };
     let signed_psbt_output_file_path =
         handle_output_path(&signed_psbt_output_file_path)?.to_path_buf();
+    let round1_psbt_output_file_path = match &args.round1_psbt_output_file {
+        Some(s) => Some(handle_output_path(s)?.to_path_buf()),
+        None => None,
+    };
     let wallet = open_multisig_wallet_non_interactive(theme, term, secp, ic, open_args)?;
+    if wallet.script_type == ScriptType::TaprootMusig2 {
+        let round1_psbt_output_file_path = match round1_psbt_output_file_path {
+            Some(path) => path,
+            None => handle_output_path(&from_input_to_round1_psbt(&input_psbt_file_path)?)?
+                .to_path_buf(),
+        };
+        return musig2_sign_core(
+            theme,
+            term,
+            secp,
+            &wallet,
+            psbt,
+            &round1_psbt_output_file_path,
+            &signed_psbt_output_file_path,
+        );
+    }
+    ensure!(
+        round1_psbt_output_file_path.is_none(),
+        "Only a MuSig2 multisig is signed in two rounds, and this one is {}",
+        wallet.script_type
+    );
     sign_core(
         theme,
         term,

@@ -9,7 +9,7 @@ use std::{
 
 #[cfg(feature = "cli_tests")]
 use frozenkrill_core::{
-    anyhow,
+    anyhow::{self, Context},
     bitcoin::{
         Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut,
         absolute::LockTime,
@@ -948,30 +948,122 @@ fn test_taproot_generate_reencode_and_sign() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
 #[cfg(feature = "cli_tests")]
-fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
-    const PASSWORD: &str = "Super11Ultra&Taproot!";
-    let temp = tempfile::tempdir()?;
-    let run = |command: &str, args: &[&str]| {
-        let global = ["--disable-internet-check", "--use-simple-theme", command];
-        let common = ["--difficulty", "easy", "--password", PASSWORD];
-        run_cli_in(Some(temp.path()), &[&global, &common[..], args].concat())
-    };
-    let taproot = ["--script-type", "taproot"];
-    let sessions = ["a", "b", "c"].map(|name| {
+const TAPROOT_PASSWORD: &str = "Super11Ultra&Taproot!";
+
+#[cfg(feature = "cli_tests")]
+fn run_taproot(dir: &std::path::Path, command: &str, args: &[&str]) -> anyhow::Result<Session> {
+    let global = ["--disable-internet-check", "--use-simple-theme", command];
+    let common = ["--difficulty", "easy", "--password", TAPROOT_PASSWORD];
+    run_cli_in(Some(dir), &[&global, &common[..], args].concat())
+}
+
+/// Generates Taproot wallets, each with its public info in a .json file
+#[cfg(feature = "cli_tests")]
+fn generate_taproot_signers(dir: &std::path::Path, names: &[&str]) -> anyhow::Result<()> {
+    let sessions = names.iter().map(|name| {
         let json = format!("{name}.json");
-        let mut s = run(
-            "singlesig-generate",
-            &[&taproot[..], &[name, &json]].concat(),
-        )?;
+        let args = ["--script-type", "taproot", name, &json];
+        let mut s = run_taproot(dir, "singlesig-generate", &args)?;
         s.expect("continue without keyfiles?")?;
         send(&mut s, "y")?;
         anyhow::Ok(s)
     });
-    for s in sessions {
+    for s in sessions.collect::<Vec<_>>() {
         s?.expect(Eof)?;
     }
+    Ok(())
+}
+
+/// Opens a multisig with some signers, whose passwords aren't arguments
+#[cfg(feature = "cli_tests")]
+fn open_taproot_multisig(
+    dir: &std::path::Path,
+    wallet: &str,
+    signers: &[&str],
+    action: &[&str],
+) -> anyhow::Result<Session> {
+    println!("---> Opening {wallet} with signers {signers:?} for {action:?}");
+    let wallet = ["--keyfile", "a.json", wallet];
+    let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
+    let mut s = run_taproot(
+        dir,
+        "multisig-open",
+        &[&wallet, &inputs[..], action].concat(),
+    )?;
+    for signer in signers {
+        let password = match *signer {
+            "segwit" => "Public-Frozenkrill-Example-42!",
+            _ => TAPROOT_PASSWORD,
+        };
+        s.expect("Have you used a keyfile when generating this wallet?")?;
+        send(&mut s, "n")?;
+        s.expect("Select one (leave the default if unsure)")?;
+        dialoguer_up_enter(&mut s)?;
+        s.expect("Password:")?;
+        send_password(&mut s, password)?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, password)?;
+        s.expect("Enable duress feature for this wallet?")?;
+        send(&mut s, "n")?;
+    }
+    Ok(s)
+}
+
+/// Spends the receiving address 7 of an exported multisig to its change address 2, without the
+/// previous transaction
+#[cfg(feature = "cli_tests")]
+fn spend_to_change(info: &serde_json::Value) -> anyhow::Result<Psbt> {
+    let descriptor = |name: &str, index| -> anyhow::Result<_> {
+        let descriptor = OutputDescriptor::from_str(info[name].as_str().unwrap())?;
+        descriptor.at_derivation_index(index)
+    };
+    let coin = descriptor("receiving_output_descriptor", 7)?;
+    let change = descriptor("change_output_descriptor", 2)?;
+    let txout = |sats, script_pubkey| TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey,
+    };
+    let mut unsigned = Psbt::from_unsigned_tx(Transaction {
+        version: transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn::default()],
+        output: vec![txout(9_000, change.script_pubkey())],
+    })?;
+    unsigned.inputs[0].witness_utxo = Some(txout(10_000, coin.script_pubkey()));
+    unsigned.update_input_with_descriptor(0, &coin)?;
+    unsigned.update_output_with_descriptor(0, &change)?;
+    Ok(unsigned)
+}
+
+/// Confirms what `spend_to_change` made
+#[cfg(feature = "cli_tests")]
+fn confirm_spend_to_change(s: &mut Session) -> anyhow::Result<()> {
+    s.expect("Change (index 2) bc1p")?;
+    s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+    s.expect("Sign the transaction with the above outputs?")?;
+    send(s, "y")
+}
+
+/// The number of elements in the witness of the finalized PSBT, whose signatures are checked
+#[cfg(feature = "cli_tests")]
+fn witness_size(path: &std::path::Path, version: u32) -> anyhow::Result<usize> {
+    let signed = SigningPsbt::from_bytes(&fs::read(path)?)?;
+    assert_eq!(signed.version(), version);
+    let mut signed = signed.as_psbt().clone();
+    let secp = Secp256k1::new();
+    signed
+        .finalize_mut(&secp)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(signed.extract(&secp)?.input[0].witness.len())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = |command: &str, args: &[&str]| run_taproot(temp.path(), command, args);
+    generate_taproot_signers(temp.path(), &["a", "b", "c"])?;
     for (from, to) in [("wallet.fk", "segwit"), ("public.json", "segwit.json")] {
         fs::copy(format!("docs/examples/{from}"), temp.path().join(to))?;
     }
@@ -993,41 +1085,19 @@ fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
     let info_text = fs::read_to_string(temp.path().join("multisig.json"))?;
     let info: serde_json::Value = serde_json::from_str(&info_text)?;
     assert_eq!(info["script_type"], "taproot");
-    let descriptor = |name: &str, index| -> anyhow::Result<_> {
-        let descriptor = OutputDescriptor::from_str(info[name].as_str().unwrap())?;
-        descriptor.at_derivation_index(index)
-    };
-    let coin = descriptor("receiving_output_descriptor", 7)?;
-    let change = descriptor("change_output_descriptor", 2)?;
-
-    // Opens with some signers, whose passwords aren't arguments
-    let open = |wallet: &str, signers: &[&str], action: &[&str]| -> anyhow::Result<_> {
-        println!("---> Opening {wallet} with signers {signers:?} for {action:?}");
-        let wallet = ["--keyfile", "a.json", wallet];
-        let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
-        let mut s = run("multisig-open", &[&wallet, &inputs[..], action].concat())?;
-        for signer in signers {
-            let password = match *signer {
-                "segwit" => "Public-Frozenkrill-Example-42!",
-                _ => PASSWORD,
-            };
-            s.expect("Have you used a keyfile when generating this wallet?")?;
-            send(&mut s, "n")?;
-            s.expect("Select one (leave the default if unsure)")?;
-            dialoguer_up_enter(&mut s)?;
-            s.expect("Password:")?;
-            send_password(&mut s, password)?;
-            s.expect("Confirm password:")?;
-            send_password(&mut s, password)?;
-            s.expect("Enable duress feature for this wallet?")?;
-            send(&mut s, "n")?;
-        }
-        Ok(s)
+    let open = |wallet: &str, signers: &[&str], action: &[&str]| {
+        open_taproot_multisig(temp.path(), wallet, signers, action)
     };
     // To the compact format and back, the exported wallet stays the same
     let mut wallet = "multisig";
     for (format, new) in [("compact", "small"), ("standard", "full")] {
-        let options = ["reencode", "--difficulty", "easy", "--password", PASSWORD];
+        let options = [
+            "reencode",
+            "--difficulty",
+            "easy",
+            "--password",
+            TAPROOT_PASSWORD,
+        ];
         let action = ["--keyfile", "a.json", "--wallet-file-type", format, new];
         open(wallet, &[], &[&options[..], &action].concat())?.expect(Eof)?;
         let json = format!("{new}.json");
@@ -1041,23 +1111,12 @@ fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
     s.expect(Eof)?;
     assert!(!temp.path().join("refused.json").exists());
 
-    // Spend a coin to change without its previous transaction
-    let txout = |sats, script_pubkey| TxOut {
-        value: Amount::from_sat(sats),
-        script_pubkey,
-    };
-    let mut unsigned = Psbt::from_unsigned_tx(Transaction {
-        version: transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn::default()],
-        output: vec![txout(9_000, change.script_pubkey())],
-    })?;
-    unsigned.inputs[0].witness_utxo = Some(txout(10_000, coin.script_pubkey()));
-    unsigned.update_input_with_descriptor(0, &coin)?;
-    unsigned.update_output_with_descriptor(0, &change)?;
+    let unsigned = spend_to_change(&info)?;
     save_psbt_file(&unsigned, &temp.path().join("0-v0.psbt"))?;
     fs::write(temp.path().join("0-v2.psbt"), v2_of(&unsigned)?)?;
-    let secp = Secp256k1::new();
+    let two_rounds = ["sign-psbt", "--round1-psbt-output-file", "1.psbt"];
+    let two_rounds = [&two_rounds[..], &["0-v0.psbt", "2.psbt"]].concat();
+    open("multisig.json", &[], &two_rounds)?.expect("Only a MuSig2 multisig is signed in two")?;
     // One signer after the other, and two at once
     for (version, wallet, sessions) in [
         (0, "multisig.json", &[&["a"][..], &["c"]][..]),
@@ -1067,25 +1126,196 @@ fn test_taproot_multisig_generate_reencode_and_sign() -> anyhow::Result<()> {
         for signers in sessions {
             let to = format!("{}{from}", signers.join(""));
             let mut s = open(wallet, signers, &["sign-psbt", &from, &to])?;
-            s.expect("Change (index 2) bc1p")?;
-            s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
-            s.expect("Sign the transaction with the above outputs?")?;
-            send(&mut s, "y")?;
+            confirm_spend_to_change(&mut s)?;
             s.expect(format!("Added {} new signatures", signers.len()))?;
             s.expect(Eof)?;
             from = to;
         }
-        let signed = SigningPsbt::from_bytes(&fs::read(temp.path().join(from))?)?;
-        assert_eq!(signed.version(), version);
-        let mut signed = signed.as_psbt().clone();
-        signed
-            .finalize_mut(&secp)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        // Extracting checks the signatures. The witness also has an empty one, the script and its
-        // control block.
-        let tx = signed.extract(&secp)?;
-        assert_eq!(tx.input[0].witness.len(), 5);
+        // Its witness also has an empty signature, the script and its control block
+        assert_eq!(witness_size(&temp.path().join(from), version)?, 5);
     }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli_tests")]
+fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
+    const NONCES: &str = "PSBT with the nonces of all the signers";
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    generate_taproot_signers(dir, &["a", "b"])?;
+    // Keys that select a file, among those whose names have an ending
+    let pick = |name: &str, ending: &str| -> anyhow::Result<String> {
+        let files = fs::read_dir(dir)?.map(|f| Ok(f?.file_name().into_string().unwrap()));
+        let mut files = files.collect::<anyhow::Result<Vec<_>>>()?;
+        files.retain(|f| f.ends_with(ending));
+        files.sort();
+        let position = files.iter().position(|f| f == name);
+        let position = position.with_context(|| format!("no {name} in {files:?}"))?;
+        Ok("j".repeat(position + 1) + "\n")
+    };
+    let answer = |s: &mut Session, answers: &[(&str, &str)]| -> anyhow::Result<()> {
+        for (prompt, keys) in answers {
+            s.expect(prompt)?;
+            send(s, keys)?;
+        }
+        Ok(())
+    };
+    let not_all = [
+        "--script-type",
+        "taproot-musig2",
+        "1-of-2",
+        "a.json",
+        "b.json",
+    ];
+    run_taproot(dir, "multisig-generate", &not_all)?.expect("needs the signatures of all")?;
+
+    let mut s = run_taproot(dir, "interactive", &[])?;
+    answer(
+        &mut s,
+        &[
+            ("Pick an option", "j\n"),
+            ("Other", "jj\n"),
+            ("How many total signatures", "2\n"),
+            ("How many required signatures", "2\n"),
+            ("Pick an address type", "jj\n"),
+            ("(1/2)", &pick("a.json", "")?),
+            ("(2/2)", &pick("b.json", "")?),
+            ("Where to save the encrypted output file?", "\n"),
+            ("Do you want to pick one or more keyfiles?", "n"),
+            ("Continue without a keyfile?", "y"),
+            ("Where to save the public info json?", "\n"),
+            ("How many receiving addresses", "\n"),
+            ("Pick a network", "\n"),
+            ("What's the type of the encrypted file?", "\n"),
+        ],
+    )?;
+    s.expect(Eof)?;
+    let mut files = fs::read_dir(dir)?.map(|f| Ok(f?.file_name().into_string().unwrap()));
+    let public = files.find(|f: &anyhow::Result<_>| matches!(f, Ok(f) if f.ends_with("_pub.json")));
+    let public = public.context("no public info")??;
+    let info_text = fs::read_to_string(dir.join(&public))?;
+    let info: serde_json::Value = serde_json::from_str(&info_text)?;
+    assert_eq!(info["script_type"], "taproot-musig2");
+
+    // This one has a keyfile, as the helper expects
+    let open = |wallet: &str, signers: &[&str], action: &[&str]| {
+        open_taproot_multisig(dir, wallet, signers, action)
+    };
+    let options = ["--difficulty", "easy", "--password", TAPROOT_PASSWORD];
+    let format = [
+        "--keyfile",
+        "a.json",
+        "--wallet-file-type",
+        "compact",
+        "small",
+    ];
+    open(
+        &public,
+        &[],
+        &[&["reencode"], &options[..], &format].concat(),
+    )?
+    .expect(Eof)?;
+    open("small", &[], &["export-public-info", "small.json"])?.expect(Eof)?;
+    assert_eq!(fs::read_to_string(dir.join("small.json"))?, info_text);
+
+    let unsigned = spend_to_change(&info)?;
+    save_psbt_file(&unsigned, &dir.join("v0.psbt"))?;
+    fs::write(dir.join("v2.psbt"), v2_of(&unsigned)?)?;
+    let first_round = |wallet: &str, signer: &str, from: &str, round1: &str, to: &str| {
+        let sign = ["sign-psbt", "--round1-psbt-output-file", round1, from, to];
+        let mut s = open(wallet, &[signer], &sign)?;
+        confirm_spend_to_change(&mut s)?;
+        s.expect("Saved the PSBT of the first round")?;
+        anyhow::Ok(s)
+    };
+
+    // The second signer starts from the PSBT that already has the nonce of the first one
+    let mut a = first_round("small", "a", "v0.psbt", "a1.psbt", "a2.psbt")?;
+    let mut b = run_taproot(dir, "interactive", &[])?;
+    answer(
+        &mut b,
+        &[
+            ("Pick an option", "jjj\n"),
+            ("Select", &pick(&public, "")?),
+            ("How many signers", "1\n"),
+            ("Select", &pick("b", "")?),
+            ("Have you used a keyfile when generating this wallet?", "n"),
+            ("Select one (leave the default if unsure)", "k\n"),
+            ("Enable duress feature for this wallet?", "n"),
+        ],
+    )?;
+    for prompt in ["Password:", "Confirm password:"] {
+        b.expect(prompt)?;
+        send_password(&mut b, TAPROOT_PASSWORD)?;
+    }
+    answer(
+        &mut b,
+        &[
+            ("Pick an option", "jjj\n"),
+            ("Select a .psbt file", &pick("a1.psbt", ".psbt")?),
+            ("Where to save the signed PSBT?", "\n"),
+            ("Where to save the PSBT of the first round?", "\n"),
+        ],
+    )?;
+    confirm_spend_to_change(&mut b)?;
+    b.expect("Saved the PSBT of the first round")?;
+    // Files that can't be used don't end the ceremony
+    answer(&mut a, &[(NONCES, "missing.psbt\n")])?;
+    a.expect("Error reading PSBT")?;
+    answer(&mut a, &[(NONCES, "a1.psbt\n")])?;
+    a.expect("lacks the public nonce")?;
+    answer(&mut a, &[(NONCES, "a1_round1.psbt\n")])?;
+    a.expect("Signed 1 inputs, and 0 of them")?;
+    a.expect(Eof)?;
+    answer(&mut b, &[(NONCES, "a2.psbt\n")])?;
+    b.expect("Signed 1 inputs, and 1 of them")?;
+    answer(&mut b, &[("Select another action?", "n")])?;
+    b.expect(Eof)?;
+    assert_eq!(witness_size(&dir.join("a1_signed.psbt"), 0)?, 1);
+
+    // Without the confirmation there are no nonces
+    let sign = ["sign-psbt", "--round1-psbt-output-file", "n1.psbt"];
+    let mut s = open(
+        "small",
+        &["a"],
+        &[&sign[..], &["v0.psbt", "n2.psbt"]].concat(),
+    )?;
+    answer(
+        &mut s,
+        &[("Sign the transaction with the above outputs?", "n")],
+    )?;
+    s.expect(Eof)?;
+    assert!(!dir.join("n1.psbt").exists() && !dir.join("n2.psbt").exists());
+
+    // The same with version 2, where one of the signers gets something else to sign
+    let mut a = first_round("small", "a", "v2.psbt", "c1.psbt", "c2.psbt")?;
+    let mut b = first_round(&public, "b", "c1.psbt", "d1.psbt", "d2.psbt")?;
+    let mut cancelled = first_round(&public, "b", "c1.psbt", "e1.psbt", "e2.psbt")?;
+    // The signature isn't lost if it can't be saved where it should be
+    fs::write(dir.join("c2.psbt"), "something else")?;
+    answer(&mut a, &[(NONCES, "d1.psbt\n")])?;
+    answer(&mut a, &[("Another place to save", "c3.psbt\n")])?;
+    a.expect(Eof)?;
+    let mut changed = SigningPsbt::open(&dir.join("d1.psbt"))?.as_psbt().clone();
+    changed.unsigned_tx.output[0].value -= Amount::ONE_SAT;
+    save_psbt_file(&changed, &dir.join("changed.psbt"))?;
+    answer(&mut b, &[(NONCES, "changed.psbt\n")])?;
+    b.expect("start again from the first round")?;
+    b.expect(Eof)?;
+    answer(&mut cancelled, &[(NONCES, "\n")])?;
+    cancelled.expect("The secret nonces were erased")?;
+    cancelled.expect(Eof)?;
+    assert!(dir.join("c3.psbt").exists());
+    assert!(!dir.join("d2.psbt").exists() && !dir.join("e2.psbt").exists());
+
+    // Both signers in the same session need a single round
+    let mut s = open("small", &["a", "b"], &["sign-psbt", "v2.psbt", "both.psbt"])?;
+    confirm_spend_to_change(&mut s)?;
+    s.expect("Signed 1 inputs, and 1 of them")?;
+    s.expect(Eof)?;
+    assert_eq!(witness_size(&dir.join("both.psbt"), 2)?, 1);
+    assert!(!dir.join("v2_round1.psbt").exists());
     Ok(())
 }
 
@@ -1136,6 +1366,8 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     run(&[
         ("Pick an option", "j\n"),
         ("Other", "\n"),
+        ("Pick an address type", "jj\n"),
+        ("needs the signatures of all", ""),
         ("Pick an address type", "j\n"),
         ("(1/3)", "jjjj\n"),
         ("is the public info of a segwit-native wallet", ""),
