@@ -11,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use bip39::Mnemonic;
 use bitcoin::secp256k1::{All, PublicKey, Secp256k1};
 use bitcoin::{
-    Address, Network, ScriptBuf, TapLeafHash, TxOut,
+    Address, Network, NetworkKind, ScriptBuf, TapLeafHash, TxOut,
     bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource},
     key::XOnlyPublicKey,
     psbt::{Input, Psbt},
@@ -916,6 +916,43 @@ impl SingleSigCompactWalletDescriptionV0 {
     }
 }
 
+/// Checks the origin that a key claims against what the key itself says. A signer looks for its
+/// private key at the path of the origin, so with a wrong one it couldn't sign.
+///
+/// An extended key has as many steps below the master key as its origin, and the coin type of a BIP
+/// 48 path is 0' on mainnet and 1' on the other networks. A key without an origin claims nothing.
+pub fn ensure_origin_matches(
+    key: &DescriptorPublicKey,
+    network: NetworkKind,
+) -> anyhow::Result<()> {
+    use ChildNumber::Hardened;
+    let (origin, depth) = match key {
+        DescriptorPublicKey::Single(key) => (&key.origin, None),
+        DescriptorPublicKey::XPub(key) => (&key.origin, Some(key.xkey.depth)),
+        DescriptorPublicKey::MultiXPub(key) => (&key.origin, Some(key.xkey.depth)),
+    };
+    let Some((_, path)) = origin else {
+        return Ok(());
+    };
+    if let Some(depth) = depth {
+        ensure!(
+            usize::from(depth) == path.len(),
+            "The origin of the key {key} has {} steps, but the key is at depth {depth}",
+            path.len()
+        );
+    }
+    if let [Hardened { index: 48 }, coin_type, ..] = path.as_ref() {
+        let expected = Hardened {
+            index: u32::from(!network.is_mainnet()),
+        };
+        ensure!(
+            *coin_type == expected,
+            "The origin of the key {key} has the coin type {coin_type}, but its network uses {expected}"
+        );
+    }
+    Ok(())
+}
+
 pub struct MultiSigWalletDescriptionV0 {
     pub inputs: MultisigInputs,
     pub receiving_descriptor: OutputDescriptor,
@@ -1121,6 +1158,7 @@ impl MultiSigWalletDescriptionV0 {
                     key.xkey_network().is_none_or(|kind| kind == network.into()),
                     "The key {key} isn't for the {network} network"
                 );
+                ensure_origin_matches(key, network.into())?;
             }
             if let Some(key) = receiving.intersection(&change).next() {
                 bail!(
@@ -2404,11 +2442,26 @@ mod tests {
             .map_or_else(|e| e.to_string(), |()| "accepted".into())
         };
         let ours = [receiving, change];
+        // The same keys with one origin changed
+        let edited = |from: &str, to: &str| {
+            let text = receiving.to_string().replacen(from, to, 1);
+            OutputDescriptor::from_str(text.split('#').next().unwrap())
+        };
+        let testnet_path = edited("/48'/0'/0'/3']", "/48'/1'/0'/3']")?;
+        let short_path = edited("/48'/0'/0'/3']", "/48'/0'/0']")?;
         for (error, says) in [
             (error(ours, &signers, Bitcoin, Taproot), "accepted"),
             (error(ours, &stranger, Bitcoin, Taproot), "Wrong signer"),
             (error(ours, &[], Bitcoin, SegwitNative), "Expected Wsh"),
             (error(ours, &[], Testnet, Taproot), "isn't for the testnet"),
+            (
+                error([&testnet_path, change], &[], Bitcoin, Taproot),
+                "has the coin type 1', but its network uses 0'",
+            ),
+            (
+                error([&short_path, change], &[], Bitcoin, Taproot),
+                "has 3 steps, but the key is at depth 4",
+            ),
             // As with keys that have no branch
             (error([receiving; 2], &[], Bitcoin, Taproot), "is the same"),
             (

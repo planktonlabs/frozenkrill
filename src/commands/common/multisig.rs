@@ -177,8 +177,8 @@ pub(crate) fn multisig_core_open(
 /// Refuses a key whose origin belongs to another script type, because other wallets would look for
 /// the coins of this multisig at another path. A key without an origin can't be checked.
 ///
-/// SegWit refuses the paths of Taproot: a BIP 86 account, or script type 3' under BIP 48. Taproot
-/// accepts only the latter.
+/// SegWit refuses the paths of Taproot: a BIP 86 account, or script type 3' after BIP 48. Taproot
+/// accepts only the latter, with the coin type and depth of the key.
 fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> anyhow::Result<()> {
     use ChildNumber::Hardened;
     let fits = match script_type {
@@ -212,6 +212,9 @@ fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> any
         fits,
         "The path of the key {key} isn't one for a {script_type} multisig"
     );
+    if let (ScriptType::Taproot, Some(network)) = (script_type, key.xkey_network()) {
+        wallet_description::ensure_origin_matches(key, network)?;
+    }
     Ok(())
 }
 
@@ -534,6 +537,47 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn taproot_key_origins_match_the_network_and_depth() -> anyhow::Result<()> {
+        const XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
+        const TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
+        const MASTER: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let tempdir = tempfile::tempdir()?;
+        let coin_type = "but its network uses";
+        for (index, (coin, key, says)) in [
+            (0, XPUB, None),
+            (1, TPUB, None),
+            (1, XPUB, Some(coin_type)),
+            (0, TPUB, Some(coin_type)),
+            (2, XPUB, Some(coin_type)),
+            (0, MASTER, Some("but the key is at depth 0")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = tempdir.path().join(index.to_string());
+            let origin = |script| format!("[7f4d5c70/48'/{coin}'/0'/{script}']");
+            create_file(format!("{}{key}/<0;1>/*", origin(3)).as_bytes(), &file)?;
+            let taproot = Some(ScriptType::Taproot);
+            let error = parse_multisig_input(theme.as_ref(), &term, &secp, taproot, &file)
+                .err()
+                .map(|e| e.to_string());
+            match (&error, says) {
+                (None, None) => {}
+                (Some(error), Some(says)) if error.contains(says) => {}
+                _ => panic!("{coin} {key}: expected {says:?}, got {error:?}"),
+            }
+            // SegWit keys like these were always accepted, and wallets with them must still open
+            let file = tempdir.path().join(format!("segwit{index}"));
+            create_file(format!("{}{key}/<0;1>/*", origin(2)).as_bytes(), &file)?;
+            let segwit = Some(ScriptType::SegwitNative);
+            parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &file)?;
         }
         Ok(())
     }

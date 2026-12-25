@@ -11,7 +11,7 @@ use std::{
 use frozenkrill_core::{
     anyhow,
     bitcoin::{
-        Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut, absolute::LockTime,
+        Amount, Psbt, TapSighashType, Transaction, TxIn, TxOut, absolute::LockTime, bip32::Xpub,
         secp256k1::Secp256k1, transaction,
     },
     log,
@@ -1098,6 +1098,9 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     const SIGNER_PASSWORD: &str = "Public-Frozenkrill-Example-42!";
     let temp = tempfile::tempdir()?;
     for (n, key) in KEYS.iter().enumerate() {
+        // Their depth has to fit the origin. It doesn't change the addresses
+        let mut key = Xpub::from_str(key)?;
+        key.depth = 4;
         let key = format!("[0000000{n}/48'/0'/0'/3']{key}/<0;1>/*");
         create_file(key.as_bytes(), &temp.path().join(format!("{n}.txt")))?;
     }
