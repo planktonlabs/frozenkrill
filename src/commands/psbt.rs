@@ -9,7 +9,11 @@ use frozenkrill_core::{
     },
     itertools::Itertools,
     log::{self, debug},
-    psbt::{SigningPsbt, SigningWallet, musig2::SecondRound, validate_for_signing, verified_fee},
+    psbt::{
+        SigningPsbt, SigningWallet,
+        musig2::{SecondRound, SpendPath},
+        validate_for_signing, verified_fee,
+    },
     wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet, ScriptType},
 };
 
@@ -154,7 +158,7 @@ pub(super) fn musig2_sign_core(
 ) -> anyhow::Result<()> {
     ensure!(wallet.has_signers(), "No signer is loaded");
     ensure!(
-        psbt.check_musig2(wallet, secp)? > 0,
+        psbt.check_musig2(wallet, SpendPath::Key, secp)? > 0,
         "This PSBT file has no input of this wallet"
     );
     ensure!(

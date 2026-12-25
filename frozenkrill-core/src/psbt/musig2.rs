@@ -1,19 +1,24 @@
-//! Signing for a MuSig2 multisig, `tr(musig(...)/branch/*)`, with the PSBT fields of BIP 373.
+//! Signing for a MuSig2 multisig, `tr(musig(...)/branch/*)`, with the PSBT fields of BIP 373, and by
+//! the script of a hybrid, `tr(musig(...)/branch/*,sortedmulti_a(...))`.
 //!
 //! The keys and the messages to sign come from the wallet and from the checked transaction. The
 //! PSBT only suggests address indexes, and brings the nonces and signatures of the other signers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    str::FromStr,
+};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::{
-    Psbt, ScriptBuf, TapSighashType, TxOut,
+    Psbt, Script, ScriptBuf, TapLeafHash, TapSighashType, TxOut,
+    bip32::ChildNumber,
     consensus::encode::serialize,
     hashes::Hash,
     psbt::{Input, PsbtSighashType, raw::Key},
-    secp256k1::{All, PublicKey, Secp256k1, schnorr},
+    secp256k1::{All, Message, PublicKey, Secp256k1, schnorr},
     sighash::{Prevouts, SighashCache},
-    taproot,
+    taproot::{self, ControlBlock, LeafVersion},
 };
 use log::{debug, warn};
 
@@ -24,7 +29,8 @@ use crate::{
 };
 
 use super::{
-    ErasedKeypair, SigningPsbt, sealed::SignatureCounts, spent_outputs, validate_for_signing,
+    ErasedKeypair, SigningPsbt, check_script, sealed::SignatureCounts, sign_verified,
+    spent_outputs, validate_for_signing,
 };
 
 const OUTPUT_PARTICIPANTS: u8 = 0x08;
@@ -33,6 +39,27 @@ pub(super) const PUBLIC_NONCE: u8 = 0x1b;
 pub(super) const PARTIAL_SIGNATURE: u8 = 0x1c;
 
 type Fields = BTreeMap<Key, Vec<u8>>;
+
+/// How to spend from a MuSig2 multisig
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendPath {
+    /// All the signers make a single signature with MuSig2
+    Key,
+    /// The required signers of a hybrid each sign for its script, in a single round
+    Script,
+}
+
+impl FromStr for SpendPath {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "key" => Ok(Self::Key),
+            "script" => Ok(Self::Script),
+            _ => bail!("Got unknown spend path: {s}, expected 'key' or 'script'"),
+        }
+    }
+}
 
 fn public_key(bytes: &[u8]) -> anyhow::Result<PublicKey> {
     ensure!(bytes.len() == 33, "a public key must have 33 bytes");
@@ -85,7 +112,11 @@ fn check_fields(psbt: &Psbt) -> anyhow::Result<()> {
 /// An input that spends an address of the wallet, and what has to be signed for it
 struct OwnedInput {
     index: usize,
+    /// Of the address, below the accounts of the signers
+    path: [ChildNumber; 2],
     key: SpendKey,
+    /// The only one of a hybrid
+    script: Option<ScriptBuf>,
     aggregate: PublicKey,
     sighash_type: TapSighashType,
     message: [u8; 32],
@@ -102,7 +133,7 @@ impl OwnedInput {
     }
 
     /// Refuses a PSBT that describes this address in another way than the wallet
-    fn check(&self, input: &Input) -> anyhow::Result<()> {
+    fn check(&self, input: &Input, secp: &Secp256k1<All>) -> anyhow::Result<()> {
         for field in participants(&input.unknown, PARTICIPANTS) {
             let (aggregate, participants) = field?;
             ensure!(
@@ -115,28 +146,82 @@ impl OwnedInput {
             input
                 .tap_internal_key
                 .is_none_or(|key| key == self.key.internal_key())
-                && input.tap_merkle_root.is_none()
-                && input.tap_scripts.is_empty(),
+                && input
+                    .tap_merkle_root
+                    .is_none_or(|root| Some(root) == self.key.merkle_root())
+                && input
+                    .tap_scripts
+                    .iter()
+                    .all(|(control_block, script)| self.is_our_script(control_block, script, secp)),
             "Input {} has another Taproot internal key or scripts, which the wallet doesn't have, refusing to sign",
             self.index
         );
         Ok(())
     }
 
-    /// Refuses nonces and signatures of our key for a script, which the output doesn't have. Those
-    /// of other keys are left alone.
-    fn check_no_script_fields(&self, input: &Input) -> anyhow::Result<()> {
+    /// Whether it's the script of the hybrid, with the proof that the output commits to it alone
+    fn is_our_script(
+        &self,
+        control_block: &ControlBlock,
+        (script, version): &(ScriptBuf, LeafVersion),
+        secp: &Secp256k1<All>,
+    ) -> bool {
+        self.script.as_ref() == Some(script)
+            && *version == LeafVersion::TapScript
+            && control_block.leaf_version == *version
+            && control_block.internal_key == self.key.internal_key()
+            && control_block.merkle_branch.is_empty()
+            && control_block.verify_taproot_commitment(
+                secp,
+                self.key.output_key().x_only_public_key().0,
+                script,
+            )
+    }
+
+    /// The sizes of the names of nonces and partial signatures for our key. Those of other keys are
+    /// left alone.
+    fn musig2_fields(&self, input: &Input) -> impl Iterator<Item = usize> {
         let output_key = self.key.output_key().serialize();
+        let fields = input.unknown.keys().filter(move |field| {
+            matches!(field.type_value, PUBLIC_NONCE | PARTIAL_SIGNATURE)
+                && field.key.get(33..66) == Some(&output_key)
+        });
+        fields.map(|field| field.key.len())
+    }
+
+    /// Refuses nonces and signatures of our key for a script, since no script of the wallet uses it
+    fn check_no_script_fields(&self, input: &Input) -> anyhow::Result<()> {
         ensure!(
-            !input.unknown.keys().any(|field| {
-                matches!(field.type_value, PUBLIC_NONCE | PARTIAL_SIGNATURE)
-                    && field.key.len() == 98
-                    && field.key[33..66] == output_key
-            }),
-            "Input {} has a MuSig2 nonce or signature for a script, which the wallet doesn't have",
+            self.musig2_fields(input).all(|size| size != 98),
+            "Input {} has a MuSig2 nonce or signature for a script, but the wallet uses MuSig2 only without scripts",
             self.index
         );
         Ok(())
+    }
+
+    /// Refuses to start spending by one path what others already sign by the other
+    fn check_path(&self, input: &Input, path: SpendPath) -> anyhow::Result<()> {
+        let index = self.index;
+        match path {
+            SpendPath::Key => {
+                ensure!(
+                    self.script.is_none() || input.tap_script_sigs.is_empty(),
+                    "Input {index} already has signatures for the script path. To use the key path, start again from the PSBT without them"
+                );
+                self.check_no_script_fields(input)
+            }
+            SpendPath::Script => {
+                ensure!(
+                    input.tap_key_sig.is_none() && self.musig2_fields(input).next().is_none(),
+                    "Input {index} already has MuSig2 nonces or signatures for the key path. To use the script path, start again from the PSBT without them"
+                );
+                ensure!(
+                    !input.tap_scripts.is_empty(),
+                    "Input {index} doesn't include its Taproot script, which is needed to spend with it. Export the PSBT again with the scripts of the wallet"
+                );
+                Ok(())
+            }
+        }
     }
 
     fn nonce(&self, input: &Input, participant: &PublicKey) -> anyhow::Result<PublicNonce> {
@@ -175,20 +260,29 @@ impl OwnedInput {
     }
 }
 
+fn leaf_hash(script: &Script) -> TapLeafHash {
+    TapLeafHash::from_script(script, LeafVersion::TapScript)
+}
+
+/// What a signature commits to: by the key path, or for a script
 fn message(
     psbt: &Psbt,
     prevouts: &[TxOut],
     index: usize,
+    script: Option<TapLeafHash>,
 ) -> anyhow::Result<(TapSighashType, [u8; 32])> {
     let sighash_type = match psbt.inputs[index].taproot_hash_ty()? {
         ty @ (TapSighashType::Default | TapSighashType::All) => ty,
         other => bail!("sighash type {other} doesn't commit to everything"),
     };
-    let sighash = SighashCache::new(&psbt.unsigned_tx).taproot_key_spend_signature_hash(
-        index,
-        &Prevouts::All(prevouts),
-        sighash_type,
-    )?;
+    let prevouts = Prevouts::All(prevouts);
+    let mut cache = SighashCache::new(&psbt.unsigned_tx);
+    let sighash = match script {
+        None => cache.taproot_key_spend_signature_hash(index, &prevouts, sighash_type)?,
+        Some(leaf) => {
+            cache.taproot_script_spend_signature_hash(index, &prevouts, leaf, sighash_type)?
+        }
+    };
     Ok((sighash_type, sighash.to_byte_array()))
 }
 
@@ -208,11 +302,18 @@ fn descriptor(wallet: &MultiSigWalletDescriptionV0, branch: u32) -> anyhow::Resu
 fn owned_inputs(
     psbt: &Psbt,
     wallet: &MultiSigWalletDescriptionV0,
+    path: SpendPath,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<(Vec<TxOut>, Vec<OwnedInput>)> {
     // Also if no input is of the wallet
-    descriptor(wallet, 0)?;
-    descriptor(wallet, 1)?;
+    for branch in [0, 1] {
+        let has_script = descriptor(wallet, branch)?.fallback_required().is_some();
+        ensure!(
+            path == SpendPath::Key || has_script,
+            "A {} MuSig2 multisig has no script to spend with fewer signers: all of them must sign by the key path",
+            wallet.configuration
+        );
+    }
     validate_for_signing(psbt)?;
     check_fields(psbt)?;
     let prevouts = spent_outputs(psbt).context("a spent output is missing")?;
@@ -223,21 +324,27 @@ fn owned_inputs(
             continue;
         };
         let descriptor = descriptor(wallet, branch)?;
-        let key = descriptor.spend_key(address, secp)?;
+        let (key, script) = descriptor.spend_key(address, secp)?;
         ensure!(
             key.script_pubkey() == spent.script_pubkey,
             "The MuSig2 key of input {index} doesn't match the output it spends"
         );
-        let (sighash_type, message) = message(psbt, &prevouts, index)?;
+        let leaf = match path {
+            SpendPath::Key => None,
+            SpendPath::Script => script.as_deref().map(leaf_hash),
+        };
+        let (sighash_type, message) = message(psbt, &prevouts, index, leaf)?;
         let input_to_sign = OwnedInput {
             index,
+            path: descriptor.path(address)?,
             key,
+            script,
             aggregate: descriptor.aggregate().public_key(),
             sighash_type,
             message,
         };
-        input_to_sign.check(input)?;
-        input_to_sign.check_no_script_fields(input)?;
+        input_to_sign.check(input, secp)?;
+        input_to_sign.check_path(input, path)?;
         owned.push(input_to_sign);
     }
     Ok((prevouts, owned))
@@ -246,13 +353,51 @@ fn owned_inputs(
 /// The keys of the loaded signers. One that was loaded twice is still a single signer.
 fn signers(
     wallet: &MultiSigWalletDescriptionV0,
+    path: &[ChildNumber],
     secp: &Secp256k1<All>,
-) -> BTreeMap<PublicKey, ErasedKeypair> {
+) -> anyhow::Result<BTreeMap<PublicKey, ErasedKeypair>> {
     let signers = wallet.inputs.signers.iter();
     signers
-        .map(|signer| signer.multisig_keypair(secp))
-        .map(|pair| (pair.0.public_key(), pair))
+        .map(|signer| {
+            let pair = signer.multisig_keypair(path, secp)?;
+            Ok((pair.0.public_key(), pair))
+        })
         .collect()
+}
+
+/// Signs by the script of a hybrid with every loaded signer.
+///
+/// The keys come from the wallet and the place of the address, never from the key origins of the
+/// PSBT, so that it also works for keys without an origin.
+fn sign_by_script(
+    psbt: &mut Psbt,
+    wallet: &MultiSigWalletDescriptionV0,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<usize> {
+    let (_, owned) = owned_inputs(psbt, wallet, SpendPath::Script, secp)?;
+    ensure!(wallet.has_signers(), "No signer is loaded");
+    let mut signatures = Vec::new();
+    for input in &owned {
+        let script = input.script.as_ref().context("a script is missing")?;
+        for pair in signers(wallet, &input.path, secp)?.values() {
+            let key = pair.0.x_only_public_key().0;
+            check_script(script, &key).map_err(|problem| {
+                anyhow!("Can't sign the script of input {}: {problem}", input.index)
+            })?;
+            let message = Message::from_digest(input.message);
+            let signature = taproot::Signature {
+                signature: sign_verified(&message, pair, &key, secp)?,
+                sighash_type: input.sighash_type,
+            };
+            signatures.push((input.index, (key, leaf_hash(script)), signature));
+        }
+    }
+    let signed = signatures.len();
+    for (index, key, signature) in signatures {
+        debug!("Signed input {index} with {} for its script", key.0);
+        psbt.inputs[index].tap_script_sigs.insert(key, signature);
+    }
+    Ok(signed)
 }
 
 /// Makes both rounds at once, with every signer loaded. The nonces never leave this function.
@@ -261,8 +406,8 @@ pub(crate) fn sign_with_all(
     wallet: &MultiSigWalletDescriptionV0,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<SignatureCounts> {
-    let (_, owned) = owned_inputs(psbt, wallet, secp)?;
-    let signers = signers(wallet, secp);
+    let (_, owned) = owned_inputs(psbt, wallet, SpendPath::Key, secp)?;
+    let signers = signers(wallet, &[], secp)?;
     let mut signatures = Vec::with_capacity(owned.len());
     for input in &owned {
         ensure!(
@@ -338,9 +483,9 @@ impl<'a> Ceremony<'a> {
         wallet: &'a MultiSigWalletDescriptionV0,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Self> {
-        let (prevouts, owned) = owned_inputs(psbt, wallet, secp)?;
+        let (prevouts, owned) = owned_inputs(psbt, wallet, SpendPath::Key, secp)?;
         ensure!(!owned.is_empty(), "No input of the PSBT is of this wallet");
-        let signers = signers(wallet, secp);
+        let signers = signers(wallet, &[], secp)?;
         ensure!(!signers.is_empty(), "No signer is loaded");
         for input in &owned {
             let fields = &psbt.inputs[input.index];
@@ -384,7 +529,10 @@ impl<'a> Ceremony<'a> {
     }
 
     /// Whether a PSBT is the one of the first round, with the nonces that were made there.
-    fn check(&self, psbt: &Psbt) -> anyhow::Result<()> {
+    ///
+    /// By now a hybrid may have signatures for its script. Bitcoin Core makes them together with its
+    /// nonces, and they are for the same transaction.
+    fn check(&self, psbt: &Psbt, secp: &Secp256k1<All>) -> anyhow::Result<()> {
         validate_for_signing(psbt)?;
         ensure!(
             serialize(&psbt.unsigned_tx) == self.transaction,
@@ -400,10 +548,11 @@ impl<'a> Ceremony<'a> {
         );
         for (input, nonces) in self.inputs.iter().zip(&self.nonces) {
             let fields = &psbt.inputs[input.index];
-            input.check(fields)?;
+            input.check(fields, secp)?;
             // It follows from the checks above, and is what will be signed
             ensure!(
-                message(psbt, &self.prevouts, input.index)? == (input.sighash_type, input.message),
+                message(psbt, &self.prevouts, input.index, None)?
+                    == (input.sighash_type, input.message),
                 "Input {} isn't the one of the first round",
                 input.index
             );
@@ -428,14 +577,14 @@ impl<'a> Ceremony<'a> {
         psbt: &mut SigningPsbt,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<SecondRound<'a>> {
-        self.check(&psbt.psbt).context(
+        self.check(&psbt.psbt, secp).context(
             "This PSBT can't be signed in the second round. The nonces were erased, so start again from the first round",
         )?;
         let sessions = match sessions(&self.inputs, &self.nonces, &psbt.psbt) {
             Ok(sessions) => sessions,
             Err(problem) => return Ok(SecondRound::Incomplete(Box::new(self), problem)),
         };
-        let signers = signers(self.wallet, secp);
+        let signers = signers(self.wallet, &[], secp)?;
         let mut signed = Vec::with_capacity(self.inputs.len());
         for ((input, nonces), (session, mut signatures)) in
             self.inputs.iter().zip(self.nonces).zip(sessions)
@@ -518,20 +667,26 @@ impl MultiSigWalletDescriptionV0 {
     /// Whether every signer of a MuSig2 multisig is loaded, so that one round is enough
     pub fn has_all_musig2_signers(&self, secp: &Secp256k1<All>) -> anyhow::Result<bool> {
         let participants = descriptor(self, 0)?.aggregate().participants();
-        let signers = signers(self, secp);
+        let signers = signers(self, &[], secp)?;
         Ok(participants.iter().all(|key| signers.contains_key(key)))
+    }
+
+    /// Whether this is a hybrid: a MuSig2 multisig that fewer signers can spend with a script
+    pub fn has_musig2_fallback(&self) -> bool {
+        descriptor(self, 0).is_ok_and(|d| d.fallback_required().is_some())
     }
 }
 
 impl SigningPsbt {
-    /// Checks a PSBT for a MuSig2 multisig and returns how many inputs belong to it. Only this warns
-    /// about the others, since signing repeats the checks.
+    /// Checks a PSBT for a MuSig2 multisig, to be spent by one of its paths, and returns how many
+    /// inputs belong to it. Only this warns about the others, since signing repeats the checks.
     pub fn check_musig2(
         &self,
         wallet: &MultiSigWalletDescriptionV0,
+        path: SpendPath,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        let (prevouts, owned) = owned_inputs(&self.psbt, wallet, secp)?;
+        let (prevouts, owned) = owned_inputs(&self.psbt, wallet, path, secp)?;
         for index in 0..prevouts.len() {
             if owned.binary_search_by_key(&index, |i| i.index).is_err() {
                 warn!("Not signing input {index}: it doesn't belong to the opened wallet");
@@ -550,6 +705,22 @@ impl SigningPsbt {
         let ceremony = Ceremony::start(&mut self.psbt, wallet, secp)?;
         self.record_musig2();
         Ok(ceremony)
+    }
+
+    /// Signs by the script of a hybrid MuSig2 multisig, in a single round, and returns the number of
+    /// signatures. The user must have reviewed the PSBT before.
+    pub fn sign_musig2_script(
+        &mut self,
+        wallet: &MultiSigWalletDescriptionV0,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<usize> {
+        let signed = sign_by_script(&mut self.psbt, wallet, secp)?;
+        if let Some(v2) = &mut self.v2
+            && signed > 0
+        {
+            v2.record_signatures(&self.psbt);
+        }
+        Ok(signed)
     }
 
     fn record_musig2(&mut self) {

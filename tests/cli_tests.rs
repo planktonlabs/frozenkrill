@@ -1161,17 +1161,11 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         }
         Ok(())
     };
-    let not_all = [
-        "--script-type",
-        "taproot-musig2",
-        "1-of-2",
-        "a.json",
-        "b.json",
-    ];
-    run_taproot(dir, "multisig-generate", &not_all)?.expect("needs the signatures of all")?;
+    let alone = ["--script-type", "taproot-musig2", "1-of-1", "a.json"];
+    run_taproot(dir, "multisig-generate", &alone)?.expect("needs at least two signers")?;
     // Refused before the question about keyfiles
     for command in ["singlesig-generate", "singlesig-batch-generate-export"] {
-        run_taproot(dir, command, &not_all[..2])?.expect("is only for multisigs")?;
+        run_taproot(dir, command, &alone[..2])?.expect("is only for multisigs")?;
     }
 
     let mut s = run_taproot(dir, "interactive", &[])?;
@@ -1431,9 +1425,16 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     // The script type comes before the signers, so a wrong one can be replaced
     run(&[
         ("Pick an option", "j\n"),
-        ("Other", "\n"),
+        ("Other", "jj\n"),
+        ("How many total signatures", "1\n"),
+        ("How many required signatures", "1\n"),
         ("Pick an address type", "jj\n"),
-        ("needs the signatures of all", ""),
+        ("needs at least two signers", ""),
+        ("Pick an address type", ""),
+    ])?;
+    run(&[
+        ("Pick an option", "j\n"),
+        ("Other", "\n"),
         ("Pick an address type", "j\n"),
         ("(1/3)", "jjjj\n"),
         ("is the public info of a segwit-native wallet", ""),
