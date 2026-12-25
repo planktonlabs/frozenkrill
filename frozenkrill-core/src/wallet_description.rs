@@ -943,7 +943,8 @@ impl MultiSigWalletDescriptionV0 {
             script_type,
         )?;
         Self::validate_descriptors(
-            &[&change_descriptor, &receiving_descriptor],
+            &receiving_descriptor,
+            &change_descriptor,
             &configuration,
             &inputs.signers,
             network,
@@ -971,7 +972,8 @@ impl MultiSigWalletDescriptionV0 {
             ms_ddpk_to_dpks(&receiving_descriptor, &configuration, &script_type)?;
         let change_descriptors = ms_ddpk_to_dpks(&change_descriptor, &configuration, &script_type)?;
         Self::validate_descriptors(
-            &[&change_descriptor, &receiving_descriptor],
+            &receiving_descriptor,
+            &change_descriptor,
             &configuration,
             &signers,
             network,
@@ -1087,7 +1089,8 @@ impl MultiSigWalletDescriptionV0 {
     }
 
     fn validate_descriptors(
-        values: &[&OutputDescriptor],
+        receiving: &OutputDescriptor,
+        change: &OutputDescriptor,
         configuration: &MultisigType,
         signers: &[SingleSigWalletDescriptionV0],
         network: Network,
@@ -1099,33 +1102,40 @@ impl MultiSigWalletDescriptionV0 {
             signers.len(),
             configuration.total
         );
-        let mut all_public_keys = HashSet::new();
-        for v in values {
-            for key in ms_ddpk_to_dpks(v, configuration, script_type)? {
-                // SegWit files that break these two rules can exist, and must still open
-                if *script_type == ScriptType::Taproot {
-                    ensure!(
-                        key.xkey_network().is_none_or(|kind| kind == network.into()),
-                        "The key {key} isn't for the {network} network"
-                    );
-                    ensure!(
-                        !all_public_keys.contains(&key),
-                        "The key {key} is the same for receiving and change addresses. It should end with /<0;1>/*"
-                    );
-                }
-                all_public_keys.insert(key);
+        let receiving = ms_ddpk_to_dpks(receiving, configuration, script_type)?;
+        let change = ms_ddpk_to_dpks(change, configuration, script_type)?;
+        // SegWit files that break these two rules can exist, and must still open
+        if *script_type == ScriptType::Taproot {
+            for key in receiving.iter().chain(&change) {
+                ensure!(
+                    key.xkey_network().is_none_or(|kind| kind == network.into()),
+                    "The key {key} isn't for the {network} network"
+                );
+            }
+            if let Some(key) = receiving.intersection(&change).next() {
+                bail!(
+                    "The key {key} is the same for receiving and change addresses. It should end with /<0;1>/*"
+                );
             }
         }
         for signer in signers {
             signer.ensure_script_type(*script_type)?;
-            for descriptor in [
-                signer.receiving_multisig_public_descriptor(),
-                signer.change_multisig_public_descriptor(),
+            for (branch, keys, key) in [
+                (
+                    "receiving",
+                    &receiving,
+                    signer.receiving_multisig_public_descriptor(),
+                ),
+                (
+                    "change",
+                    &change,
+                    signer.change_multisig_public_descriptor(),
+                ),
             ] {
-                anyhow::ensure!(
-                    all_public_keys.contains(&descriptor),
-                    "Wrong signer added: descriptor public key {descriptor} not found on list {}",
-                    all_public_keys.iter().join(", ")
+                ensure!(
+                    keys.contains(&key),
+                    "Wrong signer added: descriptor public key {key} not found on the {branch} list {}",
+                    keys.iter().join(", ")
                 );
             }
         }
@@ -2372,9 +2382,10 @@ mod tests {
             &format!("tr({owner}"),
         );
         let spendable = OutputDescriptor::from_str(spendable.split('#').next().unwrap())?;
-        let error = |values: &[&_], signers: &[_], network, script_type| {
+        let error = |[receiving, change]: [&_; 2], signers: &[_], network, script_type| {
             MultiSigWalletDescriptionV0::validate_descriptors(
-                values,
+                receiving,
+                change,
                 &configuration,
                 signers,
                 network,
@@ -2382,30 +2393,69 @@ mod tests {
             )
             .map_or_else(|e| e.to_string(), |()| "accepted".into())
         };
-        let ours = &[receiving, change];
+        let ours = [receiving, change];
         for (error, says) in [
             (error(ours, &signers, Bitcoin, Taproot), "accepted"),
             (error(ours, &stranger, Bitcoin, Taproot), "Wrong signer"),
             (error(ours, &[], Bitcoin, SegwitNative), "Expected Wsh"),
             (error(ours, &[], Testnet, Taproot), "isn't for the testnet"),
-            // A signer has keys in both branches
-            (error(&[change], &signers, Bitcoin, Taproot), "Wrong signer"),
-            (
-                error(&[receiving], &signers, Bitcoin, Taproot),
-                "Wrong signer",
-            ),
             // As with keys that have no branch
-            (error(&[receiving; 2], &[], Bitcoin, Taproot), "is the same"),
+            (error([receiving; 2], &[], Bitcoin, Taproot), "is the same"),
             (
-                error(&[&spendable, change], &[], Bitcoin, Taproot),
+                error([&spendable, change], &[], Bitcoin, Taproot),
                 "isn't the unspendable",
             ),
             (
-                error(&[receiving, &spendable], &[], Bitcoin, Taproot),
+                error([receiving, &spendable], &[], Bitcoin, Taproot),
                 "isn't the unspendable",
             ),
         ] {
             assert!(error.contains(says), "{says}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signers_need_their_own_keys_in_each_branch() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let configuration = MultisigType::new(2, 2)?;
+        for script_type in [ScriptType::SegwitNative, ScriptType::Taproot] {
+            let [a, b, c] = [0, 1, 2].map(|seed| {
+                signer(seed, Network::Bitcoin, script_type, &secp).expect("a valid signer")
+            });
+            let (receiving, change) = (
+                SingleSigWalletDescriptionV0::receiving_multisig_public_descriptor,
+                SingleSigWalletDescriptionV0::change_multisig_public_descriptor,
+            );
+            let (ours, other) = ([receiving(&a), receiving(&b)], [change(&a), change(&b)]);
+            // The signer in only one of the descriptors
+            let ours_without_a = [receiving(&c), receiving(&b)];
+            let other_without_a = [change(&c), change(&b)];
+            for (receiving, change, missing) in [
+                (&ours, &other, None),
+                (&other, &ours, Some("receiving")),
+                (&ours, &other_without_a, Some("change")),
+                (&ours_without_a, &other, Some("receiving")),
+            ] {
+                let inputs = MultisigInputs {
+                    receiving_descriptors: receiving.iter().cloned().collect(),
+                    change_descriptors: change.iter().cloned().collect(),
+                    signers: vec![a.clone()],
+                };
+                let wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+                    inputs,
+                    configuration,
+                    Network::Bitcoin,
+                    script_type,
+                );
+                let error = wallet.err().map(|e| e.to_string());
+                let says = missing.map(|branch| format!("not found on the {branch} list"));
+                match (&error, &says) {
+                    (None, None) => {}
+                    (Some(error), Some(says)) if error.contains(says) => {}
+                    _ => panic!("{script_type}: expected {says:?}, got {error:?}"),
+                }
+            }
         }
         Ok(())
     }
