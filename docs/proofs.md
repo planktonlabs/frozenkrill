@@ -29,6 +29,10 @@ Rust wallet and its release builds have no dependency on these tools.
   This holds by the model's definition, which copies how both singlesig
   signing commands pick the wallet.
 
+The proofs say nothing about MuSig2: the model has no nonces, partial signatures
+or second round. Its signing starts with the same guard, but the checks of the
+second round are only tested.
+
 These are proofs about Lean definitions. Tests and the fuzzer below tie the
 guard, the signing rule and the v2 update to the Rust code; the change and
 duress models were checked by reading the code. IDs, commitments and successful
@@ -119,11 +123,22 @@ file is written, four in the choice of the inputs to sign, six in the checks of 
 script before signing, four in the choice and use of its key, two in the v2
 write-back and one in the signature count of the command line.
 
+They also catch 55 faults in MuSig2 multisigs: 15 in the keys, signers and text
+of its descriptors, one in the checks of the first round and nine in those of the
+second, six in what a PSBT says about the keys or how it names its fields, four in
+the choice of the inputs to sign, four in the derivation of the keys, five in the
+v2 write-back, four in the use of nonces (one doesn't compile), two in the signers
+of a single round, one in the sighash type of the signature and four in the
+command line. The official vectors of BIPs 327, 328, 373 and 390 are part of the
+tests, except six of BIP 327 that the library can't run: four with messages that
+aren't 32 bytes long, one with a used nonce and one with a signer that isn't a
+participant.
+
 The generator only writes well-formed maps, so map framing is left to Kani.
-It does not cover signing with SegWit multisig wallets, wrong Taproot key data
-or scripts, existing signatures, or global extended keys. The review suite tests
-the Taproot ones, and that neither kind of multisig signs the other coins of its
-signers.
+It does not cover signing with SegWit or MuSig2 multisig wallets, wrong Taproot
+key data or scripts, existing signatures, or global extended keys. The review
+suite tests the Taproot ones, both rounds of MuSig2, and that no kind of multisig
+signs the other coins of its signers.
 
 ## Bounded Rust checks
 
