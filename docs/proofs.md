@@ -132,12 +132,13 @@ in the use of nonces and the participants of a session (one doesn't compile), tw
 the signers of a single round, one in the sighash type of the signature and eleven
 in the command line.
 
-The k-of-n MuSig2 multisigs, which also have a script, have 35 more faults, and the
+The k-of-n MuSig2 multisigs, which also have a script, have 44 more faults, and the
 tests catch them all: two leave the script out of the key, six are in the text of
 their descriptors, two in their codec, two in the comparison of k with the
-configuration of the wallet, four in the check of the scripts that a PSBT gives, five
-in keeping both ways to spend apart, seven in the signatures for the script and seven
-in the command line.
+configuration of the wallet, two in the count of the opened signers, four in the check
+of the scripts that a PSBT gives, five in keeping both ways to spend apart, four in what
+the script path does with nonces and other MuSig2 fields, seven in the signatures for
+the script, one in the v2 write-back of the second round and nine in the command line.
 
 The official vectors of BIPs 327, 328, 373 and 390 are part of the tests, except six of
 BIP 327 that the library can't run: four with messages that aren't 32 bytes long, one

@@ -61,7 +61,12 @@ The same file signs for the script of a hybrid, in one round:
 - The keys that sign come from the opened signers and the address, not from the origins in the PSBT. So it also works for keys without an origin.
 - Each signature (`0x14`) is verified before any of them is added, and clears the flags of a PSBT version 2 that allow changes.
 
-A hybrid isn't signed in both ways at once. The script path refuses inputs with a key path signature, nonce or partial signature of the wallet, and the first round refuses those with signatures for the script. The second round doesn't, since Bitcoin Core adds them together with its nonces. They are for the same transaction that is checked again there, so they allow nothing that the signers haven't agreed to.
+`multisig-open` doesn't sign a hybrid in both ways at once:
+- The script path refuses inputs with a final or partial signature of the wallet's key, or with any nonce or partial signature of that key for a script. It leaves well-formed public nonces (`0x1b`) for the key path as they are, also in a PSBT version 2: they sign nothing, and Bitcoin Core always adds them together with its signatures for the script.
+- The first round of the key path refuses inputs with signatures for the script (`0x14`).
+- The second round accepts them, since Bitcoin Core adds them together with its nonces. It keeps them in the PSBT for other programs, but neither verifies nor uses them to sign by the key path.
+
+`singlesig-open` doesn't know the wallet, so it has none of these rules.
 
 ## Signing with a multisig
 

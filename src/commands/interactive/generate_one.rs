@@ -182,7 +182,7 @@ fn explain_musig2(configuration: &MultisigType) {
     );
     if required < total {
         eprintln!(
-            "If some of them aren't available, any {required} can still recover the coins with a script, which costs more."
+            "If some of them aren't available, any {required} can still spend with a script, which costs more. It has no timelock, so they can do that at any time without the others."
         );
     } else {
         eprintln!(

@@ -125,7 +125,7 @@ $ frozenkrill multisig-generate --script-type taproot-musig2 --encrypted-wallet-
 What happens if a signer is lost depends on how many are required:
 
 - If all of them are (2-of-2, 3-of-3 and so on), the shared key is the only way to spend. **If one signer is lost, the coins are lost.** The descriptors look like `tr(musig(...)/0/*)`.
-- If fewer are (2-of-3, 3-of-5 and so on), the multisig is a hybrid. All the signers can spend with the shared key and, if some of them aren't available, any 2 of the 3 can [spend with a script](#signing-a-hybrid-with-its-script). That costs more and shows others that it's a multisig. The descriptors look like `tr(musig(...)/0/*,sortedmulti_a(2,...))`.
+- If fewer are (2-of-3, 3-of-5 and so on), the multisig is a hybrid. All the signers can spend with the shared key and, if some of them aren't available, any 2 of the 3 can [spend with a script](#signing-a-hybrid-with-its-script). That costs more and shows others that it's a multisig. **The script has no timelock**: that number of signers can use it at any time, without asking the others. In a 1-of-n, any single signer can spend everything alone. The descriptors look like `tr(musig(...)/0/*,sortedmulti_a(2,...))`.
 
 Bitcoin Core 32 supports both. Check that your watch-only wallet does too, and shows the same addresses, before sending funds.
 
@@ -166,7 +166,7 @@ Otherwise it takes two rounds, and each signer's frozenkrill **must stay open be
 3. The first signer enters the path of `payment_round1_round1.psbt`. This saves `payment_signed.psbt` with a partial signature.
 4. The second signer enters the path of `payment_signed.psbt`. This saves `payment_round1_signed.psbt` with the final signature.
 
-With more signers, pass the file along in the same way: once around for the nonces and once for the signatures. The signers can also work in parallel from the same file, if another program combines their files after each round (`combinepsbt` in Bitcoin Core). Use `--round1-psbt-output-file` to choose the name of the first file. It's refused if all the signers are loaded, since there is only one round then. Bitcoin Core can also be one of the signers. With a hybrid it signs for the script together with its nonces, and the first round refuses a PSBT that has signatures for the script. So let it go last in the first round, or work in parallel.
+With more signers, pass the file along in the same way: once around for the nonces and once for the signatures. The signers can also work in parallel from the same file, if another program combines their files after each round (`combinepsbt` in Bitcoin Core). Use `--round1-psbt-output-file` to choose the name of the first file. It's refused if all the signers are loaded, since there is only one round then. Bitcoin Core can also be one of the signers. With a hybrid it signs for the script together with its nonces, and the first round refuses a PSBT that has signatures for the script. So let it go last in the first round, or work in parallel from the same file and combine the results (`combinepsbt`).
 
 A signer opened alone with `singlesig-open` can't sign with MuSig2.
 
@@ -188,8 +188,9 @@ The signers can go in any order, load several at once with more `-i`, or sign th
 
 - `--spend-path key` is the default and means the shared key. `--spend-path script` is refused if the multisig isn't a hybrid, and together with `--round1-psbt-output-file`. `segwit-native` and `taproot` multisigs have no choice, so they refuse the option.
 - The PSBT must have the script and its control block (`tap_scripts`). Bitcoin Core and other wallets add them when they know the descriptor. If the script isn't the wallet's, or there are others, nothing is signed.
-- A PSBT is signed in one way or the other. If it already has nonces or signatures of the shared key, `--spend-path script` refuses it, and `--spend-path key` refuses to start with one that has signatures for the script. Go back to the PSBT from before them. If Bitcoin Core is one of the signers, it must go last here too, because it always adds a nonce.
-- A signer opened alone with `singlesig-open` can also sign for the script if the PSBT has the origin of its key, but it shows the multisig's change as **Output**.
+- A PSBT is signed in one way or the other. If it already has final or partial signatures of the shared key, `--spend-path script` refuses it, and `--spend-path key` refuses to start with one that has signatures for the script. Go back to the PSBT from before them.
+- Bitcoin Core can be one of the signers, in any order. It also adds a nonce for the shared key, which `--spend-path script` leaves as it is.
+- A signer opened alone with `singlesig-open` can also sign for the script if the PSBT has the origin of its key. Prefer `multisig-open --spend-path script`: `singlesig-open` shows the multisig's change as **Output**, and it **also signs the signer's personal coins** if the same PSBT spends them.
 
 ## Recovering the seed phrase
 
