@@ -5,7 +5,7 @@ use frozenkrill_core::random_generation_utils::*;
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     MultisigInputs, PaddingParams,
-    anyhow::{self, Context},
+    anyhow::{self, Context, ensure},
     bip39::Mnemonic,
     bitcoin::{
         Network,
@@ -31,7 +31,8 @@ use frozenkrill_core::wallet_description::{
 };
 
 use crate::{
-    ENGLISH, InternetChecker, InternetCheckerImpl, ask_non_duress_password, ask_password,
+    ENGLISH, InternetChecker, InternetCheckerImpl, PASSWORD_ENV, ask_non_duress_password,
+    ask_password,
     commands::{
         common::{
             AddressGenerationParams, CONTEXT_CORRUPTION_WARNING, calculate_non_duress_output,
@@ -97,10 +98,7 @@ pub(crate) fn singlesig_core_generate(
     warn_difficulty_level(args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password)?;
 
     let duress_params = ask_non_duress_params(theme, term, args.duress_input_args)?;
     let salt = get_random_salt(&mut rng)?;
@@ -224,10 +222,7 @@ pub(crate) fn multisig_core_generate(
     )?
     .ensure_derivable(secp)?;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, None::<InternetCheckerImpl>))?;
+    let password = new_wallet_password(theme, term, None::<InternetCheckerImpl>, args.password)?;
     let salt = get_random_salt(&mut rng)?;
     let key = ui_derive_key(&password, args.keyfiles, &salt, args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
@@ -363,7 +358,36 @@ fn ask_non_duress_params(
     Ok(duress_params)
 }
 
-pub(crate) fn generate_ask_password(
+/// The password to encrypt a new wallet with: the given one, or else one that's asked for.
+///
+/// Only for new wallets. Those already encrypted with an empty password must still open.
+pub(crate) fn new_wallet_password(
+    theme: &dyn Theme,
+    term: &Term,
+    ic: Option<impl InternetChecker>,
+    given: Option<Arc<SecretString>>,
+) -> anyhow::Result<Arc<SecretString>> {
+    let Some(password) = given else {
+        return generate_ask_password(theme, term, ic);
+    };
+    let exposed = password.expose_secret();
+    ensure!(
+        !exposed.is_empty(),
+        "Refusing to encrypt a new wallet with an empty password. Check --password and the {PASSWORD_ENV} environment variable"
+    );
+    if std::env::var(PASSWORD_ENV).is_ok_and(|env| env == exposed) {
+        log::warn!(
+            "The new wallet will be encrypted with the password in the {PASSWORD_ENV} environment variable"
+        );
+    }
+    let score = zxcvbn::zxcvbn(exposed, &[]).score();
+    if score < zxcvbn::Score::Three {
+        log::warn!("This password is very weak (score of {score}, from 0 to 4)");
+    }
+    Ok(password)
+}
+
+fn generate_ask_password(
     theme: &dyn Theme,
     term: &Term,
     ic: Option<impl InternetChecker>,

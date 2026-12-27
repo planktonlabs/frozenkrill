@@ -201,6 +201,7 @@ struct GenerateCommon {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
@@ -450,6 +451,7 @@ struct CommonOpenArgs {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
@@ -548,6 +550,7 @@ struct InteractiveArgs {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
@@ -1186,5 +1189,20 @@ mod tests {
                 .to_string();
             assert_eq!(help, REENCODE_USE_TESTNET_HELP);
         }
+    }
+
+    #[test]
+    fn help_never_shows_the_value_of_an_environment_variable() {
+        fn check(cmd: &clap::Command) -> usize {
+            let args = cmd.get_arguments().filter(|a| a.get_env().is_some());
+            let checked = args
+                .inspect(|a| {
+                    let (cmd, arg) = (cmd.get_name(), a.get_id());
+                    assert!(a.is_hide_env_values_set(), "{cmd} --help shows {arg}");
+                })
+                .count();
+            checked + cmd.get_subcommands().map(check).sum::<usize>()
+        }
+        assert!(check(&cli_command()) > 0);
     }
 }

@@ -27,7 +27,7 @@ use frozenkrill_core::{
 };
 
 use crate::commands::{
-    common::singlesig::generate_singlesig_public_info, generate::core::generate_ask_password,
+    common::singlesig::generate_singlesig_public_info, generate::core::new_wallet_password,
 };
 use frozenkrill_core::wallet_description::{
     SinglesigJsonWalletDescriptionV0, WordCount, read_decode_wallet,
@@ -138,11 +138,7 @@ pub(super) fn core_batch_generate_export(
         fs::remove_file(path)
             .with_context(|| anyhow::anyhow!("failure deleting test file {path:?}"))?;
     }
-    let password = args
-        .password
-        .clone()
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password.clone())?;
 
     let non_duress_password = if args.enable_duress_wallet {
         Some(ask_non_duress_password(theme, term)?)

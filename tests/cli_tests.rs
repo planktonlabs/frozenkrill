@@ -1640,6 +1640,67 @@ fn test_multisig_keys_are_checked_before_the_password() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    for (name, key) in [
+        (
+            "1.txt",
+            "xpub6DkFAXWQ2dHxr7LX1ByDVebj6u3C5KSKTVXWkiVKb3tdYfh9t7FhXzvUVSxNSikoVTRb2bGjvYoW8PqYBReMeswi3megtqDwRCeVs3vxMeH",
+        ),
+        (
+            "2.txt",
+            "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2",
+        ),
+    ] {
+        std::fs::write(temp.path().join(name), format!("{key}/<0;1>/*"))?;
+    }
+    std::fs::write(temp.path().join("key"), "keyfile")?;
+    let run = |password: &str, args: &str| -> std::io::Result<(bool, String)> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_frozenkrill"))
+            .current_dir(temp.path())
+            .env("PASSWORD", password)
+            .arg("--disable-internet-check")
+            .args(args.split(' '))
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok((output.status.success(), log))
+    };
+
+    // A weak password only warns
+    let mut logs = String::new();
+    for args in [
+        "singlesig-generate --difficulty easy --keyfile key singlesig",
+        "multisig-generate --difficulty easy --keyfile key --encrypted-wallet-output-file multisig 2-of-2 1.txt 2.txt",
+    ] {
+        let (created, log) = run("weak", args)?;
+        assert!(created, "{args}: {log}");
+        logs += &log;
+    }
+    let files = std::fs::read_dir(temp.path())?.count();
+    let mut accepted = Vec::new();
+    for args in [
+        "singlesig-generate --difficulty easy --keyfile key new1",
+        "multisig-generate --difficulty easy --keyfile key --encrypted-wallet-output-file new2 2-of-2 1.txt 2.txt",
+        "singlesig-batch-generate-export --difficulty easy --keyfile key --wallets-quantity 1 new3",
+        "singlesig-open --difficulty easy --keyfile key --password weak singlesig reencode --difficulty easy --keyfile key new4",
+        "multisig-open --difficulty easy --keyfile key --password weak multisig reencode --difficulty easy --keyfile key new5",
+    ] {
+        let (created, log) = run("", args)?;
+        if created {
+            accepted.push(args);
+        } else {
+            assert!(log.contains("empty password"), "{args}: {log}");
+        }
+    }
+    assert!(accepted.is_empty(), "accepted by {accepted:#?}");
+    assert_eq!(std::fs::read_dir(temp.path())?.count(), files);
+    assert_eq!(logs.matches("password is very weak").count(), 2, "{logs}");
+    assert_eq!(logs.matches("PASSWORD environment").count(), 2, "{logs}");
+    Ok(())
+}
+
 /// A version 0 PSBT with one input and one output as version 2.
 #[cfg(feature = "cli_tests")]
 fn v2_of(psbt: &Psbt) -> anyhow::Result<Vec<u8>> {

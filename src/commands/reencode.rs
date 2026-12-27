@@ -29,7 +29,7 @@ use crate::{
     SinglesigReencodeArgs, WalletFileType,
     commands::{
         common::CONTEXT_CORRUPTION_WARNING,
-        generate::{core::generate_ask_password, inform_custom_generate_params},
+        generate::{core::new_wallet_password, inform_custom_generate_params},
     },
     get_derivation_key_spinner, handle_output_path, ui_derive_key, warn_difficulty_level,
 };
@@ -110,10 +110,7 @@ pub(crate) fn singlesig_core_reencode(
     warn_difficulty_level(&args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password)?;
     let salt = get_random_salt(&mut rng)?;
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
@@ -234,10 +231,7 @@ pub(crate) fn multisig_core_reencode(
     warn_difficulty_level(&args.difficulty);
     let output_file_path_encrypted = &args.output_file_path;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password)?;
     let salt = get_random_salt(&mut rng)?;
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
