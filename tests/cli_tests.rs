@@ -1701,6 +1701,25 @@ fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Resu
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn test_failed_write_leaves_no_wallet() -> frozenkrill_core::anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("key"), "keyfile")?;
+    // A file size limit makes the write fail halfway, like a full disk
+    let output = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_frozenkrill"))
+        .args("--disable-internet-check singlesig-generate --difficulty easy --keyfile key --password weak --min-additional-padding-bytes 5000 --max-additional-padding-bytes 6000 wallet".split(' '))
+        .current_dir(temp.path())
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{log}");
+    assert!(log.contains("failure saving encrypted wallet"), "{log}");
+    assert!(!temp.path().join("wallet").exists(), "partial wallet left");
+    Ok(())
+}
+
 /// A version 0 PSBT with one input and one output as version 2.
 #[cfg(feature = "cli_tests")]
 fn v2_of(psbt: &Psbt) -> anyhow::Result<Vec<u8>> {

@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     io::Read,
     path::{Path, PathBuf},
-    str::{FromStr, from_utf8},
+    str::{FromStr, Utf8Error, from_utf8},
     sync::Arc,
 };
 
@@ -254,8 +254,8 @@ pub(crate) fn parse_multisig_input(
                     receiving_descriptors.extend(receiving);
                     change_descriptors.extend(change);
                 }
-                Err(e) => {
-                    debug!("Failed to parse {i:?} as a simple multisig descriptor: {e:?}");
+                Err(key_error) => {
+                    debug!("Failed to parse {i:?} as a simple multisig descriptor: {key_error:?}");
                     match try_parse_input_as_coldcard_json(i) {
                         Ok((receiving, change)) => {
                             ensure!(
@@ -268,6 +268,11 @@ pub(crate) fn parse_multisig_input(
                         }
                         Err(e) => {
                             debug!("Failed to parse {i:?} as a coldcard json export: {e:?}");
+                            // An encrypted wallet is random bytes, never text
+                            ensure!(
+                                key_error.is::<Utf8Error>(),
+                                "{i:?} isn't a key ({key_error:#}), a Coldcard export ({e:#}) or a wallet"
+                            );
                             let e = EncryptedWalletDescription::from_path(i)?;
                             let v = loop {
                                 match ask_try_decrypt(i, &e, theme, term, secp) {
@@ -308,16 +313,30 @@ pub(crate) fn parse_multisig_input(
     })
 }
 
+const MAX_SIMPLE_DESCRIPTOR_BYTES: usize = 4096;
+
+/// Reads a key like `[origin]xpub/<0;1>/*`, or with `/0/*`, whose change path is then `/1/*`.
+///
+/// Any other ending is refused, because receiving and change would share the same addresses.
+/// The error is an [`Utf8Error`] if the file isn't text.
 fn try_parse_input_as_simple_descriptor(
     input: &Path,
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let mut input = buf_open_file(input)?;
-    let mut buffer = [0u8; 256]; // a valid descriptor is certainly less than 200 bytes
-    let n = input.read(&mut buffer)?;
-    let s = from_utf8(&buffer[0..n])?.trim();
-    let receiving = DescriptorPublicKey::from_str(&s.replace("/<0;1>/*", "/0/*"))?;
-    let change =
-        DescriptorPublicKey::from_str(&s.replace("/<0;1>/*", "/1/*").replace("/0/*", "/1/*"))?;
+    let mut buffer = Vec::new();
+    buf_open_file(input)?
+        .take(MAX_SIMPLE_DESCRIPTOR_BYTES as u64 + 1)
+        .read_to_end(&mut buffer)?;
+    let s = from_utf8(&buffer)?.trim();
+    ensure!(
+        buffer.len() <= MAX_SIMPLE_DESCRIPTOR_BYTES,
+        "it has more than {MAX_SIMPLE_DESCRIPTOR_BYTES} bytes"
+    );
+    let base = s
+        .strip_suffix("/<0;1>/*")
+        .or_else(|| s.strip_suffix("/0/*"))
+        .context("it must end with /<0;1>/* or /0/*")?;
+    let receiving = DescriptorPublicKey::from_str(&format!("{base}/0/*"))?;
+    let change = DescriptorPublicKey::from_str(&format!("{base}/1/*"))?;
 
     Ok((HashSet::from([receiving]), HashSet::from([change])))
 }
@@ -593,6 +612,41 @@ mod tests {
             let segwit = Some(ScriptType::SegwitNative);
             parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &file)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn keys_need_separate_receiving_and_change_paths() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let tempdir = tempfile::tempdir()?;
+        let file = tempdir.path().join("key");
+        let padding = " ".repeat(4096);
+        let mut wrong = Vec::new();
+        for (key, refused) in [
+            (XPUB.to_owned(), Some("must end with")),
+            (format!("{XPUB}/*"), Some("must end with")),
+            (format!("{XPUB}/1/*"), Some("must end with")),
+            (format!("{XPUB}/<1;0>/*"), Some("must end with")),
+            (format!("{XPUB}/0/*{padding}"), Some("4096 bytes")),
+            (format!("{}{XPUB}/0/*", &padding[..256]), None),
+            (format!("{}{XPUB}/<0;1>/*", &padding[..256]), None),
+        ] {
+            std::fs::write(&file, &key)?;
+            let input = parse_multisig_input(theme.as_ref(), &term, &secp, None, &file);
+            let ok = match (&input, refused) {
+                (Err(e), Some(reason)) => format!("{e:#}").contains(reason),
+                (Ok(input), None) => {
+                    let keys = |branch| [format!("{XPUB}/{branch}/*").parse().unwrap()].into();
+                    input.receiving_descriptors == keys(0) && input.change_descriptors == keys(1)
+                }
+                _ => false,
+            };
+            if !ok {
+                wrong.push((key.trim().to_owned(), input.err()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 
