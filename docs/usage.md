@@ -244,7 +244,7 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg show-secrets --ack
  > The above time is an estimate for modern cpus
  > It may take much longer on some platforms
  > This is our main protection against brute force attacks
-●●●●●● Key derivation finished in 37s                                                                                                                                                                                              
+●●●●●● Key derivation finished in 37s
 
 {
   "version": 0,
