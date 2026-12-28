@@ -4,7 +4,7 @@ use std::{collections::HashSet, str::FromStr, sync::Arc};
 use bitcoin::{
     Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt,
     absolute::LockTime,
-    bip32::{DerivationPath, Xpriv, Xpub},
+    bip32::{ChildNumber, DerivationPath, Xpriv, Xpub},
     consensus::{Decodable, Encodable, serialize},
     psbt::{
         Input,
@@ -666,7 +666,7 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
             "at the path 0/0/0/0/0/0/0/0/0/0/...",
             Box::new(|i| {
                 let (_, (_, path)) = i.tap_key_origins.values_mut().next().unwrap();
-                *path = vec![bitcoin::bip32::ChildNumber::from(0); 256].into();
+                *path = vec![ChildNumber::from(0); 256].into();
             }),
         ),
     ];
@@ -750,6 +750,26 @@ fn preview_tells_what_the_wallet_would_sign() -> anyhow::Result<()> {
     assert_eq!(
         preview.notes[0],
         "Input 0 can't be signed: it doesn't belong to the opened wallet"
+    );
+    psbt.inputs[4].bip32_derivation.clear();
+    let preview = SigningPsbt::from_bytes(&psbt.serialize())?.preview(&multisig, &secp)?;
+    assert_eq!(
+        preview.notes[4],
+        "Input 4 can't be signed: the PSBT names no key of this wallet for it"
+    );
+    // Endless problems would push the outputs off the screen
+    let endless: DerivationPath = vec![ChildNumber::from(0); 10_000].into();
+    for i in 1..=9 {
+        let key = SecretKey::from_slice(&[i; 32])?.public_key(&secp);
+        let origin = (ours.master_fingerprint, endless.clone());
+        psbt.inputs[0].bip32_derivation.insert(key, origin);
+    }
+    let preview = SigningPsbt::from_bytes(&psbt.serialize())?.preview(&ours, &secp)?;
+    let note = &preview.notes[0];
+    assert!(note.starts_with("Input 0 lacks a signature: the path 0/0/"));
+    assert!(
+        note.ends_with("and 6 more problems") && note.len() < 600,
+        "{note}"
     );
     Ok(())
 }

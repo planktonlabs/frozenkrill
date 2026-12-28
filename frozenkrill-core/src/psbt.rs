@@ -621,6 +621,17 @@ fn short(path: &DerivationPath) -> String {
     }
 }
 
+/// At most three problems of an input. Whoever wrote the PSBT may have made far more of them, to
+/// hide the outputs behind them.
+fn first_problems(mut problems: Vec<String>) -> String {
+    let more = problems.len().saturating_sub(3);
+    problems.truncate(3);
+    if more > 0 {
+        problems.push(format!("{more} more problems"));
+    }
+    problems.join(", and ")
+}
+
 /// Why none of the keys that an input names is ours to sign with.
 fn no_key_problem<'a>(
     key_groups: &[KeyGroup<'_>],
@@ -697,7 +708,8 @@ impl PsbtExt for Psbt {
                     .map(|key| Zeroizing::new(WExtendedPrivKey(key)));
                 let Some(derived) = derived else {
                     problems.push(format!(
-                        "the path {path} of its key {public_key} is invalid"
+                        "the path {} of its key {public_key} is invalid",
+                        short(path)
                     ));
                     continue;
                 };
@@ -991,7 +1003,13 @@ impl PsbtExt for Psbt {
             let mut problems = Vec::new();
             let counts = match self.signing_algorithm(i) {
                 _ if *coin == Coin::NotOurs => {
-                    Err(anyhow::anyhow!("it doesn't belong to the opened wallet"))
+                    let input = &self.inputs[i];
+                    // Without them nobody looked whose it is
+                    let origins = input.bip32_derivation.len() + input.tap_key_origins.len();
+                    Err(anyhow::anyhow!(match origins {
+                        0 => "the PSBT names no key of this wallet for it",
+                        _ => "it doesn't belong to the opened wallet",
+                    }))
                 }
                 Ok(SigningAlgorithm::Ecdsa) => self
                     .bip32_sign_ecdsa(key_groups, i, &mut cache, mode, &mut problems, secp)
@@ -1013,7 +1031,7 @@ impl PsbtExt for Psbt {
             });
             result.signed += counts.signed;
             result.added += counts.added;
-            let problems = problems.join(", and ");
+            let problems = first_problems(problems);
             if counts.signed == 0 {
                 result
                     .notes

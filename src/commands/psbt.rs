@@ -67,7 +67,16 @@ fn review_lines(
         let s = address
             .as_ref()
             .map(ToString::to_string)
-            .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
+            .unwrap_or_else(|_| {
+                // It can be long enough to push the other outputs off the screen
+                let script = output.script_pubkey.as_script().to_string();
+                match script.get(..200) {
+                    Some(start) if script.len() > 200 => {
+                        format!("{start}... ({} bytes)", output.script_pubkey.len())
+                    }
+                    _ => script,
+                }
+            });
         let address_type = match address.as_ref().map(|a| a.address_type()) {
             Ok(Some(address_type)) => address_type.to_string(),
             _ if output.script_pubkey.is_op_return() => "data".to_string(),
@@ -119,6 +128,7 @@ fn lock_times(tx: &Transaction) -> Vec<String> {
             lines.push(format!("Lock time: it can only be mined after {until}"));
         }
     }
+    let mut waits = Vec::new();
     for (index, input) in tx.input.iter().enumerate() {
         let wait = match input.sequence.to_relative_lock_time() {
             Some(relative::LockTime::Blocks(n)) if n.value() > 0 => format!("{} blocks", n.value()),
@@ -128,10 +138,15 @@ fn lock_times(tx: &Transaction) -> Vec<String> {
             _ => continue,
         };
         if tx.version >= Version::TWO {
-            lines.push(format!(
+            waits.push(format!(
                 "Lock time: it can only be mined {wait} after the coin of input {index}"
             ));
         }
+    }
+    let more = waits.len().saturating_sub(3);
+    lines.extend(waits.into_iter().take(3));
+    if more > 0 {
+        lines.push(format!("The coins of {more} more inputs have a lock time"));
     }
     lines
 }
@@ -204,11 +219,12 @@ pub(super) fn sign_core(
             return Ok(());
         }
     }
-    for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
-        eprintln!("{line}");
-    }
+    // There can be one for each input, and the outputs have to be right above the question
     for note in preview.notes {
         eprintln!("{note}");
+    }
+    for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
+        eprintln!("{line}");
     }
     eprintln!("The signed PSBT will be saved in binary format.");
     if dialoguer::Confirm::with_theme(theme)
@@ -579,6 +595,11 @@ mod tests {
             let says: Vec<_> = says.iter().map(|says| format!("{mined} {says}")).collect();
             assert_eq!(lines[3..], says);
         }
+        // The outputs stay in sight, however many inputs or bytes there are
+        let mut many = unusual.unsigned_tx.clone();
+        many.input = vec![many.input[0].clone(); 9];
+        let lines = lock_times(&many);
+        assert_eq!(lines[3..], ["The coins of 6 more inputs have a lock time"]);
         let outputs = &mut unusual.unsigned_tx.output;
         outputs[1].value = Amount::from_sat(34_000);
         let far = wallet.derive_change_addresses(150, 1, &secp)?;
@@ -591,6 +612,9 @@ mod tests {
         assert!(lines[0].contains("070707 (data): "), "{}", lines[0]);
         assert!(lines[1].starts_with("- 1: Change (index 150, beyond the first 100) tb1q"));
         assert!(lines[3].starts_with("WARNING: this fee is very high: 10% of the amount sent"));
+        unusual.unsigned_tx.output[0].script_pubkey = ScriptBuf::from(vec![0x6a; 5000]);
+        let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
+        assert!(lines[0].contains("... (5000 bytes) (data): ") && lines[0].len() < 300);
 
         // Another wallet can't sign, and says why before asking anything
         let other = Some(Arc::new(SecretString::new("other".into())));
