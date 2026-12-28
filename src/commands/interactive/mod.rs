@@ -236,6 +236,8 @@ pub(crate) fn ask_for_keyfiles_generate(
                     return Ok(Vec::new());
                 }
             } else {
+                // The new wallet needs them, too, whatever is saved after it
+                remember_picked_keyfiles(&chosen_files);
                 return Ok(chosen_files);
             }
         }

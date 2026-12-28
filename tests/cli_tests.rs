@@ -130,7 +130,13 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         s.expect(Eof)?;
         assert!(wallet_path.exists());
         assert!(public_info_path.exists());
-        assert!(nonduress_public_info_path.exists());
+        // It reveals the hidden wallet
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&nonduress_public_info_path)?.permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
         let info = SinglesigJsonWalletPublicExportV0::from_path(&public_info_path)?;
         let non_duress_info =
             SinglesigJsonWalletPublicExportV0::from_path(&nonduress_public_info_path)?;
@@ -777,6 +783,9 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     fs::copy("docs/examples/wallet.fk", temp.path().join("wallet.fk"))?;
     let reencoded_path = temp.path().join("wallet_reencoded");
     let new_password = "Super11Ultra&ReencodeTest!";
+    let keys = temp.path().join("keys");
+    fs::create_dir(&keys)?;
+    fs::write(keys.join("a"), "a keyfile")?;
 
     let mut s = run_cli_in(
         Some(temp.path()),
@@ -803,9 +812,9 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     s.expect("Pick an option")?;
     send_line(&mut s, "jjjj")?;
     s.expect("Do you want to pick one or more keyfiles?")?;
-    send(&mut s, "n")?;
-    s.expect("Continue without a keyfile?")?;
     send(&mut s, "y")?;
+    s.expect("Select the keyfiles")?;
+    send_line(&mut s, " ")?;
     s.expect("What's the type of the encrypted file?")?;
     send_line(&mut s, "")?;
     s.expect("Where to save the reencoded wallet?")?;
@@ -826,8 +835,14 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     send_password(&mut s, new_password)?;
     s.expect("Wallet saved to")?;
     s.expect("Select another action?")?;
-    send(&mut s, "n")?;
-    s.expect(Eof)?;
+    send(&mut s, "y")?;
+    s.expect("Pick an option")?;
+    send_line(&mut s, "j")?;
+    s.expect("Where to save the public info json?")?;
+    // Among the keyfiles of the new wallet, which wouldn't open anymore
+    send_line(&mut s, &("\x7f".repeat(300) + "keys/public.json"))?;
+    s.expect("is inside the keyfile directory")?;
+    drop(s);
     assert!(reencoded_path.exists());
 
     let exported_path = temp.path().join("public.json");
@@ -837,6 +852,8 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
         "singlesig-open",
         "--difficulty",
         "easy",
+        "--keyfile",
+        keys.display().to_string().as_str(),
         reencoded_path.display().to_string().as_str(),
         "export-public-info",
         "--quantity",
@@ -1007,7 +1024,12 @@ fn open_taproot_multisig(
     action: &[&str],
 ) -> anyhow::Result<Session> {
     println!("---> Opening {wallet} with signers {signers:?} for {action:?}");
-    let wallet = ["--keyfile", "a.json", wallet];
+    // Only the content of a keyfile matters
+    let keyfile = match dir.join("keys").is_dir() {
+        true => "keys",
+        false => "a.json",
+    };
+    let wallet = ["--keyfile", keyfile, wallet];
     let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
     let mut s = run_taproot(
         dir,
@@ -1316,12 +1338,16 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     assert!(!dir.join("n1.psbt").exists() && !dir.join("n2.psbt").exists());
 
     // The same with version 2, where one of the signers gets something else to sign
+    fs::create_dir(dir.join("keys"))?;
+    fs::copy(dir.join("a.json"), dir.join("keys/a"))?;
     let mut a = first_round("small", "a", "v2.psbt", "c1.psbt", "c2.psbt")?;
     let mut b = first_round(&public, "b", "c1.psbt", "d1.psbt", "d2.psbt")?;
     let mut cancelled = first_round(&public, "b", "c1.psbt", "e1.psbt", "e2.psbt")?;
     // The signature isn't lost if it can't be saved where it should be
     fs::write(dir.join("c2.psbt"), "something else")?;
     answer(&mut a, &[(NONCES, "d1.psbt\n")])?;
+    answer(&mut a, &[("Another place to save", "keys/c3.psbt\n")])?;
+    a.expect("is inside the keyfile directory")?;
     answer(&mut a, &[("Another place to save", "c3.psbt\n")])?;
     a.expect(Eof)?;
     let mut changed = SigningPsbt::open(&dir.join("d1.psbt"))?.as_psbt().clone();

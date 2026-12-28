@@ -39,7 +39,8 @@ const REENCODED_FILE_SUFFIX: &str = "_reencoded";
 const KNOWN_EXTENSIONS: [&str; 5] = ["psbt", "json", "txt", "fk", "wallet"];
 
 thread_local! {
-    /// The keyfiles and directories picked at a prompt to open wallets, all of them on this thread
+    /// The keyfiles and directories of the wallets that were opened or, if picked at a prompt, created.
+    /// All of them are on this thread
     static PICKED_KEYFILES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -47,8 +48,8 @@ pub(crate) fn remember_picked_keyfiles(keyfiles: &[String]) {
     PICKED_KEYFILES.with_borrow_mut(|picked| picked.extend_from_slice(keyfiles));
 }
 
-/// Refuses an output inside a directory of keyfiles that was picked at a prompt, which can happen
-/// after the output is known. Those of the command line are checked along with it.
+/// Refuses an output inside a directory of these keyfiles. They can be picked after the output is
+/// known, so it's checked again before anything is saved.
 pub(crate) fn ensure_outside_picked_keyfiles(output: &Path) -> anyhow::Result<()> {
     PICKED_KEYFILES.with_borrow(|picked| ensure_outside_keyfiles(picked, output))
 }

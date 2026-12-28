@@ -26,7 +26,7 @@ use crate::open_singlesig_wallet_non_interactive;
 
 use crate::{
     InternetChecker, MultisigOpenArgs, MultisigSignPsbtArgs, SignPsbtArgs, SinglesigOpenArgs,
-    handle_input_path, handle_output_path_outside,
+    handle_input_path, handle_output_path, handle_output_path_outside,
 };
 
 use super::common::{
@@ -343,12 +343,14 @@ pub(super) fn musig2_sign_core(
     };
     // The nonces are gone, so losing the signatures now would mean another ceremony
     let mut path = signed_psbt_output_file_path.to_path_buf();
-    while let Err(e) = psbt.save(&path) {
+    let mut saved = psbt.save(&path).map(|_| ());
+    while let Err(e) = saved {
         log::error!("Error saving the signed PSBT to {path:?}: {e:#}");
         path = dialoguer::Input::<String>::with_theme(theme)
             .with_prompt("Another place to save the signed PSBT")
             .interact_text_on(term)?
             .into();
+        saved = handle_output_path(&path).and_then(|path| psbt.save(&path).map(|_| ()));
     }
     log::info!("Saved signed PSBT to {path:?}");
     log::info!("{done}");

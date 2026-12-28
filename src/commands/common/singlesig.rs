@@ -13,7 +13,7 @@ use frozenkrill_core::{
     wallet_export::SinglesigJsonWalletPublicExportV0,
 };
 
-use super::wrong_key_help;
+use super::{remember_picked_keyfiles, wrong_key_help};
 use crate::{
     InternetChecker, SinglesigOpenArgs, ask_non_duress_password, ask_password, handle_input_path,
     ui_derive_key, ui_get_singlesig_wallet_description,
@@ -28,6 +28,7 @@ pub(crate) fn open_singlesig_wallet_non_interactive(
 ) -> anyhow::Result<(SingleSigWalletDescriptionV0, Option<Arc<SecretString>>)> {
     let input_file_path = handle_input_path(&args.common.wallet_input_file)?;
     let encrypted_wallet = read_decode_wallet(&input_file_path)?;
+    remember_picked_keyfiles(&args.common.keyfile);
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let password = args
         .common

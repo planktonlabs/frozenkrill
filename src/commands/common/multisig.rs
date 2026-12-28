@@ -39,7 +39,7 @@ use crate::{
         common::{
             ParsedWalletInputFile, PublicInfoInput,
             ask_try_open_again_multisig_parse_multisig_input, read_wallet_input,
-            singlesig::singlesig_core_open,
+            remember_picked_keyfiles, singlesig::singlesig_core_open,
         },
         interactive::{
             get_ask_difficulty,
@@ -67,17 +67,20 @@ pub(crate) fn open_multisig_wallet_non_interactive(
         ParsedWalletInputFile::PublicInfo(PublicInfoInput::MultisigJson(json)) => {
             MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(json)))
         }
-        ParsedWalletInputFile::Encrypted(input_wallet) => MultisigCoreOpenWalletParam::Encrypted {
-            input_wallet,
-            password: args
-                .common
-                .password
-                .clone()
-                .map(|s| SecretString::new(s.into()))
-                .map(Arc::new),
-            keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
-            difficulty: args.common.difficulty,
-        },
+        ParsedWalletInputFile::Encrypted(input_wallet) => {
+            remember_picked_keyfiles(&args.common.keyfile);
+            MultisigCoreOpenWalletParam::Encrypted {
+                input_wallet,
+                password: args
+                    .common
+                    .password
+                    .clone()
+                    .map(|s| SecretString::new(s.into()))
+                    .map(Arc::new),
+                keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
+                difficulty: args.common.difficulty,
+            }
+        }
     };
     // An encrypted wallet has yet to tell its script type, and refuses other signers when it opens
     let script_type = match &input_wallet {
