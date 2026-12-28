@@ -43,12 +43,28 @@ fn create<'a>(
         .and_then(|()| sync_parent_dir(output_file_path));
     if let Err(e) = written {
         // Files are never replaced, so one that may be lost or partial would block another attempt
-        if let Err(e) = std::fs::remove_file(output_file_path) {
+        if !is_still_at(&f, output_file_path) {
+            log::warn!("Not removing {output_file_path:?}, which was replaced meanwhile");
+        } else if let Err(e) = std::fs::remove_file(output_file_path) {
             log::warn!("Failure removing the incomplete file {output_file_path:?}: {e}");
         }
         return Err(e);
     }
     Ok(output_file_path)
+}
+
+/// Whether the path still leads to this file, and not to one that another program put there.
+#[cfg(unix)]
+fn is_still_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    let there = std::fs::symlink_metadata(path).map(id);
+    there.is_ok_and(|there| file.metadata().map(id).is_ok_and(|ours| ours == there))
+}
+
+#[cfg(not(unix))]
+fn is_still_at(_: &File, _: &Path) -> bool {
+    true
 }
 
 /// Syncing a new file doesn't sync its name, which is in the directory.

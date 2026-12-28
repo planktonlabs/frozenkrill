@@ -108,10 +108,15 @@ pub(super) fn core_batch_generate_export(
     let difficulty = args.difficulty;
     let mut name_salt = [0u8; KEY_SIZE];
     rng.fill_bytes(&mut name_salt);
-    let (output_dir, output_prefix) = match output_prefix.trim() {
-        "" => (Path::new(""), "".into()),
-        dir if Path::new(dir).is_dir() => (Path::new(dir), "".into()),
-        other => (Path::new(""), format!("{other}_")),
+    let trimmed = output_prefix.trim();
+    // The name of a directory can start or end with a space
+    let dir = [output_prefix, trimmed]
+        .into_iter()
+        .find(|dir| Path::new(dir).is_dir());
+    let (output_dir, output_prefix) = match (dir, trimmed) {
+        (Some(dir), _) => (Path::new(dir), "".into()),
+        (None, "") => (Path::new(""), "".into()),
+        (None, prefix) => (Path::new(""), format!("{prefix}_")),
     };
     use frozenkrill_core::rayon::prelude::*;
     let pb = Arc::new(get_prefixed_progress_bar(
@@ -334,7 +339,11 @@ pub(super) fn core_batch_generate_export(
         Ok(decrypted_read_wallets)
     };
     let decrypted_read_wallets = read_again().inspect_err(|_| remove_unchecked(&output_paths))?;
-    let mut saved_paths = output_paths.clone();
+    // They are good wallets, even if the public info can't be saved
+    for path in &output_paths {
+        log::info!("Saved {:?}", path.absolutize()?);
+    }
+    let mut public_paths = Vec::new();
     if !args.disable_public_info_export {
         let pb = Arc::new(get_prefixed_progress_bar(
             wallets_quantity,
@@ -380,7 +389,7 @@ pub(super) fn core_batch_generate_export(
         for (public_info, output_path) in public_infos.into_iter().zip(&output_paths) {
             let output_path = from_wallet_to_public_info_json_path(output_path)?;
             create_file(&public_info, &output_path)?;
-            saved_paths.push(output_path);
+            public_paths.push(output_path);
         }
         pb.finish_using_style();
         if let Some(non_duress_public_infos) = non_duress_public_infos {
@@ -395,7 +404,7 @@ pub(super) fn core_batch_generate_export(
                     &from_wallet_to_public_info_json_path(output_path)?,
                 )?;
                 create_private_file(&public_info, &output_path)?;
-                saved_paths.push(output_path);
+                public_paths.push(output_path);
             }
             pb.finish_using_style();
         }
@@ -403,7 +412,7 @@ pub(super) fn core_batch_generate_export(
             "Note: public information (containing xpub, receiving addresses and other params) have a .json extension. The encrypted wallets have no extension"
         );
     }
-    for path in saved_paths {
+    for path in public_paths {
         log::info!("Saved {:?}", path.absolutize()?);
     }
     inform_custom_generate_params(keyfiles, difficulty, args.enable_duress_wallet);

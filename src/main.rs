@@ -1420,13 +1420,25 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
         let path = dir.path().to_str().unwrap();
-        let args = ["--wallets-quantity=1", &keyfile, path];
+        // The names of two directories can differ by a space only
+        let spaced = &format!("{path}/ vault ");
+        std::fs::create_dir(spaced)?;
+        std::fs::create_dir(spaced.trim_end())?;
+        let args = ["--wallets-quantity=1", &keyfile, spaced];
         run(
             false,
             &[&["singlesig-batch-generate-export"], &OPTIONS[..], &args].concat(),
         )?;
+        let files = std::fs::read_dir(spaced)?.collect::<Result<Vec<_>, _>>()?;
         // The wallet and its public info
-        assert_eq!(std::fs::read_dir(path)?.count(), 2);
+        assert_eq!(files.len(), 2);
+        #[cfg(unix)]
+        for file in files {
+            use std::os::unix::fs::PermissionsExt;
+            let public = file.path().extension().is_some();
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(mode == 0o600, !public, "{file:?}");
+        }
         Ok(())
     }
 
