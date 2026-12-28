@@ -2,7 +2,7 @@ use std::{str::FromStr, sync::Arc};
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    anyhow::{self, Context},
+    anyhow::{self, Context, ensure},
     bitcoin::{
         Amount,
         secp256k1::{All, Secp256k1},
@@ -17,12 +17,14 @@ use crate::ShowReceivingQrCodeArgs;
 
 use super::common::double_check_non_duress_password;
 
+/// Without a unit it isn't clear whether 1500 are satoshis or bitcoins
 pub(super) fn parse_amount(s: &str) -> anyhow::Result<Amount> {
     let s = s.trim();
-    match s.parse::<f64>() {
-        Ok(v) => Ok(Amount::from_btc(v)?),
-        Err(_) => Ok(Amount::from_str(s)?),
-    }
+    ensure!(
+        s.parse::<f64>().is_err(),
+        "{s} has no unit, use for example \"1500 sats\" or \"0.1 BTC\""
+    );
+    Ok(Amount::from_str(s)?)
 }
 
 pub(crate) fn show_receiving_qr_code_parse_args(
@@ -102,4 +104,25 @@ fn print_qr_info(
         println!("Amount: {amount}")
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts_need_a_unit() -> anyhow::Result<()> {
+        for (text, sats) in [
+            ("1500 sats", 1500),
+            ("0.1 BTC", 10_000_000),
+            (" 2.3 btc ", 230_000_000),
+        ] {
+            assert_eq!(parse_amount(text)?.to_sat(), sats, "{text}");
+        }
+        for text in ["1500", " 0.1 ", "1e3"] {
+            let error = parse_amount(text).unwrap_err().to_string();
+            assert!(error.contains("has no unit"), "{error}");
+        }
+        Ok(())
+    }
 }
