@@ -11,7 +11,7 @@ use frozenkrill_core::{
     blake3,
     log::{self, debug},
     rand_core::CryptoRng,
-    utils,
+    utils::{self, create_private_file},
     wallet_description::{self, EncryptedWalletDescription, KEY_SIZE, SigType},
     wallet_export::{
         GenericOutputExportJson, MultisigJsonWalletPublicExportV0,
@@ -34,6 +34,8 @@ const PUB_NON_DURESS_FILE_SUFFIX: &str = "_non_duress.json";
 const SIGNED_PSBT_FILE_SUFFIX: &str = "_signed.psbt";
 const ROUND1_PSBT_FILE_SUFFIX: &str = "_round1.psbt";
 const REENCODED_FILE_SUFFIX: &str = "_reencoded";
+/// Of PSBTs, public infos and, as some users name them, encrypted wallets
+const KNOWN_EXTENSIONS: [&str; 5] = ["psbt", "json", "txt", "fk", "wallet"];
 
 pub(crate) fn ask_try_open_again_multisig_parse_multisig_input(
     theme: &dyn Theme,
@@ -64,6 +66,31 @@ pub(crate) fn wrong_key_help(keyfiles: &[PathBuf]) -> String {
     format!(
         "failure opening the wallet with the keyfiles {keyfiles:?}. A file that wasn't in a keyfile directory when the wallet was created has to be moved out of it"
     )
+}
+
+/// Saves an encrypted wallet, but only says so once `check` could open it again. Otherwise the file
+/// is removed, because it isn't a wallet that anyone can rely on.
+pub(crate) fn save_checked<T>(
+    encrypted_wallet: &[u8],
+    path: &Path,
+    check: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    create_private_file(encrypted_wallet, path)
+        .with_context(|| format!("failure saving encrypted wallet to {path:?}"))?;
+    let checked = check().inspect_err(|_| remove_unchecked(&[path]));
+    let checked = checked.with_context(|| format!("The new wallet {path:?} isn't usable"))?;
+    log::info!("Wallet saved to {path:?}");
+    Ok(checked)
+}
+
+/// Removes new wallets that couldn't be opened again, or that are part of a failed batch
+pub(crate) fn remove_unchecked(paths: &[impl AsRef<Path>]) {
+    for path in paths.iter().map(AsRef::as_ref) {
+        match std::fs::remove_file(path) {
+            Ok(()) => log::warn!("Removed {path:?}, which wasn't saved correctly"),
+            Err(e) => log::warn!("Don't use {path:?}, which couldn't be removed: {e}"),
+        }
+    }
 }
 
 pub(crate) struct AddressGenerationParams {
@@ -140,15 +167,24 @@ pub(crate) fn double_check_non_duress_password(
     }
 }
 
+/// Replaces the extension of a name with the suffix. Only extensions of known files count as such,
+/// because wallets have none: `2026.12_a` and `2026.12_b` need different names.
 fn extend_base_name_with_suffix(base_name: &Path, suffix: &str) -> anyhow::Result<PathBuf> {
-    let mut output_name = base_name
-        .file_stem()
+    let name = base_name
+        .file_name()
         .ok_or_else(|| anyhow::anyhow!("Output path {base_name:?} isn't a file"))?
         .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Output path {base_name:?} has a invalid name"))?
-        .to_string();
-    output_name.push_str(suffix);
-    Ok(base_name.with_file_name(output_name.as_str()))
+        .ok_or_else(|| anyhow::anyhow!("Output path {base_name:?} has a invalid name"))?;
+    let stem = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => {
+            let extension = extension.to_ascii_lowercase();
+            KNOWN_EXTENSIONS
+                .contains(&extension.as_str())
+                .then_some(stem)
+        }
+        _ => None,
+    };
+    Ok(base_name.with_file_name(format!("{}{suffix}", stem.unwrap_or(name))))
 }
 
 fn ask_try_decrypt(
@@ -258,5 +294,41 @@ fn parse_as_json_input(file: &Path, data: &[u8]) -> anyhow::Result<PublicInfoInp
             }
         },
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_keep_everything_but_a_known_extension() -> anyhow::Result<()> {
+        let public = |name: &str| from_wallet_to_public_info_json_path(Path::new(name));
+        let non_duress = |name: &str| from_public_info_json_path_to_non_duress(Path::new(name));
+        let signed = |name: &str| from_input_to_signed_psbt(Path::new(name));
+        for (name, expected) in [
+            (public("dir/2026.12_a")?, "dir/2026.12_a_pub.json"),
+            (public("v0.1.0-wallet")?, "v0.1.0-wallet_pub.json"),
+            (public(".hidden")?, ".hidden_pub.json"),
+            (non_duress("a.b_pub.json")?, "a.b_pub_non_duress.json"),
+            (signed("a.b.PSBT")?, "a.b_signed.psbt"),
+        ] {
+            assert_eq!(name, Path::new(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_that_cant_be_opened_again_is_removed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = &dir.path().join("wallet");
+        let error = save_checked(b"wallet", path, || -> anyhow::Result<()> {
+            assert_eq!(std::fs::read(path)?, b"wallet");
+            bail!("unreadable")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("unreadable"), "{error:#}");
+        assert!(!path.exists());
+        Ok(())
     }
 }

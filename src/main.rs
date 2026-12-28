@@ -1129,7 +1129,15 @@ fn handle_output_path<S: AsRef<std::ffi::OsStr> + ?Sized>(
         !output_file_path.exists(),
         "The output file {output_file_path:?} already exists, delete it or change the name"
     );
-    Ok(output_file_path.absolutize()?)
+    let output_file_path = output_file_path.absolutize()?;
+    // Before the user types anything and slow keys are derived
+    if let Some(directory) = output_file_path.parent() {
+        anyhow::ensure!(
+            directory.is_dir(),
+            "There is no directory {directory:?} to save {output_file_path:?}"
+        );
+    }
+    Ok(output_file_path)
 }
 
 /// Like [`handle_output_path`], but also refuses a file inside a directory of these keyfiles
@@ -1386,6 +1394,34 @@ mod tests {
         )?;
         // The wallet and its public info
         assert_eq!(std::fs::read_dir(path)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_is_private_and_its_public_info_isnt() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wallet = dir.path().join("2026.12").display().to_string();
+        let missing = dir.path().join("missing/wallet").display().to_string();
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let args = [&["singlesig-generate", &keyfile], &OPTIONS[..]].concat();
+        let error = error_of(&[&args[..], &[&missing]].concat());
+        assert!(error.contains("There is no directory"), "{error}");
+        let public_info = format!("{wallet}_pub.json");
+        std::fs::write(&public_info, "of another wallet")?;
+        let error = error_of(&[&args[..], &[&wallet]].concat());
+        assert!(error.contains("already exists"), "{error}");
+        assert!(!Path::new(&wallet).exists());
+        std::fs::remove_file(&public_info)?;
+        run(false, &[&args[..], &[&wallet]].concat())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let default = dir.path().join("default");
+            std::fs::write(&default, "")?;
+            let mode = |path: &Path| std::fs::metadata(path).map(|m| m.permissions().mode());
+            assert_eq!(mode(Path::new(&wallet))? & 0o777, 0o600);
+            assert_eq!(mode(Path::new(&public_info))?, mode(&default)?);
+        }
         Ok(())
     }
 

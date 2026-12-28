@@ -16,7 +16,7 @@ use frozenkrill_core::{
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::SecretString,
-    utils::create_file,
+    utils::{create_file, create_private_file},
     wallet_description::{MultiSigWalletDescriptionV0, SingleSigWalletDescriptionV0},
     wallet_export::MultisigJsonWalletPublicExportV0,
 };
@@ -87,14 +87,14 @@ pub(super) fn export_singlesig_public_infos(
             params.quantity,
         )
         .context("failure exporting public info")?;
-        create_file(&json, &duress_params.non_duress_public_info_json_output).with_context(
-            || {
+        // It reveals the wallet that must stay hidden
+        create_private_file(&json, &duress_params.non_duress_public_info_json_output)
+            .with_context(|| {
                 anyhow::anyhow!(
                     "failure exporting non duress public info to {:?}",
                     duress_params.non_duress_public_info_json_output
                 )
-            },
-        )?;
+            })?;
         log::info!(
             "Exported non duress public info to {:?}",
             duress_params.non_duress_public_info_json_output
@@ -219,7 +219,10 @@ pub(crate) fn singlesig_generate(
     let public_info_json_output = match args.public_info_json_output {
         Some(p) if p.trim().is_empty() => None,
         Some(p) => Some(handle_output_path(&p)?.into_owned()),
-        None => Some(from_wallet_to_public_info_json_path(&output_file_path)?),
+        None => {
+            let path = from_wallet_to_public_info_json_path(&output_file_path)?;
+            Some(handle_output_path(&path)?.into_owned())
+        }
     };
 
     let mut outputs = vec![output_file_path.as_path()];
@@ -305,9 +308,10 @@ pub(crate) fn multisig_generate(
     let output_file_path_json = match args.json_output_file {
         Some(p) if p.trim().is_empty() => None,
         Some(p) => Some(handle_output_path(&p)?.into_owned()),
-        None => Some(from_wallet_to_public_info_json_path(
-            &output_file_path_encrypted,
-        )?),
+        None => {
+            let path = from_wallet_to_public_info_json_path(&output_file_path_encrypted)?;
+            Some(handle_output_path(&path)?.into_owned())
+        }
     };
     let mut outputs = vec![output_file_path_encrypted.as_path()];
     outputs.extend(output_file_path_json.as_deref());

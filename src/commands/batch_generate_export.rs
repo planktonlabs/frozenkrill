@@ -19,7 +19,7 @@ use frozenkrill_core::{
     log,
     rand_core::CryptoRng,
     secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString},
-    utils::create_file,
+    utils::{create_file, create_private_file},
     wallet_description::{
         EncryptedWalletVersion, KEY_SIZE, NONCE_SIZE, SALT_SIZE, ScriptType,
         calculate_seed_entropy_bytes, fill_seed_entropy, generate_seeds_from_entropy,
@@ -40,7 +40,7 @@ use crate::{
     commands::common::{
         CONTEXT_CORRUPTION_WARNING, double_check_non_duress_password,
         from_public_info_json_path_to_non_duress, from_wallet_to_public_info_json_path,
-        generate_name,
+        generate_name, remove_unchecked,
     },
     progress_bar::get_prefixed_progress_bar,
     warn_difficulty_level,
@@ -256,72 +256,80 @@ pub(super) fn core_batch_generate_export(
         "Wallet files",
         "Saving...",
     ));
-    for (encrypted_wallet, output_path) in encrypted_wallets.iter().zip(&output_paths) {
-        create_file(encrypted_wallet, output_path)
-            .with_context(|| format!("failure saving encrypted wallet {output_path:?}"))?;
+    for (i, (encrypted_wallet, output_path)) in
+        encrypted_wallets.iter().zip(&output_paths).enumerate()
+    {
+        create_private_file(encrypted_wallet, output_path)
+            .with_context(|| format!("failure saving encrypted wallet {output_path:?}"))
+            .inspect_err(|_| remove_unchecked(&output_paths[..i]))?;
     }
     pb.finish_using_style();
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-    let pb = Arc::new(get_prefixed_progress_bar(
-        wallets_quantity,
-        "Wallet files",
-        "Reading...",
-    ));
-    let read_wallets: anyhow::Result<Vec<_>> =
-        output_paths.iter().map(|o| read_decode_wallet(o)).collect();
-    let read_wallets = read_wallets?;
-    pb.finish_using_style();
-    let pb = Arc::new(get_prefixed_progress_bar(
-        wallets_quantity,
-        "Derived keys",
-        "Double-checking...",
-    ));
-    let derived_keys =
-        par_map_bounded(difficulty.max_parallel_derivations(), &read_wallets, |w| {
-            let key = default_derive_key(&password, keyfiles, &w.salt, difficulty);
-            pb.inc(1);
-            key
-        })?;
-    pb.finish_using_style();
-    let pb = Arc::new(get_prefixed_progress_bar(
-        wallets_quantity,
-        "Wallet files",
-        "Decrypting...",
-    ));
-    let decrypted_json_read_wallets = read_wallets
-        .par_iter()
-        .zip(derived_keys)
-        .map(|(w, k)| {
-            let decrypted_json = w
-                .decrypt_singlesig(&k, seed_password, secp)
-                .context(CONTEXT_CORRUPTION_WARNING);
-            pb.inc(1);
-            decrypted_json
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    pb.finish_using_style();
-    let pb = Arc::new(get_prefixed_progress_bar(
-        wallets_quantity,
-        "Wallet files",
-        "Checking...",
-    ));
-    let decrypted_read_wallets: anyhow::Result<Vec<_>> = decrypted_json_read_wallets
-        .par_iter()
-        .map(|w| {
-            let decrypted = w.expose_secret().to(seed_password, secp);
-            if let Ok(d) = &decrypted {
-                // Sanity check
-                SinglesigJsonWalletDescriptionV0::validate_same(w, d, secp)?
-                    .context("failure checking generated wallet")?;
-            }
-            pb.inc(1);
-            decrypted
-        })
-        .collect();
-    let decrypted_read_wallets = decrypted_read_wallets?;
-    pb.finish_using_style();
+    let secp = &*secp;
+    let read_again = || -> anyhow::Result<Vec<_>> {
+        let pb = Arc::new(get_prefixed_progress_bar(
+            wallets_quantity,
+            "Wallet files",
+            "Reading...",
+        ));
+        let read_wallets: anyhow::Result<Vec<_>> =
+            output_paths.iter().map(|o| read_decode_wallet(o)).collect();
+        let read_wallets = read_wallets?;
+        pb.finish_using_style();
+        let pb = Arc::new(get_prefixed_progress_bar(
+            wallets_quantity,
+            "Derived keys",
+            "Double-checking...",
+        ));
+        let derived_keys =
+            par_map_bounded(difficulty.max_parallel_derivations(), &read_wallets, |w| {
+                let key = default_derive_key(&password, keyfiles, &w.salt, difficulty);
+                pb.inc(1);
+                key
+            })?;
+        pb.finish_using_style();
+        let pb = Arc::new(get_prefixed_progress_bar(
+            wallets_quantity,
+            "Wallet files",
+            "Decrypting...",
+        ));
+        let decrypted_json_read_wallets = read_wallets
+            .par_iter()
+            .zip(derived_keys)
+            .map(|(w, k)| {
+                let decrypted_json = w
+                    .decrypt_singlesig(&k, seed_password, secp)
+                    .context(CONTEXT_CORRUPTION_WARNING);
+                pb.inc(1);
+                decrypted_json
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        pb.finish_using_style();
+        let pb = Arc::new(get_prefixed_progress_bar(
+            wallets_quantity,
+            "Wallet files",
+            "Checking...",
+        ));
+        let decrypted_read_wallets: anyhow::Result<Vec<_>> = decrypted_json_read_wallets
+            .par_iter()
+            .map(|w| {
+                let decrypted = w.expose_secret().to(seed_password, secp);
+                if let Ok(d) = &decrypted {
+                    // Sanity check
+                    SinglesigJsonWalletDescriptionV0::validate_same(w, d, secp)?
+                        .context("failure checking generated wallet")?;
+                }
+                pb.inc(1);
+                decrypted
+            })
+            .collect();
+        let decrypted_read_wallets = decrypted_read_wallets?;
+        pb.finish_using_style();
+        Ok(decrypted_read_wallets)
+    };
+    let decrypted_read_wallets = read_again().inspect_err(|_| remove_unchecked(&output_paths))?;
     let mut saved_paths = output_paths.clone();
     if !args.disable_public_info_export {
         let pb = Arc::new(get_prefixed_progress_bar(
@@ -382,7 +390,7 @@ pub(super) fn core_batch_generate_export(
                 let output_path = from_public_info_json_path_to_non_duress(
                     &from_wallet_to_public_info_json_path(output_path)?,
                 )?;
-                create_file(&public_info, &output_path)?;
+                create_private_file(&public_info, &output_path)?;
                 saved_paths.push(output_path);
             }
             pb.finish_using_style();

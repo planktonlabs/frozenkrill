@@ -4,6 +4,7 @@ use std::{
 };
 
 use dialoguer::{console::Term, theme::Theme};
+use frozenkrill_core::random_generation_utils::*;
 use frozenkrill_core::{
     PaddingParams,
     anyhow::{self, Context, bail, ensure},
@@ -16,22 +17,23 @@ use frozenkrill_core::{
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::{ExposeSecret, SecretBox, SecretString},
-    utils::create_file,
     wallet_description::{
         MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, SingleSigWalletDescriptionV0,
         SinglesigJsonWalletDescriptionV0, read_decode_wallet,
     },
 };
-use frozenkrill_core::{key_derivation::default_derive_key, random_generation_utils::*};
 
 use crate::{
     InternetChecker, MultisigOpenArgs, MultisigReencodeArgs, SinglesigOpenArgs,
     SinglesigReencodeArgs, WalletFileType,
     commands::{
-        common::CONTEXT_CORRUPTION_WARNING,
-        generate::{core::new_wallet_password, inform_custom_generate_params},
+        common::{CONTEXT_CORRUPTION_WARNING, save_checked},
+        generate::{
+            core::{derive_again, new_wallet_password},
+            inform_custom_generate_params,
+        },
     },
-    get_derivation_key_spinner, handle_output_path_outside, ui_derive_key, warn_difficulty_level,
+    handle_output_path_outside, ui_derive_key, warn_difficulty_level,
 };
 
 use super::common::from_input_to_reencoded;
@@ -136,40 +138,38 @@ pub(crate) fn singlesig_core_reencode(
         encrypted_wallet_version,
         secp,
     )?;
-    // Write file
-    create_file(&encrypted_wallet, output_file_path)
-        .with_context(|| format!("failure saving encrypted wallet to {output_file_path:?}"))?;
-    log::info!("Wallet saved to {output_file_path:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-    let encrypted_wallet = read_decode_wallet(output_file_path)?;
-    log::info!("Will derive the key again to double check against bit flips...");
-    let pb = get_derivation_key_spinner();
-    let key = default_derive_key(
-        &password,
-        &args.keyfiles,
-        &encrypted_wallet.salt,
-        &args.difficulty,
-    )
-    .context("failure trying to derive the same key again")?;
-    pb.finish_using_style();
-    let read_json_wallet_description = encrypted_wallet
-        .decrypt_singlesig(&key, seed_password, secp)
-        .context(CONTEXT_CORRUPTION_WARNING)?;
-    let wallet_description = read_json_wallet_description
-        .expose_secret()
-        .to(seed_password, secp)
-        .context("failure parsing generated wallet")?;
-    // Sanity check
-    SinglesigJsonWalletDescriptionV0::validate_same(
-        &read_json_wallet_description,
-        &wallet_description,
-        secp,
-    )?
-    .context("failure checking generated wallet")?;
-    SinglesigJsonWalletDescriptionV0::validate_same(&read_json_wallet_description, wallet, secp)?
-        .context("the reencoded wallet differs from the original")?;
+    save_checked(&encrypted_wallet, output_file_path, || {
+        let encrypted_wallet = read_decode_wallet(output_file_path)?;
+        let key = derive_again(
+            &password,
+            &args.keyfiles,
+            &encrypted_wallet.salt,
+            &args.difficulty,
+        )?;
+        let read_json_wallet_description = encrypted_wallet
+            .decrypt_singlesig(&key, seed_password, secp)
+            .context(CONTEXT_CORRUPTION_WARNING)?;
+        let wallet_description = read_json_wallet_description
+            .expose_secret()
+            .to(seed_password, secp)
+            .context("failure parsing generated wallet")?;
+        // Sanity check
+        SinglesigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            &wallet_description,
+            secp,
+        )?
+        .context("failure checking generated wallet")?;
+        SinglesigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            wallet,
+            secp,
+        )?
+        .context("the reencoded wallet differs from the original")
+    })?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
@@ -261,54 +261,40 @@ pub(crate) fn multisig_core_reencode(
         encrypted_wallet_version,
         secp,
     )?;
-
-    // Write file
-    create_file(&encrypted_wallet, output_file_path_encrypted).with_context(|| {
-        format!("failure saving encrypted wallet to {output_file_path_encrypted:?}")
-    })?;
-    log::info!("Wallet saved to {output_file_path_encrypted:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-
-    let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
-    log::info!("Will derive the key again to double check against bit flips...");
-    let pb = get_derivation_key_spinner();
-    let key = default_derive_key(
-        &password,
-        &args.keyfiles,
-        &read_encrypted_wallet.salt,
-        &args.difficulty,
-    )
-    .context("failure trying to derive the same key again")?;
-    pb.finish_using_style();
-    let read_json_wallet_description = read_encrypted_wallet
-        .decrypt_multisig(&key, secp)
-        .context(CONTEXT_CORRUPTION_WARNING)?;
-    let read_wallet_description = MultiSigWalletDescriptionV0::reopen_from_ddpks(
-        vec![],
-        read_json_wallet_description
-            .expose_secret()
-            .receiving_output_descriptor()?,
-        read_json_wallet_description
-            .expose_secret()
-            .change_output_descriptor()?,
-        read_json_wallet_description
-            .expose_secret()
-            .configuration()?,
-        read_json_wallet_description.expose_secret().network()?,
-        read_json_wallet_description.expose_secret().script_type()?,
-    )
-    .context("failure parsing generated wallet")?;
-    // Sanity check
-    MultisigJsonWalletDescriptionV0::validate_same(
-        &read_json_wallet_description,
-        &read_wallet_description,
-        secp,
-    )?
-    .context("failure checking generated wallet")?;
-    ensure_same_multisig(wallet, &read_wallet_description, secp)
-        .context("the reencoded wallet differs from the original")?;
+    save_checked(&encrypted_wallet, output_file_path_encrypted, || {
+        let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
+        let key = derive_again(
+            &password,
+            &args.keyfiles,
+            &read_encrypted_wallet.salt,
+            &args.difficulty,
+        )?;
+        let read_json_wallet_description = read_encrypted_wallet
+            .decrypt_multisig(&key, secp)
+            .context(CONTEXT_CORRUPTION_WARNING)?;
+        let json = read_json_wallet_description.expose_secret();
+        let read_wallet_description = MultiSigWalletDescriptionV0::reopen_from_ddpks(
+            vec![],
+            json.receiving_output_descriptor()?,
+            json.change_output_descriptor()?,
+            json.configuration()?,
+            json.network()?,
+            json.script_type()?,
+        )
+        .context("failure parsing generated wallet")?;
+        // Sanity check
+        MultisigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            &read_wallet_description,
+            secp,
+        )?
+        .context("failure checking generated wallet")?;
+        ensure_same_multisig(wallet, &read_wallet_description, secp)
+            .context("the reencoded wallet differs from the original")
+    })?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())

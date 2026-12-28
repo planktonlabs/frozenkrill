@@ -1,29 +1,43 @@
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, Read, Write},
     path::Path,
 };
 
 use anyhow::{self, Context};
 
-pub fn open_create_file(output_file_path: &Path) -> anyhow::Result<BufWriter<File>> {
-    Ok(BufWriter::new(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output_file_path)
-            .context("failure opening output file for write")?,
-    ))
-}
-
 /// Creates a file and only returns once it's on the disk, name included.
 pub fn create_file<'a>(data: &[u8], output_file_path: &'a Path) -> anyhow::Result<&'a Path> {
-    let mut f = open_create_file(output_file_path)?;
+    create(data, output_file_path, OpenOptions::new())
+}
+
+/// Like [`create_file`], but on Unix only the owner can read it. Not for files that are meant for
+/// another user, like a signed PSBT.
+pub fn create_private_file<'a>(
+    data: &[u8],
+    output_file_path: &'a Path,
+) -> anyhow::Result<&'a Path> {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    create(data, output_file_path, options)
+}
+
+fn create<'a>(
+    data: &[u8],
+    output_file_path: &'a Path,
+    mut options: OpenOptions,
+) -> anyhow::Result<&'a Path> {
+    let mut f = options
+        .write(true)
+        .create_new(true)
+        .open(output_file_path)
+        .context("failure opening output file for write")?;
     let written = f
         .write_all(data)
         .context("failure writing final data")
-        .and_then(|()| f.flush().context("failure flushing final data"))
-        .and_then(|()| f.get_ref().sync_all().context("failure syncing final data"))
+        .and_then(|()| f.sync_all().context("failure syncing final data"))
         .and_then(|()| sync_parent_dir(output_file_path));
     if let Err(e) = written {
         // Files are never replaced, so one that may be lost or partial would block another attempt
@@ -99,9 +113,11 @@ mod tests {
         // Creating files is allowed here, but not opening the directory to sync it
         fs::set_permissions(dir.path(), Permissions::from_mode(0o300))?;
         let path = dir.path().join("wallet");
-        create_file(b"first", &path)?;
+        create_private_file(b"first", &path)?;
         assert!(create_file(b"second", &path).is_err());
         assert_eq!(fs::read(&path)?, b"first");
+        let readers = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(readers, 0o600);
         fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
         Ok(())
     }

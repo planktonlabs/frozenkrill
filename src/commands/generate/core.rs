@@ -17,10 +17,9 @@ use frozenkrill_core::{
     log,
     rand_core::CryptoRng,
     secrecy::{SecretBox, SecretString},
-    utils::create_file,
     wallet_description::{
-        EncryptedWalletVersion, MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0,
-        MultisigType, ScriptType, generate_seeds,
+        EncryptedWalletVersion, KEY_SIZE, MultiSigWalletDescriptionV0,
+        MultisigJsonWalletDescriptionV0, MultisigType, SALT_SIZE, ScriptType, generate_seeds,
     },
 };
 
@@ -36,6 +35,7 @@ use crate::{
     commands::{
         common::{
             AddressGenerationParams, CONTEXT_CORRUPTION_WARNING, calculate_non_duress_output,
+            save_checked,
         },
         generate::{
             export_multisig_public_infos, export_singlesig_public_infos,
@@ -127,26 +127,21 @@ pub(crate) fn singlesig_core_generate(
         args.encrypted_wallet_version,
         secp,
     )?;
-    // Write file
-    create_file(&encrypted_wallet, output_file_path)
-        .with_context(|| format!("failure saving encrypted wallet to {output_file_path:?}"))?;
-    log::info!("Wallet saved to {output_file_path:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-    // If we are going to export the public info then we will derive the key again to make sure everything is okay and no bit flip happened somewhere
-    if let Some(ref public_info_json_output) = args.public_info_json_output {
+    let secp = &*secp;
+    let wallet_description = save_checked(&encrypted_wallet, output_file_path, || {
         let encrypted_wallet = read_decode_wallet(output_file_path)?;
-        log::info!("Will derive the key again to double check against bit flips...");
-        let pb = get_derivation_key_spinner();
-        let key = default_derive_key(
-            &password,
-            args.keyfiles,
-            &encrypted_wallet.salt,
-            args.difficulty,
-        )
-        .context("failure trying to derive the same key again")?;
-        pb.finish_using_style();
+        let key = match args.public_info_json_output {
+            Some(_) => derive_again(
+                &password,
+                args.keyfiles,
+                &encrypted_wallet.salt,
+                args.difficulty,
+            )?,
+            None => key,
+        };
         let read_json_wallet_description = encrypted_wallet
             .decrypt_singlesig(&key, seed_password, secp)
             .context(CONTEXT_CORRUPTION_WARNING)?;
@@ -161,6 +156,9 @@ pub(crate) fn singlesig_core_generate(
             secp,
         )?
         .context("failure checking generated wallet")?;
+        Ok(wallet_description)
+    })?;
+    if let Some(ref public_info_json_output) = args.public_info_json_output {
         let address_params = AddressGenerationParams {
             first_index: 0,
             quantity: args.addresses_quantity,
@@ -174,33 +172,32 @@ pub(crate) fn singlesig_core_generate(
             &duress_params,
             &address_params,
         )?;
-        inform_custom_generate_params(args.keyfiles, args.difficulty, duress_params.is_some());
-        log::info!("Finished successfully!");
-    } else {
-        // If no public info will be exported right now, then we can just check using the existing key because additional commands will be required to export the public info later
-        // So we are delaying the key derivation to the future
-        let encrypted_wallet = read_decode_wallet(output_file_path)?;
-        let read_json_wallet_description = encrypted_wallet
-            .decrypt_singlesig(&key, seed_password, secp)
-            .context(CONTEXT_CORRUPTION_WARNING)?;
-        let wallet_description = read_json_wallet_description
-            .expose_secret()
-            .to(seed_password, secp)
-            .context("failure parsing generated wallet")?;
-        // Sanity check
-        SinglesigJsonWalletDescriptionV0::validate_same(
-            &read_json_wallet_description,
-            &wallet_description,
-            secp,
-        )?
-        .context("failure checking generated wallet")?;
-        inform_custom_generate_params(args.keyfiles, args.difficulty, duress_params.is_some());
-        log::info!("Finished successfully!");
+    }
+    inform_custom_generate_params(args.keyfiles, args.difficulty, duress_params.is_some());
+    log::info!("Finished successfully!");
+    if args.public_info_json_output.is_none() {
         log::info!(
             "Now run again with the other commands to retrieve the receiving addresses and/or public keys"
         );
     }
     Ok(())
+}
+
+/// Derives the key of a wallet that was just written, to make sure that everything is okay and no
+/// bit flip happened somewhere. Without public info to export the key is used as it is, because
+/// another command will be needed to export it, which derives the key again.
+pub(crate) fn derive_again(
+    password: &SecretString,
+    keyfiles: &[PathBuf],
+    salt: &[u8; SALT_SIZE],
+    difficulty: &KeyDerivationDifficulty,
+) -> anyhow::Result<Secret<[u8; KEY_SIZE]>> {
+    log::info!("Will derive the key again to double check against bit flips...");
+    let pb = get_derivation_key_spinner();
+    let key = default_derive_key(password, keyfiles, salt, difficulty)
+        .context("failure trying to derive the same key again")?;
+    pb.finish_using_style();
+    Ok(key)
 }
 
 pub(crate) fn multisig_core_generate(
@@ -243,43 +240,32 @@ pub(crate) fn multisig_core_generate(
         args.encrypted_wallet_version,
         secp,
     )?;
-
-    // Write file
-    create_file(&encrypted_wallet, output_file_path_encrypted).with_context(|| {
-        format!("failure saving encrypted wallet to {output_file_path_encrypted:?}")
-    })?;
-    log::info!("Wallet saved to {output_file_path_encrypted:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-    if let Some(ref output_file_path_json) = args.output_file_path_json {
+    let secp = &*secp;
+    let wallet_description = save_checked(&encrypted_wallet, output_file_path_encrypted, || {
         let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
-        log::info!("Will derive the key again to double check against bit flips...");
-        let pb = get_derivation_key_spinner();
-        let key = default_derive_key(
-            &password,
-            args.keyfiles,
-            &read_encrypted_wallet.salt,
-            args.difficulty,
-        )
-        .context("failure trying to derive the same key again")?;
-        pb.finish_using_style();
+        let key = match args.output_file_path_json {
+            Some(_) => derive_again(
+                &password,
+                args.keyfiles,
+                &read_encrypted_wallet.salt,
+                args.difficulty,
+            )?,
+            None => key,
+        };
         let read_json_wallet_description = read_encrypted_wallet
             .decrypt_multisig(&key, secp)
             .context(CONTEXT_CORRUPTION_WARNING)?;
+        let json = read_json_wallet_description.expose_secret();
         let read_wallet_description = MultiSigWalletDescriptionV0::generate_from_ddpks(
             vec![],
-            read_json_wallet_description
-                .expose_secret()
-                .receiving_output_descriptor()?,
-            read_json_wallet_description
-                .expose_secret()
-                .change_output_descriptor()?,
-            read_json_wallet_description
-                .expose_secret()
-                .configuration()?,
-            read_json_wallet_description.expose_secret().network()?,
-            read_json_wallet_description.expose_secret().script_type()?,
+            json.receiving_output_descriptor()?,
+            json.change_output_descriptor()?,
+            json.configuration()?,
+            json.network()?,
+            json.script_type()?,
         )
         .context("failure parsing generated wallet")?;
         // Sanity check
@@ -289,53 +275,27 @@ pub(crate) fn multisig_core_generate(
             secp,
         )?
         .context("failure checking generated wallet")?;
+        Ok(read_wallet_description)
+    })?;
+    if let Some(ref output_file_path_json) = args.output_file_path_json {
         let address_params = AddressGenerationParams {
             first_index: 0,
             quantity: args.addresses_quantity,
         };
         export_multisig_public_infos(
             secp,
-            &read_wallet_description,
+            &wallet_description,
             output_file_path_json,
             &address_params,
         )?;
-        inform_custom_generate_params(args.keyfiles, args.difficulty, false);
-        log::info!("Finished successfully!");
-    } else {
-        // If no public info will be exported right now, then we can just check using the existing key because additional commands will be required to export the public info later
-        // So we are delaying the key derivation to the future
-        let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
-        let read_json_wallet_description = read_encrypted_wallet
-            .decrypt_multisig(&key, secp)
-            .context(CONTEXT_CORRUPTION_WARNING)?;
-        let read_wallet_description = MultiSigWalletDescriptionV0::generate_from_ddpks(
-            vec![],
-            read_json_wallet_description
-                .expose_secret()
-                .receiving_output_descriptor()?,
-            read_json_wallet_description
-                .expose_secret()
-                .change_output_descriptor()?,
-            read_json_wallet_description
-                .expose_secret()
-                .configuration()?,
-            read_json_wallet_description.expose_secret().network()?,
-            read_json_wallet_description.expose_secret().script_type()?,
-        )
-        .context("failure parsing generated wallet")?;
-        // Sanity check
-        MultisigJsonWalletDescriptionV0::validate_same(
-            &read_json_wallet_description,
-            &read_wallet_description,
-            secp,
-        )?
-        .context("failure checking generated wallet")?;
-        inform_custom_generate_params(args.keyfiles, args.difficulty, false);
-        log::info!("Finished successfully!");
+    }
+    inform_custom_generate_params(args.keyfiles, args.difficulty, false);
+    log::info!("Finished successfully!");
+    if args.output_file_path_json.is_none() {
         log::info!(
             "Now run again with the other commands to retrieve the receiving addresses and/or public keys"
         );
-    };
+    }
     Ok(())
 }
 
