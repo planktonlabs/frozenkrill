@@ -31,6 +31,18 @@ fn the_documented_test_vector_is_right() {
     assert_eq!(hex::encode(nonce), documented("nonce"));
     assert_eq!(hex::encode(salt), documented("salt"));
 
+    // The values below are those that the text, the table and the script have
+    for value in [
+        "`frozenkrill public test password`",
+        "`frozenkrill public test keyfile`",
+        "with the context `frozenkrill keyfiles derivation`",
+        "context = \"frozenkrill keyfiles derivation\"",
+        "| easy | 42 | 262144 KiB |",
+        "\"easy\": (42, 262144)",
+    ] {
+        assert!(DOCUMENT.contains(value), "{value}");
+    }
+    assert_eq!(KEYFILE, b"frozenkrill public test keyfile");
     let context = "frozenkrill keyfiles derivation";
     let hash = blake3::derive_key(context, &[KEYFILE, PASSWORD, salt].concat());
     let params = argon2::Params::new(262144, 42, 1, None).unwrap();

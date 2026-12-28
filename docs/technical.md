@@ -29,7 +29,17 @@ The `key` encrypts/decrypts the first `length` bytes of `ciphertext` in the same
 
 Once decrypted we have two options depending on `version`:
 - for version = 0, a json compressed with zlib ([RFC 1950](https://www.rfc-editor.org/rfc/rfc1950), not gzip) containing exactly what's shown in the `show-secrets` command.
-- for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs, with or without a script. A singlesig wallet is just the seed entropy. A multisig wallet is compressed with zlib and has the number of required signatures, the total number of keys, the number 2, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them. The encoding of the keys is in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs)
+- for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs, with or without a script. A singlesig wallet is just the seed entropy, not compressed. A multisig wallet is compressed with zlib and described below.
+
+### Compact multisig
+
+Its numbers are written like the CompactSize of Bitcoin's transactions: one byte up to 252, and otherwise the byte `fd`, `fe` or `ff` and then 2, 4 or 8 little-endian bytes. It has the number of required signatures, the total number of keys, the number 2, all the keys of the receiving addresses and all those of the change addresses. The order of the keys has no meaning. The descriptors are rebuilt from them: `wsh(sortedmulti(...))` for the versions 1 and 2, and those of the sections below for the others. Each key has:
+- the number 1 for an extended public key, or 0 for a raw one,
+- its origin: the number 0 if there is none, or else the number 1, the 4 bytes of the master key's fingerprint and a path,
+- if it's extended: the 78 bytes of [BIP 32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki) without the checksum, the path after the key (0 for receiving or 1 for change), and the number 1 for the final `/*`,
+- if it's raw: the number 0 and the 33 bytes of the public key, or the numbers 1 and 32 and the 32 bytes of an x-only one.
+
+A path is the number of its steps and then each step, with 2147483648 added to the hardened ones. The code is in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs).
 
 ### Test vector
 
@@ -49,7 +59,7 @@ Once decrypted we have two options depending on `version`:
 
 ### Opening a wallet without frozenkrill
 
-This Python script needs the packages `pynacl` and `blake3`. It shows the secrets of a wallet, so run it only on an offline computer. Its arguments are the difficulty, the wallet and the keyfiles. For a compact wallet it prints the bytes in hexadecimal: those of a singlesig one are the entropy of its [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed phrase.
+This Python script needs the packages `pynacl` and `blake3`, and `mnemonic` for a compact singlesig wallet. It shows the secrets of a wallet, so run it only on an offline computer. Its arguments are the difficulty, the wallet and the keyfiles. For a compact wallet it prints the version and the [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed phrase, or the bytes of a multisig in hexadecimal.
 
 ```python
 import sys, zlib
@@ -74,7 +84,13 @@ header = decrypt(header, None, nonce, key)
 key, nonce = header[:32], header[32:56]
 version, length = (int.from_bytes(header[i : i + 4], "little") for i in (56, 60))
 data = decrypt(ciphertext[:length], None, nonce, key)
-print(version, zlib.decompress(data).decode() if version == 0 else data.hex())
+if version == 0:
+    print(version, zlib.decompress(data).decode())
+elif len(data) <= 32:
+    from mnemonic import Mnemonic
+    print(version, Mnemonic("english").to_mnemonic(data))
+else:
+    print(version, zlib.decompress(data).hex())
 ```
 
 ### Libraries
