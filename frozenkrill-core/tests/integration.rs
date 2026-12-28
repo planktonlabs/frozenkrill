@@ -58,7 +58,7 @@ fn test_full_generation_process_random_wallet() -> anyhow::Result<()> {
 
     for encrypted_wallet_version in [
         EncryptedWalletVersion::V0Standard,
-        EncryptedWalletVersion::V0CompactTestnet,
+        EncryptedWalletVersion::V0CompactMainnet,
     ] {
         let encoded_wallet = generate_encrypted_encoded_singlesig_wallet(
             &key,
@@ -137,6 +137,22 @@ fn taproot_wallet_versions_round_trip() -> anyhow::Result<()> {
         assert_eq!(wallet.network, network);
         SinglesigJsonWalletDescriptionV0::validate_same(&read, &wallet, &secp)??;
     }
+    // Neither can a SegWit wallet change its network
+    let segwit = generate_encrypted_encoded_singlesig_wallet(
+        &key,
+        get_random_key(&mut rng),
+        Arc::clone(&mnemonic),
+        &None,
+        get_random_salt(&mut rng)?,
+        get_random_nonce(&mut rng)?,
+        get_random_nonce(&mut rng)?,
+        get_padder(&mut rng, &PaddingParams::default())?,
+        ScriptType::SegwitNative,
+        Network::Testnet,
+        V0CompactMainnet,
+        &secp,
+    );
+    assert!(segwit.is_err());
     // The compact encoder can't write a standard wallet
     let error = generate_encrypted_encoded_singlesig_wallet_compact(
         &key,
@@ -213,7 +229,7 @@ fn test_default_seed_password() -> anyhow::Result<()> {
     let key = default_derive_key(&password, &keyfiles, &salt, &TEST_DIFFICULTY)?;
     for encrypted_wallet_version in [
         EncryptedWalletVersion::V0Standard,
-        EncryptedWalletVersion::V0CompactTestnet,
+        EncryptedWalletVersion::V0CompactMainnet,
     ] {
         let encoded_wallet_no_seed_password = generate_encrypted_encoded_singlesig_wallet(
             &key,
@@ -317,7 +333,7 @@ fn test_generation_multisig_wallet() -> anyhow::Result<()> {
 
     for encrypted_wallet_version in [
         EncryptedWalletVersion::V0Standard,
-        EncryptedWalletVersion::V0CompactTestnet,
+        EncryptedWalletVersion::V0CompactMainnet,
     ] {
         let padder = get_padder(&mut rng, &PaddingParams::new(false, None, Some(5))?)?;
 

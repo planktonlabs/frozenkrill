@@ -101,8 +101,8 @@ impl FromStr for MultisigType {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         static MULTISIGTYPE_RE: Lazy<Regex> =
-            Lazy::new(|| Regex::new("([0-9]+)[ -]?of[ -]?([0-9]+)").unwrap());
-        let s = s.to_lowercase();
+            Lazy::new(|| Regex::new("^([0-9]+)[ -]?of[ -]?([0-9]+)$").unwrap());
+        let s = s.trim().to_lowercase();
         let mut captures = MULTISIGTYPE_RE.captures_iter(s.as_str());
         let capture = captures.next().with_context(|| {
             format!("Invalid format ({s}), use a something like \"2-of-3\" or \"3-of-5\" (M-of-N)")
@@ -2145,9 +2145,8 @@ impl EncryptedWalletVersion {
         }
     }
 
-    /// Refuses a compact version that would bring the wallet back with another script type or, for
-    /// Taproot, on another network. The SegWit versions are older and callers rely on them
-    /// accepting any network.
+    /// Refuses a compact version that would bring the wallet back with another script type or on
+    /// another network
     pub(crate) fn ensure_matches(
         self,
         network: Network,
@@ -2159,7 +2158,7 @@ impl EncryptedWalletVersion {
                 "The compact version {self:?} is for {implied_script} wallets, not {script_type}"
             );
             ensure!(
-                implied_network == network || script_type == ScriptType::SegwitNative,
+                implied_network == network,
                 "The compact version {self:?} is for {implied_network} wallets, not {network}"
             );
         }
@@ -3424,6 +3423,7 @@ mod tests {
             })
         );
         assert!(SigType::from_str("2-of-1").is_err());
+        assert!(SigType::from_str("2-of-3-of-5").is_err());
         assert_eq!(
             SigType::from_str("2-of-2")?,
             SigType::Multisig(MultisigType {

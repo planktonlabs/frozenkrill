@@ -17,7 +17,7 @@ use std::{
 };
 
 use frozenkrill_core::{
-    DEFAULT_MAX_ADDITIONAL_PADDING, DEFAULT_MIN_ADDITIONAL_PADDING,
+    DEFAULT_MAX_ADDITIONAL_PADDING, DEFAULT_MIN_ADDITIONAL_PADDING, PaddingParams,
     anyhow::{self, Context, bail},
     bip39::{self, Language, Mnemonic},
     bitcoin::{
@@ -213,12 +213,28 @@ struct GenerateCommon {
     password: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WalletFileType {
     Standard,
     Compact,
 }
 impl WalletFileType {
+    fn padding_params(
+        self,
+        disable_all: bool,
+        min: u32,
+        max: u32,
+    ) -> anyhow::Result<PaddingParams> {
+        let defaults = (
+            DEFAULT_MIN_ADDITIONAL_PADDING,
+            DEFAULT_MAX_ADDITIONAL_PADDING,
+        );
+        if self == Self::Compact && (min, max) != defaults {
+            log::warn!("A compact wallet has no padding, so the padding options are ignored");
+        }
+        PaddingParams::new(disable_all, Some(min), Some(max))
+    }
+
     pub fn to_encrypted_wallet_version(
         self,
         network: Network,

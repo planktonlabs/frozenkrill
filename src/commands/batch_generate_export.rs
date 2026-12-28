@@ -462,10 +462,10 @@ pub(crate) fn batch_generate_export(
         difficulty: &args.common.difficulty,
         disable_public_info_export: args.disable_public_info_export,
         addresses_quantity: args.common.addresses_quantity,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         encrypted_wallet_version: args
             .common

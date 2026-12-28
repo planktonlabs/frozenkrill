@@ -5,7 +5,6 @@ use std::{
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    PaddingParams,
     anyhow::{self, Context, bail},
     bitcoin::{
         Network,
@@ -277,10 +276,10 @@ pub(crate) fn singlesig_generate(
         network,
         difficulty: &args.common.difficulty,
         addresses_quantity: args.common.addresses_quantity,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         encrypted_wallet_version: args
             .common
@@ -338,10 +337,10 @@ pub(crate) fn multisig_generate(
         script_type,
         difficulty: &args.common.difficulty,
         addresses_quantity: args.common.addresses_quantity,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         configuration: args.configuration,
         inputs,
