@@ -1323,13 +1323,23 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     b.expect(Eof)?;
     assert_eq!(witness_size(&dir.join("a1_signed.psbt"), 0)?, 1);
 
-    // Without the confirmation there are no nonces
+    // Without the confirmation there are no nonces. A coin that may be ours isn't called foreign
+    let mut unnamed = unsigned.clone();
+    let coin = OutputDescriptor::from_str(info["receiving_output_descriptor"].as_str().unwrap())?;
+    let mut utxo = unnamed.inputs[0].witness_utxo.clone().unwrap();
+    utxo.script_pubkey = coin.at_derivation_index(150)?.script_pubkey();
+    unnamed.inputs.push(Default::default());
+    unnamed.inputs[1].witness_utxo = Some(utxo);
+    unnamed.unsigned_tx.input.push(TxIn::default());
+    unnamed.unsigned_tx.input[1].previous_output.vout = 1;
+    save_psbt_file(&unnamed, &dir.join("unnamed.psbt"))?;
     let sign = ["sign-psbt", "--round1-psbt-output-file", "n1.psbt"];
     let mut s = open(
         "small",
         &["a"],
-        &[&sign[..], &["v0.psbt", "n2.psbt"]].concat(),
+        &[&sign[..], &["unnamed.psbt", "n2.psbt"]].concat(),
     )?;
+    s.expect("Not signing input 1: the PSBT names no key of this wallet for it")?;
     answer(
         &mut s,
         &[("Sign the transaction with the above outputs?", "n")],

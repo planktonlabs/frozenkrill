@@ -632,6 +632,14 @@ fn first_problems(mut problems: Vec<String>) -> String {
     problems.join(", and ")
 }
 
+/// Why an input isn't taken for one of the wallet. Without key origins it may still be.
+fn not_ours(input: &Input) -> &'static str {
+    match input.bip32_derivation.len() + input.tap_key_origins.len() {
+        0 => "the PSBT names no key of this wallet for it",
+        _ => "it doesn't belong to the opened wallet",
+    }
+}
+
 /// Why none of the keys that an input names is ours to sign with.
 fn no_key_problem<'a>(
     key_groups: &[KeyGroup<'_>],
@@ -1002,15 +1010,7 @@ impl PsbtExt for Psbt {
         for (i, coin) in (0..self.inputs.len()).zip(coins) {
             let mut problems = Vec::new();
             let counts = match self.signing_algorithm(i) {
-                _ if *coin == Coin::NotOurs => {
-                    let input = &self.inputs[i];
-                    // Without them nobody looked whose it is
-                    let origins = input.bip32_derivation.len() + input.tap_key_origins.len();
-                    Err(anyhow::anyhow!(match origins {
-                        0 => "the PSBT names no key of this wallet for it",
-                        _ => "it doesn't belong to the opened wallet",
-                    }))
-                }
+                _ if *coin == Coin::NotOurs => Err(anyhow::anyhow!(not_ours(&self.inputs[i]))),
                 Ok(SigningAlgorithm::Ecdsa) => self
                     .bip32_sign_ecdsa(key_groups, i, &mut cache, mode, &mut problems, secp)
                     .map_err(Into::into),
