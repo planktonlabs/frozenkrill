@@ -2658,6 +2658,55 @@ mod tests {
     }
 
     #[test]
+    fn standard_multisigs_of_15_keys_are_saved() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let network = Network::Testnet;
+        let configuration = MultisigType::new(8, 15)?;
+        for script_type in [
+            ScriptType::SegwitNative,
+            ScriptType::Taproot,
+            ScriptType::TaprootMusig2,
+        ] {
+            let signers = (0..15)
+                .map(|seed| signer(seed, network, script_type.of_signers(), &secp))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let inputs = inputs_of(signers);
+            let wallet = MultiSigWalletDescriptionV0::generate_from_dpks(
+                inputs.clone(),
+                configuration,
+                network,
+                script_type,
+            )?;
+            let key = Secret::from(Box::new([1; KEY_SIZE]));
+            let save = |padding: Option<u32>| {
+                let params = crate::PaddingParams::new(padding.is_none(), padding, padding)?;
+                crate::generate_encrypted_encoded_multisig_wallet(
+                    configuration,
+                    inputs.clone(),
+                    &key,
+                    Secret::from(Box::new([2; KEY_SIZE])),
+                    [3; SALT_SIZE],
+                    [4; NONCE_SIZE],
+                    [5; NONCE_SIZE],
+                    crate::get_padder(&mut rand::rng(), &params)?,
+                    script_type,
+                    network,
+                    EncryptedWalletVersion::V0Standard,
+                    &secp,
+                )
+            };
+            let file = save(Some(7))?;
+            // Only the random padding is added to one that is already large
+            assert_eq!(file.len(), save(None)?.len() + 7);
+            let file = EncryptedWalletDescription::deserialize(BufReader::new(&file[..]))?;
+            assert!(file.ciphertext.len() > crate::MINIMUM_CIPHERTEXT_SIZE_BYTES + 7);
+            let json = file.decrypt_multisig(&key, &secp)?;
+            assert!(MultisigJsonWalletDescriptionV0::validate_same(&json, &wallet, &secp)?.is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn taproot_multisig_round_trips() -> anyhow::Result<()> {
         use EncryptedWalletVersion::*;
         let secp = get_secp(&mut rand::rng());

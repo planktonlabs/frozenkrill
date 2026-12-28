@@ -97,12 +97,10 @@ pub struct CiphertextPadder {
 
 impl CiphertextPadder {
     pub fn pad(self, ciphertext: &mut Vec<u8>) -> anyhow::Result<()> {
-        if let Some(base_padding_bytes) = self.base_padding_bytes {
-            anyhow::ensure!(
-                ciphertext.len() <= MINIMUM_CIPHERTEXT_SIZE_BYTES,
-                "Pre padded ciphertext size {} is already greater than {MINIMUM_CIPHERTEXT_SIZE_BYTES}",
-                ciphertext.len()
-            );
+        // A multisig with many keys can already be larger
+        if let Some(base_padding_bytes) = self.base_padding_bytes
+            && ciphertext.len() < MINIMUM_CIPHERTEXT_SIZE_BYTES
+        {
             ciphertext.extend_from_slice(&base_padding_bytes);
             anyhow::ensure!(
                 ciphertext.len() >= MINIMUM_CIPHERTEXT_SIZE_BYTES,
