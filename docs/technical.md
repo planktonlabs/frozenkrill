@@ -25,7 +25,7 @@ Once decrypted, the header layout is:
 - version: 4 bytes, an unsigned little-endian integer,
 - length: 4 bytes, an unsigned little-endian integer,
 
-The `key` encrypts/decrypts the first `length` bytes of `ciphertext` in the same way, with the `nonce` of the header. They include the tag of 16 bytes, and all bytes after them are random padding.
+The `key` encrypts/decrypts the first `length` bytes of `ciphertext` in the same way, with the `nonce` of the header. They include the tag of 16 bytes, and all bytes after them are random padding. Compact files have no padding, so their size tells the length of the seed or the number of keys of a multisig.
 
 Once decrypted we have two options depending on `version`:
 - for version = 0, a json compressed with zlib ([RFC 1950](https://www.rfc-editor.org/rfc/rfc1950), not gzip) containing exactly what's shown in the `show-secrets` command.
@@ -38,6 +38,8 @@ Its numbers are written like the CompactSize of Bitcoin's transactions: one byte
 - its origin: the number 0 if there is none, or else the number 1, the 4 bytes of the master key's fingerprint and a path,
 - if it's extended: the 78 bytes of [BIP 32](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki) without the checksum, the path after the key (0 for receiving or 1 for change), and the number 1 for the final `/*`,
 - if it's raw: the number 0 and the 33 bytes of the public key, or the numbers 1 and 32 and the 32 bytes of an x-only one.
+
+Versions up to 0.2.0-rc9 could also make a multisig with a single address, whose keys don't end with `/*`. In its compact file the path after the key is empty, which is the number 0, and another 0 instead of the 1 says that there is no `/*`.
 
 A path is the number of its steps and then each step, with 2147483648 added to the hardened ones. The code is in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs).
 
