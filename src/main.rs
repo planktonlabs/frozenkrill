@@ -60,6 +60,8 @@ const PASSWORD_ENV: &str = "PASSWORD";
 const PASSWORD_HELP: &str =
     "Password used to encrypt the file. If not given, a prompt will ask for one";
 
+const REENCODE_PASSWORD_HELP: &str = "New password to encrypt the new file. If not given, a prompt will ask for one: the PASSWORD environment variable is only used to open the wallet";
+
 const KEYFILE_HELP: &str = "Files to be used for a complementary 'password'. Can be given multiple times. Multiple files and directories are allowed. Directories are followed recursively";
 const ENABLE_DURESS_WALLET: &str = "Will enable plausible deniability making the default wallet password a duress one (i.e to be used under coercion)";
 const INPUT_WALLET_HELP: &str =
@@ -616,6 +618,10 @@ fn cli_command() -> clap::Command {
         cmd = cmd.mut_subcommand(open, |sub| {
             sub.mut_subcommand("reencode", |re| {
                 re.mut_arg("use_testnet", |a| a.help(REENCODE_USE_TESTNET_HELP))
+                    // It has the password of the wallet being opened, which may be the one to replace
+                    .mut_arg("password", |a| {
+                        a.env(None::<&str>).help(REENCODE_PASSWORD_HELP)
+                    })
             })
         });
     }

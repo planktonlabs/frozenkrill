@@ -1684,8 +1684,8 @@ fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Resu
         "singlesig-generate --difficulty easy --keyfile key new1",
         "multisig-generate --difficulty easy --keyfile key --encrypted-wallet-output-file new2 2-of-2 1.txt 2.txt",
         "singlesig-batch-generate-export --difficulty easy --keyfile key --wallets-quantity 1 new3",
-        "singlesig-open --difficulty easy --keyfile key --password weak singlesig reencode --difficulty easy --keyfile key new4",
-        "multisig-open --difficulty easy --keyfile key --password weak multisig reencode --difficulty easy --keyfile key new5",
+        "singlesig-open --difficulty easy --keyfile key --password weak singlesig reencode --password= --difficulty easy --keyfile key new4",
+        "multisig-open --difficulty easy --keyfile key --password weak multisig reencode --password= --difficulty easy --keyfile key new5",
     ] {
         let (created, log) = run("", args)?;
         if created {
@@ -1695,6 +1695,17 @@ fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Resu
         }
     }
     assert!(accepted.is_empty(), "accepted by {accepted:#?}");
+    // PASSWORD opens the wallet, but the password of the new file has to be asked for
+    for args in [
+        "singlesig-open --difficulty easy --keyfile key singlesig reencode --difficulty easy --keyfile key new6",
+        "multisig-open --difficulty easy --keyfile key multisig reencode --difficulty easy --keyfile key new7",
+    ] {
+        let (created, log) = run("weak", args)?;
+        assert!(
+            !created && log.contains("failure reading password"),
+            "{args}: {log}"
+        );
+    }
     assert_eq!(std::fs::read_dir(temp.path())?.count(), files);
     assert_eq!(logs.matches("password is very weak").count(), 2, "{logs}");
     assert_eq!(logs.matches("PASSWORD environment").count(), 2, "{logs}");

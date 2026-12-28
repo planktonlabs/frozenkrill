@@ -65,6 +65,12 @@ Frozenkrill reads PSBT versions 0 and 2 in binary or base64 and saves a binary f
 
 To try signing with a public example wallet, see [the example files](./examples/README.md).
 
+## Changing the password, keyfiles or difficulty
+```shell
+$ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg reencode --keyfile anotherimage.jpg mywallet2
+```
+This saves the same wallet to a new file and keeps the old one. It asks for the password of the new file, or takes it from `--password` after `reencode`. The `PASSWORD` environment variable only opens the old file.
+
 ## Generating 3 wallets in a batch, each one containing a 12 word seed phrase
 ```shell
 $ frozenkrill singlesig-batch-generate-export --wallets-quantity 3 --use-12-words
