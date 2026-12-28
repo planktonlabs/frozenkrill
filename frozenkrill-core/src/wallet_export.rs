@@ -100,7 +100,10 @@ pub struct SinglesigJsonWalletPublicExportV0 {
     multisig_derivation_path: String,
     singlesig_receiving_output_descriptor: String,
     singlesig_change_output_descriptor: String,
+    // v0.1.0 didn't write these two, and nothing reads them
+    #[serde(default)]
     multisig_receiving_output_descriptor_key: String,
+    #[serde(default)]
     multisig_change_output_descriptor_key: String,
     script_type: String,
     network: String,

@@ -1221,6 +1221,7 @@ mod tests {
     use frozenkrill_core::serde_json;
 
     use super::*;
+    use crate::commands::common::multisig::parse_multisig_input;
 
     #[test]
     fn test_reset_terminal_survives_write_errors() -> anyhow::Result<()> {
@@ -1383,6 +1384,51 @@ mod tests {
         )?;
         // The wallet and its public info
         assert_eq!(std::fs::read_dir(path)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn files_of_earlier_versions_open_with_the_same_addresses() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let output = dir.path().join("public.json");
+        for (open, name, addresses_in) in [
+            ("singlesig-open", "v0.1.0-singlesig", "v0.1.0-singlesig"),
+            ("multisig-open", "v0.1.0-multisig", "v0.1.0-multisig"),
+            ("multisig-open", "v0.1.0-multisig.json", "v0.1.0-multisig"),
+            (
+                "singlesig-open",
+                "v0.2.0-rc9-compact-singlesig",
+                "v0.2.0-rc9-compact-singlesig",
+            ),
+            (
+                "multisig-open",
+                "v0.2.0-rc9-compact-multisig",
+                "v0.2.0-rc9-compact-multisig",
+            ),
+        ] {
+            let wallet = format!("{WALLETS}/{name}");
+            let export = [
+                "export-public-info",
+                "--quantity=3",
+                output.to_str().unwrap(),
+            ];
+            run(
+                false,
+                &[&[open, &keyfile], &OPTIONS[..], &[&wallet], &export].concat(),
+            )
+            .with_context(|| name)?;
+            let expected = addresses(Path::new(&format!("{WALLETS}/{addresses_in}.json")))?;
+            assert_eq!(addresses(&output)?, expected, "{name}");
+            std::fs::remove_file(&output)?;
+        }
+        // The public info of a v0.1.0 wallet can join a new multisig
+        let (term, theme) = get_term_theme(true);
+        let secp = get_secp(&mut rand::rng());
+        let public_info = PathBuf::from(format!("{WALLETS}/v0.1.0-singlesig.json"));
+        let segwit = Some(ScriptType::SegwitNative);
+        let inputs = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &public_info)?;
+        assert_eq!(inputs.receiving_descriptors.len(), 1);
         Ok(())
     }
 
