@@ -40,7 +40,7 @@ use frozenkrill_core::wallet_description::{
 use crate::{
     ENGLISH, InternetChecker, SinglesigBatchGenerateExportArgs, ask_non_duress_password,
     commands::common::{
-        CONTEXT_CORRUPTION_WARNING, double_check_non_duress_password,
+        CONTEXT_CORRUPTION_WARNING, double_check_non_duress_password, ensure_same_bytes,
         from_public_info_json_path_to_non_duress, from_wallet_to_public_info_json_path,
         generate_name, remove_unchecked,
     },
@@ -278,6 +278,9 @@ pub(super) fn core_batch_generate_export(
     secp.seeded_randomize(&seed);
     let secp = &*secp;
     let read_again = || -> anyhow::Result<Vec<_>> {
+        for (encrypted_wallet, output_path) in encrypted_wallets.iter().zip(&output_paths) {
+            ensure_same_bytes(encrypted_wallet, output_path)?;
+        }
         let pb = Arc::new(get_prefixed_progress_bar(
             wallets_quantity,
             "Wallet files",

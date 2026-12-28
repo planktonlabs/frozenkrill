@@ -7,7 +7,7 @@ use std::{
 use base32::Alphabet;
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    anyhow::{self, Context, bail},
+    anyhow::{self, Context, bail, ensure},
     bitcoin::secp256k1::{All, Secp256k1},
     blake3, ensure_outside_keyfiles,
     log::{self, debug},
@@ -95,10 +95,27 @@ pub(crate) fn save_checked<T>(
 ) -> anyhow::Result<T> {
     create_private_file(encrypted_wallet, path)
         .with_context(|| format!("failure saving encrypted wallet to {path:?}"))?;
-    let checked = check().inspect_err(|_| remove_unchecked(&[path]));
+    check_saved(encrypted_wallet, path, check)
+}
+
+fn check_saved<T>(
+    encrypted_wallet: &[u8],
+    path: &Path,
+    check: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let checked = ensure_same_bytes(encrypted_wallet, path).and_then(|()| check());
+    let checked = checked.inspect_err(|_| remove_unchecked(&[path]));
     let checked = checked.with_context(|| format!("The new wallet {path:?} isn't usable"))?;
     log::info!("Wallet saved to {path:?}");
     Ok(checked)
+}
+
+/// Checks that a file has exactly what was written. A wallet with a damaged salt still opens with the
+/// key that is in memory, but never again with the password.
+pub(crate) fn ensure_same_bytes(written: &[u8], path: &Path) -> anyhow::Result<()> {
+    let read = std::fs::read(path).with_context(|| format!("failure reading {path:?} again"))?;
+    ensure!(read == written, CONTEXT_CORRUPTION_WARNING);
+    Ok(())
 }
 
 /// Removes new wallets that couldn't be opened again, or that are part of a failed batch
@@ -356,6 +373,12 @@ mod tests {
         })
         .unwrap_err();
         assert!(format!("{error:#}").contains("unreadable"), "{error:#}");
+        assert!(!path.exists());
+        // One bit of the salt is wrong, which the key in memory doesn't notice
+        let (written, mut damaged) = ([7; 200], [7; 200]);
+        damaged[30] ^= 1;
+        std::fs::write(path, damaged)?;
+        assert!(check_saved(&written, path, || Ok(())).is_err());
         assert!(!path.exists());
         Ok(())
     }
