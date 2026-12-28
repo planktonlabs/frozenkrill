@@ -17,7 +17,9 @@ The `mywallet_pub.json` will be the file containing the receiving addresses, pub
 
 Encrypted wallets and the public info of a non duress wallet can only be read by the user who created them. If that was `root`, use `chown` before opening them as another user. All other files get the usual permissions.
 
-Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. Earlier versions of frozenkrill can't open wallet types added in newer versions (Taproot singlesig, Taproot multisig, MuSig2, and hybrid k-of-n MuSig2). Native SegWit wallet files work in all of them. All signers of a [multisig](#taproot-multisig) need the script type of the multisig, or `taproot` if it's a [MuSig2](#musig2-multisig) one.
+Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. All signers of a [multisig](#taproot-multisig) need the script type of the multisig, or `taproot` if it's a [MuSig2](#musig2-multisig) one.
+
+An older version of frozenkrill may not open a file made by a newer one, whose type of wallet or file it doesn't know. In particular, v0.1.0 opens none made by a later version, not even with Native SegWit addresses. The file isn't damaged: a newer version opens it and can show its seed phrase.
 
 Let's take a look at an abridged excerpt of `mywallet_pub.json` (see [docs/examples/public.json](./examples/public.json) for a complete export including the `multisig_*_output_descriptor_key` and `change_addresses` fields):
 ```json
