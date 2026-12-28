@@ -99,9 +99,7 @@ pub(super) fn singlesig_interactive_open(
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let (input_file_path, wallet_input) = ask_wallet_input_file(theme, term)?;
-    let ParsedWalletInputFile::Encrypted(encrypted_wallet) = wallet_input else {
-        bail!("Expected an encrypted wallet but got a different format: {wallet_input:?}")
-    };
+    let encrypted_wallet = wallet_input.into_encrypted()?;
     let keyfiles = if keyfiles.is_empty() {
         ask_for_keyfiles_open(theme, term)?
     } else {

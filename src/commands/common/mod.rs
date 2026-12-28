@@ -259,13 +259,23 @@ pub(crate) fn calculate_non_duress_output(
     Ok(non_duress_output_file_json)
 }
 
-#[derive(Debug)]
+// Not `Debug`, so that no message can quote a file
 pub(crate) enum ParsedWalletInputFile {
     Encrypted(EncryptedWalletDescription),
     PublicInfo(PublicInfoInput),
 }
 
-#[derive(Debug)]
+impl ParsedWalletInputFile {
+    pub(crate) fn into_encrypted(self) -> anyhow::Result<EncryptedWalletDescription> {
+        match self {
+            Self::Encrypted(wallet) => Ok(wallet),
+            Self::PublicInfo(_) => {
+                bail!("Expected an encrypted wallet but got the public info of a multisig")
+            }
+        }
+    }
+}
+
 pub(crate) enum PublicInfoInput {
     // TODO: add single sig pub support
     // TODO: add plain output descriptors (using something like try_parse_input_as_simple_descriptor)

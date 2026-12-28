@@ -494,10 +494,7 @@ fn ask_open_signers(
     for _ in 0..n {
         let (wallet, non_duress_password) = loop {
             let (_, wallet_input) = ask_wallet_input_file(theme, term)?;
-
-            let ParsedWalletInputFile::Encrypted(encrypted_wallet) = wallet_input else {
-                bail!("Expected encrypted wallet but got: {wallet_input:?}")
-            };
+            let encrypted_wallet = wallet_input.into_encrypted()?;
 
             let keyfiles = ask_for_keyfiles_open(theme, term)?;
             let difficulty = get_ask_difficulty(theme, term, None)?;
@@ -765,6 +762,8 @@ mod tests {
             format!("[73c5da0a/{secret}]tpub/0/*"),
             export.into(),
             export.replace("frozenkrill", secret),
+            export.replace("\"zoo wrong\"", r#"0, "sigtype": "zoo wrong""#),
+            export.replace("\"zoo wrong\"", r#"0, "sigtype": "zoo of wrong""#),
             coldcard(secret, ""),
             coldcard("p2wsh", secret),
         ] {
@@ -780,6 +779,44 @@ mod tests {
                     !error.contains("zoo") && !error.contains("wrong"),
                     "{error}"
                 );
+            }
+        }
+        // The public info of a multisig, with something else as its descriptors
+        for descriptor in [
+            secret.to_owned(),
+            format!("wsh({secret})"),
+            "wpkh(zoo)#zoowrong".into(),
+            format!("wpkh({XPUB}/0/*)"),
+            format!("tr({secret},sortedmulti_a(1,{secret}))"),
+            "tr(zoo,sortedmulti_a(1,zoo))#zoowrong".into(),
+            format!("tr(musig({secret},zoo)/0/*)"),
+            format!("tr(musig({XPUB}/0,zoo)/0/*)"),
+            "tr(musig(zoo,zoo)/0/*)#zoowrong".into(),
+        ] {
+            let file = tempdir.path().join("public.json");
+            let public_info = MultisigJsonWalletPublicExportV0 {
+                wallet: "frozenkrill".into(),
+                version: wallet_description::ZERO_MULTISIG_WALLET_VERSION,
+                sigtype: "1-of-2".into(),
+                script_type: "segwit-native".into(),
+                network: "bitcoin".into(),
+                receiving_output_descriptor: descriptor.clone(),
+                change_output_descriptor: descriptor,
+                receiving_addresses: vec![],
+                change_addresses: vec![],
+            };
+            std::fs::write(&file, public_info.to_vec_pretty()?)?;
+            let public_info =
+                MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(public_info)));
+            let opened =
+                multisig_core_open(theme.as_ref(), &term, &secp, public_info, Some(vec![]));
+            for error in [
+                opened.err().unwrap(),
+                read_wallet_input(&file)?.into_encrypted().err().unwrap(),
+            ] {
+                let error = format!("{error:?}");
+                let quoted = ["zoo", "wrong ", "#", &XPUB[..20]];
+                assert!(!quoted.iter().any(|q| error.contains(q)), "{error}");
             }
         }
         Ok(())

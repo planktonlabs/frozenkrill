@@ -91,10 +91,10 @@ impl SortedTr {
     ) -> anyhow::Result<(&DescriptorPublicKey, usize, &[DescriptorPublicKey])> {
         let mut leaves = self.0.leaves();
         let (Some(leaf), None) = (leaves.next(), leaves.next()) else {
-            bail!("Expected a single script in the Taproot descriptor {self}");
+            bail!("Expected a single script in the Taproot descriptor");
         };
         let Terminal::MultiA(keys) = &leaf.miniscript().node else {
-            bail!("Expected only sortedmulti_a in the Taproot descriptor {self}");
+            bail!("Expected only sortedmulti_a in the Taproot descriptor");
         };
         Ok((self.0.internal_key(), keys.k(), keys.data()))
     }
@@ -118,7 +118,7 @@ impl SortedTr {
         keys.sort_by_key(|(bytes, _)| *bytes);
         ensure!(
             keys.windows(2).all(|pair| pair[0].0 != pair[1].0),
-            "The same public key appears twice in {self}"
+            "The same public key appears twice in the Taproot descriptor"
         );
         let keys = keys.into_iter().map(|(_, key)| key).collect();
         let leaf = Miniscript::from_ast(Terminal::MultiA(Threshold::new(required, keys)?))?;
@@ -167,7 +167,7 @@ impl MusigTr {
                 {
                     participants.push(key.xkey.public_key);
                 }
-                _ => bail!("Expected an extended public key without a path in musig(), got {key}"),
+                _ => bail!("Expected only extended public keys without a path in musig()"),
             }
         }
         // Whoever has the private key of a point also has that of its negation
@@ -324,7 +324,8 @@ impl MusigTr {
             .split(',')
             .map(|key| {
                 DescriptorPublicKey::from_str(key)
-                    .with_context(|| format!("invalid key {key} in musig()"))
+                    .ok()
+                    .context("invalid key in musig()")
             })
             .collect::<anyhow::Result<_>>()?;
         if script == ")" {
@@ -343,7 +344,8 @@ impl MusigTr {
             .split(',')
             .map(|key| {
                 DescriptorPublicKey::from_str(key)
-                    .with_context(|| format!("invalid key {key} in sortedmulti_a()"))
+                    .ok()
+                    .context("invalid key in sortedmulti_a()")
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let expected = descriptor.keys.iter().map(|key| descriptor.on_branch(key));
@@ -408,7 +410,7 @@ impl OutputDescriptor {
     ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
         configuration.ensure_fits(ScriptType::TaprootMusig2)?;
         let Self::MusigTr(descriptor) = self else {
-            bail!("Expected a MuSig2 descriptor tr(musig(...)/0/*), got {self}");
+            bail!("Expected a MuSig2 descriptor tr(musig(...)/0/*)");
         };
         let total = usize::try_from(configuration.total)?;
         ensure!(
@@ -419,7 +421,7 @@ impl OutputDescriptor {
         // Otherwise fewer or more signers could spend than the configuration says
         ensure!(
             descriptor.fallback_required == musig2_fallback(configuration)?,
-            "A {configuration} MuSig2 multisig doesn't have the descriptor {self}"
+            "A {configuration} MuSig2 multisig doesn't have the descriptor that was given"
         );
         Ok(descriptor.branch_keys())
     }
@@ -440,12 +442,12 @@ impl OutputDescriptor {
         configuration: &MultisigType,
     ) -> anyhow::Result<HashSet<DescriptorPublicKey>> {
         let Self::SortedTr(descriptor) = self else {
-            bail!("Expected a Taproot descriptor tr(H,sortedmulti_a(...)), got {self}");
+            bail!("Expected a Taproot descriptor tr(H,sortedmulti_a(...))");
         };
         let (internal_key, k, keys) = descriptor.parts()?;
         ensure!(
             *internal_key == nums_internal_key()?,
-            "The Taproot internal key {internal_key} isn't the unspendable key of BIP 341, so its owner could spend without the other signers"
+            "The Taproot internal key isn't the unspendable key of BIP 341, so its owner could spend without the other signers"
         );
         let required = usize::try_from(configuration.required)?;
         ensure!(
@@ -521,24 +523,30 @@ impl fmt::Display for OutputDescriptor {
 impl FromStr for OutputDescriptor {
     type Err = anyhow::Error;
 
+    /// The errors never quote the text, as those of miniscript do. It can be from a file that was
+    /// picked by mistake.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        const CHECKSUM: &str = "invalid checksum of the descriptor";
         if s.contains(MUSIG) {
-            let text = checksum::verify_checksum(s)?;
+            let text = checksum::verify_checksum(s).ok().context(CHECKSUM)?;
             return MusigTr::parse(text)
-                .with_context(|| format!("invalid or unsupported MuSig2 descriptor {s}"))
+                .context("invalid or unsupported MuSig2 descriptor")
                 .map(Self::MusigTr);
         }
         if !s.contains(SORTED) {
-            return Ok(Self::Miniscript(Descriptor::from_str(s)?));
+            let descriptor = Descriptor::from_str(s).ok();
+            let descriptor = descriptor.context("invalid descriptor, or its checksum is wrong")?;
+            return Ok(Self::Miniscript(descriptor));
         }
         // The checksum covers the text before the replacement
-        let text = checksum::verify_checksum(s)?;
+        let text = checksum::verify_checksum(s).ok().context(CHECKSUM)?;
         ensure!(!text.contains('#'), "A descriptor has only one checksum");
         ensure!(
             !text.replace(SORTED, "").contains(UNSORTED),
             "A descriptor can't mix multi_a and sortedmulti_a"
         );
         match Descriptor::from_str(&text.replace(SORTED, UNSORTED))
+            .ok()
             .context("invalid sortedmulti_a descriptor")?
         {
             Descriptor::Tr(descriptor) => Ok(Self::SortedTr(SortedTr(descriptor))),
@@ -678,14 +686,11 @@ mod tests {
             let error = format!("{:#}", check(&bad).expect_err(&bad));
             assert!(error.contains(says), "{bad}: {error}");
         }
-        // Errors show the descriptor by its real name
+        // It's shown by its real name
         let descriptor = OutputDescriptor::from_str(&format!("tr({h},{good})"))?;
-        let segwit = crate::wallet_description::ScriptType::SegwitNative;
-        let error = crate::ms_ddpk_to_dpks(&descriptor, &configuration, &segwit).unwrap_err();
-        for text in [error.to_string(), format!("{descriptor:?}")] {
-            assert!(text.contains(&descriptor.to_string()), "{text}");
-            assert!(!text.replace(SORTED, "").contains(UNSORTED), "{text}");
-        }
+        let text = format!("{descriptor:?}");
+        assert!(text.contains(&descriptor.to_string()), "{text}");
+        assert!(!text.replace(SORTED, "").contains(UNSORTED), "{text}");
         // The same key with both parities, which are the same 32 bytes
         let x = &GENERATOR_X
             .iter()

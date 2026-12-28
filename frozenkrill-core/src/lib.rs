@@ -302,9 +302,9 @@ pub fn ms_ddpk_to_dpks(
                     ensure!(n == total, "expected total keys to be {total} but got {n}");
                     Ok(dpks.pks().iter().cloned().collect())
                 }
-                _other => bail!("Expected sorted multi Wsh, got {descriptors:?}"),
+                _other => bail!("Expected sorted multi Wsh"),
             },
-            other => bail!("Expected Wsh script type, got {other:?}"),
+            _ => bail!("Expected Wsh script type"),
         },
     }
 }
