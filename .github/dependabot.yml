@@ -9,8 +9,6 @@ updates:
       day: "monday"
       time: "06:00"
     open-pull-requests-limit: 10
-    reviewers:
-      - "planktonlabs"
     assignees:
       - "planktonlabs"
     commit-message:
@@ -28,8 +26,6 @@ updates:
       day: "monday"
       time: "06:00"
     open-pull-requests-limit: 5
-    reviewers:
-      - "planktonlabs"
     assignees:
       - "planktonlabs"
     commit-message:
