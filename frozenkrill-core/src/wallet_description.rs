@@ -33,9 +33,9 @@ use crate::{
     ms_ddpk_to_dpks, ms_dpks_to_ddpk,
     output_descriptor::OutputDescriptor,
     psbt::{
-        ErasedKeypair, musig2,
-        sealed::{Sealed, SignatureCounts},
-        sign_psbt, sign_psbt_inputs,
+        Coin, ErasedKeypair, Preview, musig2,
+        sealed::{Mode, Sealed},
+        sign_psbt_inputs,
     },
     utils,
 };
@@ -675,6 +675,24 @@ impl SingleSigWalletDescriptionV0 {
         }
     }
 
+    /// Whether an input spends one of the wallet's own addresses. The origins just suggest which.
+    fn owns_input(
+        &self,
+        input: &Input,
+        spent: &TxOut,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<bool> {
+        for index in suggested_indexes(&input.bip32_derivation, &input.tap_key_origins) {
+            let receiving = self.derive_receiving_addresses(index, 1, secp)?;
+            let change = self.derive_change_addresses(index, 1, secp)?;
+            let mut addresses = receiving.iter().chain(&change);
+            if addresses.any(|a| a.address.script_pubkey() == spent.script_pubkey) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The public key of the multisig account, which takes part in MuSig2
     pub(crate) fn multisig_public_key(&self) -> bitcoin::secp256k1::PublicKey {
         self.multisig_xpub.public_key
@@ -709,20 +727,30 @@ impl SingleSigWalletDescriptionV0 {
 }
 
 impl Sealed for SingleSigWalletDescriptionV0 {
-    fn sign_with_counts(
+    fn sign_inputs(
         &self,
         psbt: &mut Psbt,
+        mode: Mode,
         secp: &Secp256k1<All>,
-    ) -> anyhow::Result<SignatureCounts> {
+    ) -> anyhow::Result<Preview> {
         let singlesig = [&self.root_key, &self.singlesig_xpriv];
         let multisig = [&self.root_key, &self.multisig_xpriv];
-        sign_psbt(psbt, &[&singlesig, &multisig], secp)
+        sign_psbt_inputs(
+            psbt,
+            &[&singlesig, &multisig],
+            secp,
+            mode,
+            |input, spent| match self.owns_input(input, spent, secp)? {
+                true => Ok(Coin::Ours),
+                false => Ok(Coin::Elsewhere),
+            },
+        )
     }
 }
 
 impl PsbtWallet for SingleSigWalletDescriptionV0 {
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
-        Ok(self.sign_with_counts(psbt, secp)?.added)
+        Ok(self.sign_inputs(psbt, Mode::Sign, secp)?.added)
     }
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint> {
@@ -1450,13 +1478,20 @@ impl MultiSigWalletDescriptionV0 {
 }
 
 impl Sealed for MultiSigWalletDescriptionV0 {
-    fn sign_with_counts(
+    fn sign_inputs(
         &self,
         psbt: &mut Psbt,
+        mode: Mode,
         secp: &Secp256k1<All>,
-    ) -> anyhow::Result<SignatureCounts> {
+    ) -> anyhow::Result<Preview> {
         if self.script_type == ScriptType::TaprootMusig2 {
-            return musig2::sign_with_all(psbt, self, secp);
+            ensure!(mode == Mode::Sign, "MuSig2 has its own check");
+            let counts = musig2::sign_with_all(psbt, self, secp)?;
+            return Ok(Preview {
+                signed: counts.signed,
+                added: counts.added,
+                notes: Vec::new(),
+            });
         }
         let keys = self
             .inputs
@@ -1465,15 +1500,18 @@ impl Sealed for MultiSigWalletDescriptionV0 {
             .flat_map(|s| [&s.root_key, &s.multisig_xpriv])
             .collect_vec();
         let mut scanned = None;
-        sign_psbt_inputs(psbt, &[&keys], secp, |input, spent| {
-            self.owns_input(input, spent, &mut scanned, secp)
+        sign_psbt_inputs(psbt, &[&keys], secp, mode, |input, spent| {
+            match self.owns_input(input, spent, &mut scanned, secp)? {
+                true => Ok(Coin::Ours),
+                false => Ok(Coin::NotOurs),
+            }
         })
     }
 }
 
 impl PsbtWallet for MultiSigWalletDescriptionV0 {
     fn sign_psbt(&self, psbt: &mut Psbt, secp: &Secp256k1<All>) -> anyhow::Result<usize> {
-        Ok(self.sign_with_counts(psbt, secp)?.added)
+        Ok(self.sign_inputs(psbt, Mode::Sign, secp)?.added)
     }
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint> {

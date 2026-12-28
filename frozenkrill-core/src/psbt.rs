@@ -4,7 +4,7 @@ use bitcoin::secp256k1::{All, Keypair, Message, Secp256k1, schnorr};
 use bitcoin::{
     Amount, OutPoint, Psbt, PublicKey, Script, TapLeafHash, TapSighashType, Transaction, TxOut,
     Txid,
-    bip32::{DerivationPath, Xpriv},
+    bip32::{DerivationPath, KeySource, Xpriv},
     ecdsa,
     key::{TapTweak, XOnlyPublicKey},
     opcodes::all::OP_CODESEPARATOR,
@@ -50,16 +50,35 @@ pub(crate) mod sealed {
         pub added: usize,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        /// Finds out what can be signed, without making any signature
+        Preview,
+        Sign,
+    }
+
     pub trait Sealed {
-        fn sign_with_counts(
+        fn sign_inputs(
             &self,
             psbt: &mut Psbt,
+            mode: Mode,
             secp: &Secp256k1<All>,
-        ) -> anyhow::Result<SignatureCounts>;
+        ) -> anyhow::Result<Preview>;
     }
 }
 
-use sealed::SignatureCounts;
+use sealed::{Mode, SignatureCounts};
+
+/// What a wallet can sign in a PSBT.
+#[derive(Debug, Default)]
+pub struct Preview {
+    /// How many distinct signatures it can make
+    pub signed: usize,
+    /// How many of them the PSBT doesn't have yet
+    pub added: usize,
+    /// What the user should know about each input before signing, like why it stays unsigned
+    pub notes: Vec<String>,
+}
 
 /// A built-in wallet whose signer only adds or updates partial and Taproot signatures.
 pub trait SigningWallet: PsbtWallet + sealed::Sealed {}
@@ -136,6 +155,16 @@ impl SigningPsbt {
         if self.v2.is_some() { 2 } else { 0 }
     }
 
+    /// Finds out what [`Self::sign`] would do, to show it to the user first. It makes the same checks
+    /// but no signature. For MuSig2 there is [`Self::check_musig2`].
+    pub fn preview(
+        &self,
+        wallet: &impl SigningWallet,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<Preview> {
+        wallet.sign_inputs(&mut self.psbt.clone(), Mode::Preview, secp)
+    }
+
     /// Signs with a built-in wallet, which checks the inputs, fee and sighash.
     /// Returns the number of distinct signatures made (one per input and key, and for a Taproot
     /// script path per input, key and script), including replacements
@@ -145,7 +174,7 @@ impl SigningPsbt {
         wallet: &impl SigningWallet,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        let signed = wallet.sign_with_counts(&mut self.psbt, secp)?.signed;
+        let signed = wallet.sign_inputs(&mut self.psbt, Mode::Sign, secp)?.signed;
         if let Some(v2) = &mut self.v2
             && signed > 0
         {
@@ -346,33 +375,35 @@ fn refusal_error(psbt: &Psbt, refusal: policy::Refusal<Txid>) -> anyhow::Error {
     }
 }
 
-/// Signs every input that the keys can sign.
-pub(super) fn sign_psbt(
-    psbt: &mut Psbt,
-    key_groups: &[KeyGroup<'_>],
-    secp: &Secp256k1<All>,
-) -> anyhow::Result<SignatureCounts> {
-    sign_psbt_inputs(psbt, key_groups, secp, |_, _| Ok(true))
+/// Whose coin an input spends, for a wallet with keys that can sign for others, too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Coin {
+    Ours,
+    /// Signed, but the user should know that it isn't in one of the wallet's own addresses
+    Elsewhere,
+    /// Never signed
+    NotOurs,
 }
 
-/// Signs only the inputs that belong to the wallet, which `is_ours` tells from the input and the
-/// output it spends, for all of them before anything is signed.
+/// Signs every input that the keys can sign, but none that `whose` says isn't ours. It tells that
+/// from the input and the output it spends, for all of them before anything is signed.
 pub(super) fn sign_psbt_inputs(
     psbt: &mut Psbt,
     key_groups: &[KeyGroup<'_>],
     secp: &Secp256k1<All>,
-    mut is_ours: impl FnMut(&Input, &TxOut) -> anyhow::Result<bool>,
-) -> anyhow::Result<SignatureCounts> {
+    mode: Mode,
+    mut whose: impl FnMut(&Input, &TxOut) -> anyhow::Result<Coin>,
+) -> anyhow::Result<Preview> {
     anyhow::ensure!(
         key_groups.iter().any(|keys| !keys.is_empty()),
         "No keys given for sign psbt"
     );
     validate_for_signing(psbt)?;
     let prevouts = spent_outputs(psbt).context("a spent output is missing")?;
-    let ours = std::iter::zip(&psbt.inputs, &prevouts)
-        .map(|(input, spent)| is_ours(input, spent))
+    let coins = std::iter::zip(&psbt.inputs, &prevouts)
+        .map(|(input, spent)| whose(input, spent))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(psbt.sign_partial(key_groups, &prevouts, &ours, secp))
+    Ok(psbt.sign_partial(key_groups, &prevouts, &coins, mode, secp))
 }
 
 /// A key pair erased on drop. Best effort: it is `Copy`, so libraries and the compiler can leave
@@ -508,9 +539,10 @@ trait PsbtExt {
         &mut self,
         key_groups: &[KeyGroup<'_>],
         prevouts: &[TxOut],
-        ours: &[bool],
+        coins: &[Coin],
+        mode: Mode,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> SignatureCounts
+    ) -> Preview
     where
         C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification;
     fn output_type(&self, input_index: usize) -> Result<OutputType, SignError>;
@@ -523,17 +555,22 @@ trait PsbtExt {
         key_groups: &[KeyGroup<'_>],
         input_index: usize,
         cache: &mut SighashCache<T>,
+        mode: Mode,
+        problems: &mut Vec<String>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> Result<SignatureCounts, SignError>
     where
         C: bitcoin::secp256k1::Signing,
         T: Borrow<Transaction>;
+    #[allow(clippy::too_many_arguments)]
     fn bip32_sign_schnorr<C, T>(
         &mut self,
         key_groups: &[KeyGroup<'_>],
         input_index: usize,
         prevouts: &[TxOut],
         cache: &mut SighashCache<T>,
+        mode: Mode,
+        problems: &mut Vec<String>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> anyhow::Result<SignatureCounts>
     where
@@ -541,19 +578,56 @@ trait PsbtExt {
         T: Borrow<Transaction>;
 }
 
+/// A path to show to the user. Whoever wrote the PSBT may have given an endless one.
+fn short(path: &DerivationPath) -> String {
+    match path.as_ref().get(..10) {
+        Some(start) if path.len() > 10 => format!("{}/...", DerivationPath::from(start)),
+        _ => path.to_string(),
+    }
+}
+
+/// Why none of the keys that an input names is ours to sign with.
+fn no_key_problem<'a>(
+    key_groups: &[KeyGroup<'_>],
+    origins: impl Iterator<Item = &'a KeySource>,
+    secp: &Secp256k1<impl bitcoin::secp256k1::Signing>,
+) -> String {
+    let named = origins
+        .map(|(fingerprint, _)| fingerprint)
+        .unique()
+        .take(15);
+    let named = named.map(ToString::to_string).collect_vec();
+    if named.is_empty() {
+        return "the PSBT doesn't have the origin of its key".into();
+    }
+    let ours = key_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|key| key.expose_secret().0.fingerprint(secp))
+        .unique();
+    format!(
+        "it needs a key of {}, but this wallet has the fingerprints {}",
+        named.join(" or "),
+        ours.map(|f| f.to_string()).join(" and ")
+    )
+}
+
 impl PsbtExt for Psbt {
     /// Attempts to create all signatures required by this PSBT's `bip32_derivation` field, adding
-    /// them to `partial_sigs`.
+    /// them to `partial_sigs`. A preview only counts them.
     ///
     /// # Returns
     ///
-    /// - Ok: Counts of signatures made and newly added.
+    /// - Ok: Counts of signatures made and newly added. If a key of ours can't sign, `problems` says
+    ///   why.
     /// - Err: Error encountered trying to calculate the sighash AND we had the signing key.
     fn bip32_sign_ecdsa<C, T>(
         &mut self,
         key_groups: &[KeyGroup<'_>],
         input_index: usize,
         cache: &mut SighashCache<T>,
+        mode: Mode,
+        problems: &mut Vec<String>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> Result<SignatureCounts, SignError>
     where
@@ -564,7 +638,7 @@ impl PsbtExt for Psbt {
 
         let input = &mut self.inputs[input_index]; // Index checked in call to `sighash_ecdsa`.
 
-        let before = input.partial_sigs.len();
+        let mut counts = SignatureCounts::default();
         let mut used = BTreeSet::new();
 
         for (public_key, (fingerprint, path)) in &input.bip32_derivation {
@@ -579,27 +653,34 @@ impl PsbtExt for Psbt {
                 })
                 .dedup();
             for key in keys {
-                if path.len() > usize::from(u8::MAX - key.depth) {
-                    continue;
-                }
                 let (msg, sighash_type) = msg_sighash_ty_res.clone()?;
                 // Best effort: dependencies, the compiler and allocator can leave copies.
-                let Ok(derived) = key
-                    .derive_priv(secp, path)
-                    .map(|key| Zeroizing::new(WExtendedPrivKey(key)))
-                else {
+                let derived = (path.len() <= usize::from(u8::MAX - key.depth))
+                    .then(|| key.derive_priv(secp, path).ok())
+                    .flatten()
+                    .map(|key| Zeroizing::new(WExtendedPrivKey(key)));
+                let Some(derived) = derived else {
+                    problems.push(format!(
+                        "the path {path} of its key {public_key} is invalid"
+                    ));
                     continue;
                 };
                 let sk = &derived.0.private_key;
                 let pk = PublicKey::new(sk.public_key(secp));
                 // The network would never accept a signature by a key that the script doesn't have
                 if pk.inner != *public_key {
-                    warn!(
-                        "Input {input_index}: the wallet has another key than {public_key} at {path}, so it can't sign for it"
-                    );
+                    problems.push(format!(
+                        "the wallet has another key than {public_key} at the path {}",
+                        short(path)
+                    ));
                     continue;
                 }
                 if used.insert(pk) {
+                    counts.signed += 1;
+                    counts.added += usize::from(!input.partial_sigs.contains_key(&pk));
+                    if mode == Mode::Preview {
+                        continue;
+                    }
                     let sig = ecdsa::Signature {
                         signature: secp.sign_ecdsa(&msg, sk),
                         sighash_type,
@@ -610,14 +691,19 @@ impl PsbtExt for Psbt {
             }
         }
 
-        Ok(SignatureCounts {
-            signed: used.len(),
-            added: input.partial_sigs.len() - before,
-        })
+        if counts.signed == 0 && problems.is_empty() {
+            problems.push(no_key_problem(
+                key_groups,
+                input.bip32_derivation.values(),
+                secp,
+            ));
+        }
+        Ok(counts)
     }
 
     /// Makes every Taproot signature (BIP 341 and BIP 342) that our keys can give for an input: by
-    /// the key path into `tap_key_sig`, and for each script of each key into `tap_script_sigs`.
+    /// the key path into `tap_key_sig`, and for each script of each key into `tap_script_sigs`. A
+    /// preview only counts them.
     ///
     /// The PSBT's keys and scripts are only hints. Before a private key is derived, the internal key
     /// and merkle root, or the script and its control block, must produce the script of the spent
@@ -625,7 +711,8 @@ impl PsbtExt for Psbt {
     ///
     /// # Returns
     ///
-    /// - Ok: Counts of signatures made and newly added, zero if the input isn't ours to sign.
+    /// - Ok: Counts of signatures made and newly added, zero if the input isn't ours to sign. If a
+    ///   key of ours can't sign, `problems` says why.
     /// - Err: A signature couldn't be made or didn't verify, and the input is unchanged.
     fn bip32_sign_schnorr<C, T>(
         &mut self,
@@ -633,6 +720,8 @@ impl PsbtExt for Psbt {
         input_index: usize,
         prevouts: &[TxOut],
         cache: &mut SighashCache<T>,
+        mode: Mode,
+        problems: &mut Vec<String>,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
     ) -> anyhow::Result<SignatureCounts>
     where
@@ -640,9 +729,10 @@ impl PsbtExt for Psbt {
         T: Borrow<Transaction>,
     {
         let input = &mut self.inputs[input_index];
+        let mut counts = SignatureCounts::default();
         let Some(output_key) = taproot_output_key(&prevouts[input_index].script_pubkey) else {
-            warn!("Not signing input {input_index}: it doesn't spend a valid Taproot output");
-            return Ok(SignatureCounts::default());
+            problems.push("it doesn't spend a valid Taproot output".into());
+            return Ok(counts);
         };
         let mut key_path = None;
         let mut script_path = Vec::new();
@@ -651,10 +741,7 @@ impl PsbtExt for Psbt {
                 .iter()
                 .flat_map(|group| group.iter())
                 .map(|key| &key.expose_secret().0)
-                .filter(|key| {
-                    key.fingerprint(secp) == *fingerprint
-                        && path.len() <= usize::from(u8::MAX - key.depth)
-                })
+                .filter(|key| key.fingerprint(secp) == *fingerprint)
                 .peekable();
             if keys.peek().is_none() {
                 continue;
@@ -664,9 +751,9 @@ impl PsbtExt for Psbt {
             let signs_key_path = leaf_hashes.is_empty();
             if signs_key_path {
                 if input.tap_internal_key != Some(*public_key) {
-                    debug!(
-                        "Input {input_index}: {public_key} has no script and isn't the internal key"
-                    );
+                    problems.push(format!(
+                        "{public_key} has no script and isn't the Taproot internal key"
+                    ));
                     continue;
                 }
                 if public_key
@@ -675,9 +762,8 @@ impl PsbtExt for Psbt {
                     .to_x_only_public_key()
                     != output_key
                 {
-                    warn!(
-                        "Not signing input {input_index}: its Taproot internal key doesn't match the output it spends"
-                    );
+                    problems
+                        .push("its Taproot internal key doesn't match the output it spends".into());
                     continue;
                 }
             }
@@ -686,7 +772,7 @@ impl PsbtExt for Psbt {
                 .filter(|leaf_hash| {
                     let checked = check_leaf(input, *leaf_hash, public_key, output_key, secp);
                     if let Err(problem) = &checked {
-                        warn!("Not signing script {leaf_hash} of input {input_index}: {problem}");
+                        problems.push(format!("the script {leaf_hash} can't be signed: {problem}"));
                     }
                     checked.is_ok()
                 })
@@ -698,10 +784,24 @@ impl PsbtExt for Psbt {
                 ty @ (TapSighashType::Default | TapSighashType::All) => ty,
                 other => anyhow::bail!("sighash type {other} doesn't commit to everything"),
             };
-            let Some(pair) = keys.find_map(|key| derive_keypair(key, path, public_key, secp))
-            else {
+            let pair = keys
+                .filter(|key| path.len() <= usize::from(u8::MAX - key.depth))
+                .find_map(|key| derive_keypair(key, path, public_key, secp));
+            let Some(pair) = pair else {
+                problems.push(format!(
+                    "the wallet has another key than {public_key} at the path {}",
+                    short(path)
+                ));
                 continue;
             };
+            let new =
+                |leaf: &TapLeafHash| !input.tap_script_sigs.contains_key(&(*public_key, *leaf));
+            counts.signed += usize::from(signs_key_path) + leaf_hashes.len();
+            counts.added += usize::from(signs_key_path && input.tap_key_sig.is_none())
+                + leaf_hashes.iter().copied().filter(new).count();
+            if mode == Mode::Preview {
+                continue;
+            }
             if signs_key_path {
                 let tweaked =
                     ErasedKeypair(pair.0.tap_tweak(secp, input.tap_merkle_root).to_keypair());
@@ -732,19 +832,20 @@ impl PsbtExt for Psbt {
                 script_path.push(((*public_key, leaf_hash), signature));
             }
         }
-        let mut counts = SignatureCounts::default();
         if let Some(signature) = key_path {
             debug!("Signed input {input_index} by the Taproot key path");
-            counts.signed += 1;
-            counts.added += usize::from(input.tap_key_sig.replace(signature).is_none());
+            input.tap_key_sig = Some(signature);
         }
         for (key, signature) in script_path {
             debug!(
                 "Signed input {input_index} with {} for script {}",
                 key.0, key.1
             );
-            counts.signed += 1;
-            counts.added += usize::from(input.tap_script_sigs.insert(key, signature).is_none());
+            input.tap_script_sigs.insert(key, signature);
+        }
+        if counts.signed == 0 && problems.is_empty() {
+            let origins = input.tap_key_origins.values().map(|(_, origin)| origin);
+            problems.push(no_key_problem(key_groups, origins, secp));
         }
         Ok(counts)
     }
@@ -838,43 +939,66 @@ impl PsbtExt for Psbt {
         &mut self,
         key_groups: &[KeyGroup<'_>],
         prevouts: &[TxOut],
-        ours: &[bool],
+        coins: &[Coin],
+        mode: Mode,
         secp: &bitcoin::secp256k1::Secp256k1<C>,
-    ) -> SignatureCounts
+    ) -> Preview
     where
         C: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification,
     {
         let tx = self.unsigned_tx.clone(); // clone because we need to mutably borrow when signing.
         let mut cache = SighashCache::new(&tx);
 
-        let mut counts = SignatureCounts::default();
+        let mut result = Preview::default();
 
-        for i in 0..self.inputs.len() {
-            if ours.get(i) != Some(&true) {
-                warn!("Not signing input {i}: it doesn't belong to the opened wallet");
-                continue;
-            }
-            let input = match self.signing_algorithm(i) {
-                Ok(SigningAlgorithm::Ecdsa) => self
-                    .bip32_sign_ecdsa(key_groups, i, &mut cache, secp)
-                    .map_err(Into::into),
-                Ok(SigningAlgorithm::Schnorr) => {
-                    self.bip32_sign_schnorr(key_groups, i, prevouts, &mut cache, secp)
+        for (i, coin) in (0..self.inputs.len()).zip(coins) {
+            let mut problems = Vec::new();
+            let counts = match self.signing_algorithm(i) {
+                _ if *coin == Coin::NotOurs => {
+                    Err(anyhow::anyhow!("it doesn't belong to the opened wallet"))
                 }
+                Ok(SigningAlgorithm::Ecdsa) => self
+                    .bip32_sign_ecdsa(key_groups, i, &mut cache, mode, &mut problems, secp)
+                    .map_err(Into::into),
+                Ok(SigningAlgorithm::Schnorr) => self.bip32_sign_schnorr(
+                    key_groups,
+                    i,
+                    prevouts,
+                    &mut cache,
+                    mode,
+                    &mut problems,
+                    secp,
+                ),
                 Err(other) => Err(other.into()),
             };
-            match input {
-                Ok(input) if input.signed > 0 => {
-                    counts.signed += input.signed;
-                    counts.added += input.added;
-                }
-                Ok(_) => {
-                    warn!("Input {i} got no signature from this wallet")
-                }
-                Err(e) => warn!("Can't sign input {i}: {e:#}"),
+            let counts = counts.unwrap_or_else(|e| {
+                problems.push(format!("{e:#}"));
+                SignatureCounts::default()
+            });
+            result.signed += counts.signed;
+            result.added += counts.added;
+            let problems = problems.join(", and ");
+            if counts.signed == 0 {
+                result
+                    .notes
+                    .push(format!("Input {i} can't be signed: {problems}"));
+            } else if !problems.is_empty() {
+                result
+                    .notes
+                    .push(format!("Input {i} lacks a signature: {problems}"));
+            }
+            if counts.signed > 0 && *coin == Coin::Elsewhere {
+                result.notes.push(format!(
+                    "Input {i} doesn't spend one of this wallet's own addresses, but its seed can sign for it"
+                ));
             }
         }
-        counts
+        if mode == Mode::Sign {
+            for note in &result.notes {
+                warn!("{note}");
+            }
+        }
+        result
     }
 }
 
@@ -889,6 +1013,14 @@ mod tests {
     const TEST_PSBT_HEX: &str = "70736274ff010071020000000187ca9152f3540a73cfd51115277667e91a548fcf0544276f05fba9628c27fc5c0000000000fdffffff022a6203000000000016001487b78396f6f85213bce62e3374661bc578ae39d610560d00000000001600145c217d465b15f3c3041f9eac8ae88133485d4f6ae6340b00000100710200000001aa20bc793370fb83dba9a87753969fd3b9d7fd361be40a55d302f0d6fa1ddc410000000000feffffff02a8b81000000000001600149ef71340cba5b463069cfa4d781390cc9eefadb234de14d4010000001600140f4a26ef5174291b5c02b258a605d33944081b9f27cd240001011fa8b81000000000001600149ef71340cba5b463069cfa4d781390cc9eefadb2010304010000002206037a0f324d4c7baccc4da3bb2594cee6ee9f3b0771231fa7ce89b14ae191232bab0ccee87ee50000000001000000002202029402da79dd8b0d4f4d8eb625aaa79908088d0b1e10fbf70ab70fd5c84fbabbeb0ccee87ee501000000000000000000";
     // The key that signs the input of TEST_PSBT_HEX
     const TEST_SPRIV: &str = "vprv9Ks2HJ9nwsjejp3mbQnSKEEZfN9jNNAEvrBvZP6N3P473Q2u6Noskm5nSu7wyoyNZB6T4e9U5FWYPjcQFsFKFoATH6hWYkrr2GShCuAwfYs";
+
+    fn sign_psbt(
+        psbt: &mut Psbt,
+        key_groups: &[KeyGroup<'_>],
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<Preview> {
+        sign_psbt_inputs(psbt, key_groups, secp, Mode::Sign, |_, _| Ok(Coin::Ours))
+    }
 
     fn test_xpriv() -> anyhow::Result<Secret<WExtendedPrivKey>> {
         Ok(Secret::from(Box::new(WExtendedPrivKey(

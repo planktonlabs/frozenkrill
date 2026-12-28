@@ -4,17 +4,21 @@ use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     anyhow::{self, bail, ensure},
     bitcoin::{
-        Address, Network, Psbt,
+        Address, Network, Psbt, Transaction,
+        absolute::LockTime,
+        relative,
         secp256k1::{All, Secp256k1},
+        transaction::Version,
     },
-    itertools::Itertools,
     log::{self, debug},
     psbt::{
         SigningPsbt, SigningWallet,
         musig2::{SecondRound, SpendPath},
         validate_for_signing, verified_fee,
     },
-    wallet_description::{MultiSigWalletDescriptionV0, PsbtWallet, ScriptType},
+    wallet_description::{
+        CHANGE_SCAN_QUANTITY, MultiSigWalletDescriptionV0, PsbtWallet, ScriptType,
+    },
 };
 
 use crate::open_multisig_wallet_non_interactive;
@@ -29,7 +33,7 @@ use super::common::{
     double_check_non_duress_password, from_input_to_round1_psbt, from_input_to_signed_psbt,
 };
 
-/// What the user reads before confirming: every output, then the fee.
+/// What the user reads before confirming: every output, then the fee. Whatever isn't usual follows.
 fn review_lines(
     psbt: &Psbt,
     wallet: &impl PsbtWallet,
@@ -39,6 +43,7 @@ fn review_lines(
     let fee = verified_fee(psbt)?;
     let change_indexes = wallet.find_change_indexes(psbt, secp)?;
     let mut lines = Vec::new();
+    let mut sent = 0;
     for (output_index, (output, change_index)) in psbt
         .unsigned_tx
         .output
@@ -47,8 +52,15 @@ fn review_lines(
         .enumerate()
     {
         let label = match change_index {
+            // Change goes to the next unused index, so the coins may be hard to find there
+            Some(index) if index >= CHANGE_SCAN_QUANTITY => {
+                format!("Change (index {index}, beyond the first {CHANGE_SCAN_QUANTITY})")
+            }
             Some(index) => format!("Change (index {index})"),
-            None => "Output".to_string(),
+            None => {
+                sent += output.value.to_sat();
+                "Output".to_string()
+            }
         };
         let address = Address::from_script(output.script_pubkey.as_script(), network);
         let s = address
@@ -57,6 +69,7 @@ fn review_lines(
             .unwrap_or_else(|_| output.script_pubkey.as_script().to_string());
         let address_type = match address.as_ref().map(|a| a.address_type()) {
             Ok(Some(address_type)) => address_type.to_string(),
+            _ if output.script_pubkey.is_op_return() => "data".to_string(),
             other => {
                 debug!("Got {other:?} while trying to figure address type");
                 "unknown".to_string()
@@ -72,7 +85,72 @@ fn review_lines(
         fee.to_btc(),
         fee.to_sat()
     ));
+    lines.extend(high_fee(&psbt.unsigned_tx, fee.to_sat(), sent));
+    lines.extend(lock_times(&psbt.unsigned_tx));
     Ok(lines)
+}
+
+/// Warns about a fee above 10% of the amount sent, or above any usual fee rate.
+fn high_fee(tx: &Transaction, fee: u64, sent: u64) -> Option<String> {
+    let outputs = tx.output.iter().map(|output| output.value.to_sat()).sum();
+    // A payment to oneself has only change
+    let amount = if sent > 0 { sent } else { outputs };
+    // The signatures will make it bigger, so this is the most that it can be
+    let rate = fee / (tx.vsize() as u64).max(1);
+    let percent = u128::from(fee) * 100 / u128::from(amount.max(1));
+    (percent >= 10 || rate >= 1000).then(|| {
+        format!(
+            "WARNING: this fee is very high: {percent}% of the amount sent, up to {rate} sats/vB"
+        )
+    })
+}
+
+/// The lock times that the network will enforce.
+fn lock_times(tx: &Transaction) -> Vec<String> {
+    let mut lines = Vec::new();
+    if tx.is_lock_time_enabled() {
+        let until = match tx.lock_time {
+            LockTime::Blocks(height) => format!("block {}", height.to_consensus_u32()),
+            LockTime::Seconds(time) => utc(time.to_consensus_u32()),
+        };
+        // A lock time of zero is always over
+        if tx.lock_time != LockTime::ZERO {
+            lines.push(format!("Lock time: it can only be mined after {until}"));
+        }
+    }
+    for (index, input) in tx.input.iter().enumerate() {
+        let wait = match input.sequence.to_relative_lock_time() {
+            Some(relative::LockTime::Blocks(n)) if n.value() > 0 => format!("{} blocks", n.value()),
+            Some(relative::LockTime::Time(n)) if n.value() > 0 => {
+                format!("{} minutes", u32::from(n.value()) * 512 / 60)
+            }
+            _ => continue,
+        };
+        if tx.version >= Version::TWO {
+            lines.push(format!(
+                "Lock time: it can only be mined {wait} after the coin of input {index}"
+            ));
+        }
+    }
+    lines
+}
+
+/// The date and time of a Unix time, by the usual algorithm for the Gregorian calendar.
+fn utc(time: u32) -> String {
+    let (days, seconds) = (time / 86_400, time % 86_400);
+    // Counted from March, so that the leap day is the last one of a year
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (year, month) = match month {
+        0..=9 => (year + era * 400, month + 3),
+        _ => (year + era * 400 + 1, month - 9),
+    };
+    let (hour, minute) = (seconds / 3600, seconds / 60 % 60);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 pub(super) fn ask_sign_non_duress(theme: &dyn Theme, term: &Term) -> anyhow::Result<bool> {
@@ -107,15 +185,14 @@ pub(super) fn sign_core(
             })
             .sum::<usize>()
     };
-    let partial_sigs_count_before = signature_count(psbt.as_psbt());
-    if psbt.sign(wallet, secp)? == 0 {
-        bail!(
-            "This PSBT file has not input matching our fingerprints {}",
-            wallet.get_pub_fingerprints().iter().join(" ")
-        )
-    }
-    let partial_sigs_count_after = signature_count(psbt.as_psbt());
-    if partial_sigs_count_before == partial_sigs_count_after {
+    // Nothing is signed before the user has seen what it is
+    let preview = psbt.preview(wallet, secp)?;
+    ensure!(
+        preview.signed > 0,
+        "There is nothing to sign in this PSBT file:\n- {}",
+        preview.notes.join("\n- ")
+    );
+    if preview.added == 0 {
         log::warn!("The PSBT file has been already signed!");
         if !dialoguer::Confirm::with_theme(theme)
             .with_prompt("Sign again?")
@@ -125,16 +202,23 @@ pub(super) fn sign_core(
             return Ok(());
         }
     }
-    let new_sigs = partial_sigs_count_after - partial_sigs_count_before;
-
     for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
         eprintln!("{line}");
+    }
+    for note in preview.notes {
+        eprintln!("{note}");
     }
     eprintln!("The signed PSBT will be saved in binary format.");
     if dialoguer::Confirm::with_theme(theme)
         .with_prompt("Sign the transaction with the above outputs?")
         .interact_on(term)?
     {
+        let before = signature_count(psbt.as_psbt());
+        ensure!(
+            psbt.sign(wallet, secp)? > 0,
+            "No signature could be made, so nothing was saved"
+        );
+        let new_sigs = signature_count(psbt.as_psbt()) - before;
         psbt.save(signed_psbt_output_file_path)?;
         log::info!("Saved signed PSBT to {signed_psbt_output_file_path:?}");
         log::info!("Added {new_sigs} new signatures");
@@ -417,8 +501,12 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     use frozenkrill_core::{
-        key_derivation::KeyDerivationDifficulty, psbt::open_psbt_file, rand,
-        random_generation_utils::get_secp, secrecy::SecretString,
+        bitcoin::{Amount, ScriptBuf, Sequence},
+        key_derivation::KeyDerivationDifficulty,
+        psbt::open_psbt_file,
+        rand,
+        random_generation_utils::get_secp,
+        secrecy::SecretString,
         wallet_description::read_decode_wallet,
     };
 
@@ -458,6 +546,61 @@ mod tests {
             example_docs.contains(&format!("```\n{}\n```", lines.join("\n"))),
             "docs/examples/README.md is out of date"
         );
+        // Whatever isn't usual is added below
+        let mut unusual = psbt.clone();
+        let sequences = [Sequence::ENABLE_LOCKTIME_NO_RBF, Sequence::from_height(144)];
+        let mined = "Lock time: it can only be mined";
+        for (lock_time, sequence, says) in [
+            (0, sequences[0], None),
+            (900_000, sequences[0], Some("after block 900000")),
+            (900_000, Sequence::MAX, None),
+            (
+                1_835_438_400,
+                sequences[0],
+                Some("after 2028-02-29 12:00 UTC"),
+            ),
+            (
+                0,
+                sequences[1],
+                Some("144 blocks after the coin of input 0"),
+            ),
+        ] {
+            unusual.unsigned_tx.lock_time = LockTime::from_consensus(lock_time);
+            unusual.unsigned_tx.input[0].sequence = sequence;
+            let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
+            let says: Vec<_> = says.iter().map(|says| format!("{mined} {says}")).collect();
+            assert_eq!(lines[3..], says);
+        }
+        let outputs = &mut unusual.unsigned_tx.output;
+        outputs[1].value = Amount::from_sat(34_000);
+        let far = wallet.derive_change_addresses(150, 1, &secp)?;
+        outputs[1].script_pubkey = far[0].address.script_pubkey();
+        outputs[0].script_pubkey = ScriptBuf::new_op_return([7; 3]);
+        for (_, path) in unusual.outputs[1].bip32_derivation.values_mut() {
+            *path = "84'/1'/0'/1/150".parse()?;
+        }
+        let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
+        assert!(lines[0].contains("070707 (data): "), "{}", lines[0]);
+        assert!(lines[1].starts_with("- 1: Change (index 150, beyond the first 100) tb1q"));
+        assert!(lines[3].starts_with("WARNING: this fee is very high: 10% of the amount sent"));
+
+        // Another wallet can't sign, and says why before asking anything
+        let other = Some(Arc::new(SecretString::new("other".into())));
+        let refused = sign_core(
+            theme.as_ref(),
+            &term,
+            &secp,
+            &wallet.change_seed_password(&other, &secp)?,
+            SigningPsbt::open(&docs.join("unsigned.psbt"))?,
+            &PathBuf::from("unused"),
+            wallet.network,
+        );
+        let error = refused.unwrap_err().to_string();
+        assert!(
+            error.contains("Input 0 can't be signed: it needs a key of"),
+            "{error}"
+        );
+
         wallet.sign_psbt(&mut psbt, &secp)?;
         assert!(psbt == open_psbt_file(&docs.join("signed.psbt"))?);
         Ok(())
