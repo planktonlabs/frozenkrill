@@ -1053,27 +1053,32 @@ pub fn ensure_origin_matches(
     Ok(())
 }
 
-/// The accounts behind the keys of one branch of a multisig: each key without the path of its branch.
-/// Refuses two keys of one account, and raw keys, whose account can't be known.
-fn cosigner_accounts<'a>(
-    keys: impl Iterator<Item = &'a DescriptorPublicKey>,
-) -> anyhow::Result<HashSet<(&'a Option<KeySource>, Xpub, Wildcard)>> {
-    let mut accounts = HashSet::new();
-    for key in keys {
-        let DescriptorPublicKey::XPub(xpub) = key else {
-            bail!("The key {key} isn't an extended public key that ends with /0/* or /1/*");
-        };
-        ensure!(
-            accounts.insert((&xpub.origin, xpub.xkey, xpub.wildcard)),
-            "The account of the key {key} has more than one key in the same descriptor"
-        );
-    }
-    Ok(accounts)
+type CosignerAccount<'a> = (&'a Option<KeySource>, Xpub, &'a [ChildNumber], Wildcard);
+
+/// The accounts behind the keys of one branch of a multisig: each key without the last step of its
+/// path, which has to be the branch. Refuses raw keys, whose account can't be known.
+fn cosigner_accounts(
+    keys: &HashSet<DescriptorPublicKey>,
+    branch: u32,
+) -> anyhow::Result<HashSet<CosignerAccount<'_>>> {
+    keys.iter()
+        .map(|key| {
+            let DescriptorPublicKey::XPub(xpub) = key else {
+                bail!("The key {key} isn't an extended public key that ends with /0/* or /1/*");
+            };
+            match xpub.derivation_path.as_ref().split_last() {
+                Some((ChildNumber::Normal { index }, account)) if *index == branch => {
+                    Ok((&xpub.origin, xpub.xkey, account, xpub.wildcard))
+                }
+                _ => bail!("The key {key} doesn't end with /{branch}/*"),
+            }
+        })
+        .collect()
 }
 
-/// Checks that the receiving and change addresses of a multisig belong to the same signers, each
-/// with a key of its own for either. Without all the signers loaded, nothing else tells whose keys
-/// the change goes to.
+/// Checks that the receiving and change addresses of a multisig belong to the same accounts of the
+/// same signers, each with a key of its own for either. Without all the signers loaded, nothing else
+/// tells whose keys the change goes to, or that its signer can find them.
 fn ensure_same_cosigners(
     receiving: &HashSet<DescriptorPublicKey>,
     change: &HashSet<DescriptorPublicKey>,
@@ -1084,23 +1089,31 @@ fn ensure_same_cosigners(
         );
     }
     ensure!(
-        cosigner_accounts(receiving.iter())? == cosigner_accounts(change.iter())?,
+        !have_different_signers(receiving, change),
         "The receiving and change descriptors don't have the same signers"
+    );
+    ensure!(
+        cosigner_accounts(receiving, 0)? == cosigner_accounts(change, 1)?,
+        "The keys for receiving and change addresses differ in more than the last step of their paths"
     );
     Ok(())
 }
 
-/// Whether the change surely needs other signers than the receiving addresses. Keys without a branch
-/// and raw keys, which earlier versions accepted for new multisigs, don't show that.
+/// Whether the change surely needs other signers than the receiving addresses. The same keys with
+/// other paths and raw keys, which earlier versions accepted for new multisigs, don't show that.
 fn have_different_signers(
     receiving: &HashSet<DescriptorPublicKey>,
     change: &HashSet<DescriptorPublicKey>,
 ) -> bool {
     let [receiving, change] = [receiving, change].map(|keys| {
-        let extended = |key: &&DescriptorPublicKey| matches!(key, DescriptorPublicKey::XPub(_));
-        cosigner_accounts(keys.iter().filter(extended)).ok()
+        let extended = keys.iter().filter_map(|key| match key {
+            DescriptorPublicKey::XPub(xpub) => Some((&xpub.origin, xpub.xkey)),
+            _ => None,
+        });
+        // A key can have several accounts
+        extended.counts()
     });
-    receiving.is_none() || receiving != change
+    receiving != change
 }
 
 /// Checks that a key is for the network and matches its origin.
@@ -1256,9 +1269,9 @@ impl MultiSigWalletDescriptionV0 {
         })
     }
 
-    /// Why the change of this wallet may belong to someone else, if it may. Its outputs are then
-    /// never reported as change. Only a SegWit multisig from the file of an earlier version can have
-    /// this problem.
+    /// Why the change of this wallet may belong to someone else, or be where its signers don't look
+    /// for it, if it may. Its outputs are then never reported as change. Only the file of an earlier
+    /// version, or one written by something else, can have this problem.
     pub fn cosigner_problem(&self) -> Option<&str> {
         self.problems.cosigners.as_deref()
     }
@@ -1444,9 +1457,16 @@ impl MultiSigWalletDescriptionV0 {
             }
         }
         if let Err(e) = ensure_same_cosigners(&receiving, &change) {
-            ensure!(*script_type == ScriptType::SegwitNative, e);
-            problems.cosigners = Some(e.to_string());
             problems.different_signers = have_different_signers(&receiving, &change);
+            let mut keys = receiving.iter().chain(&change);
+            let extended = keys.all(|key| matches!(key, DescriptorPublicKey::XPub(_)));
+            // Only the paths are wrong if the signers are the same
+            ensure!(
+                *script_type == ScriptType::SegwitNative
+                    || (extended && !problems.different_signers),
+                e
+            );
+            problems.cosigners = Some(e.to_string());
         }
         for signer in signers {
             signer.ensure_script_type(*script_type)?;
@@ -2827,14 +2847,17 @@ mod tests {
             &format!("tr({owner}"),
         );
         let spendable = OutputDescriptor::from_str(spendable.split('#').next().unwrap())?;
-        let error = |[receiving, change]: [&_; 2], signers: &[_], network, script_type| {
-            MultiSigWalletDescriptionV0::validate_descriptors(
-                receiving,
-                change,
-                &configuration,
-                signers,
+        let error = |[receiving, change]: [&OutputDescriptor; 2],
+                     signers: &[SingleSigWalletDescriptionV0],
+                     network,
+                     script_type| {
+            MultiSigWalletDescriptionV0::generate_from_ddpks(
+                signers.to_vec(),
+                receiving.clone(),
+                change.clone(),
+                configuration,
                 network,
-                &script_type,
+                script_type,
             )
             .map_or_else(|e| e.to_string(), |_| "accepted".into())
         };
@@ -3239,7 +3262,7 @@ mod tests {
             (
                 twice(receiving(ours)),
                 twice(change(ours)),
-                "more than one key",
+                "doesn't end with",
             ),
         ] {
             let error = error(receiving, change);

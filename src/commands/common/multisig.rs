@@ -183,7 +183,7 @@ fn warn_about_keys(wallet: &MultiSigWalletDescriptionV0) {
     if let Some(problem) = wallet.cosigner_problem() {
         log::warn!("{problem}");
         log::warn!(
-            "So the change of this wallet may belong to someone else, and no output of a PSBT will be shown as Change"
+            "So the change of this wallet may belong to someone else or be hard to find, and no output of a PSBT will be shown as Change"
         );
     } else if let Some(problem) = wallet.path_problem() {
         log::warn!("{problem}");

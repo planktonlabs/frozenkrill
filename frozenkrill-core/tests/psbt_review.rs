@@ -2253,38 +2253,86 @@ fn change_of_other_signers_is_refused_or_never_shown() -> anyhow::Result<()> {
 }
 
 /// Earlier versions created SegWit multisigs with keys like these, and could sign with the others.
+/// The public info of any multisig can also have other paths, which hide the change.
 #[test]
-fn segwit_multisigs_with_refused_keys_still_open_and_sign() -> anyhow::Result<()> {
+fn multisigs_with_refused_keys_still_open_and_sign() -> anyhow::Result<()> {
     type Wallet = MultiSigWalletDescriptionV0;
     let secp = get_secp(&mut rand::rng());
-    let real = multisig_of(ScriptType::SegwitNative, &[], &secp)?;
-    let signer = wallet(SEEDS[0], &secp)?;
-    let changed = wallet(SEEDS[2], &secp)?.receiving_multisig_public_descriptor();
-    let changed = changed.to_string();
-    let account = changed.strip_suffix("/0/*").unwrap();
-    let mainnet = account.replace("/48'/1'/", "/48'/0'/");
-    for (receiving, change, says, knows_its_change) in [
-        (account.into(), account.into(), "is the same for", false),
+    let (segwit, taproot) = (ScriptType::SegwitNative, ScriptType::Taproot);
+    // The paths of the keys of the other two signers, where C is the account of the last one
+    for (script_type, receiving, change, says, knows_its_change) in [
         (
-            format!("{mainnet}/0/*"),
-            format!("{mainnet}/1/*"),
+            segwit,
+            ["B/0/*", "C"],
+            ["B/1/*", "C"],
+            "is the same for",
+            false,
+        ),
+        (
+            taproot,
+            ["B/0/*", "C"],
+            ["B/1/*", "C"],
+            "is the same for",
+            false,
+        ),
+        (
+            segwit,
+            ["B/0/*", "MAINNET/0/*"],
+            ["B/1/*", "MAINNET/1/*"],
             "has the coin type 0'",
             true,
         ),
         (
-            changed.clone(),
-            format!("{account}/7/*"),
+            segwit,
+            ["B/0/*", "C/0/*"],
+            ["B/1/*", "C/7/*"],
             "doesn't end with /1/*",
+            false,
+        ),
+        (
+            taproot,
+            ["B/0/*", "C/0/*"],
+            ["B/1/*", "C/7/*"],
+            "doesn't end with /1/*",
+            false,
+        ),
+        (
+            segwit,
+            ["B/0/*", "C/5/0/*"],
+            ["B/1/*", "C/6/1/*"],
+            "differ in more than the last step",
+            false,
+        ),
+        // One signer with two branches of the same key
+        (
+            segwit,
+            ["C/0/0/*", "C/1/0/*"],
+            ["C/0/1/*", "C/1/1/*"],
+            "doesn't end with",
             true,
         ),
     ] {
-        let edited = |descriptor: &OutputDescriptor, branch, to: &str| {
+        let real = multisig_of(script_type, &[], &secp)?;
+        let signer = wallet_of(SEEDS[0], script_type, &secp)?;
+        let [second, account] = [SEEDS[1], SEEDS[2]].map(|seed| {
+            let signer = wallet_of(seed, script_type, &secp).unwrap();
+            let key = signer.receiving_multisig_public_descriptor().to_string();
+            key.strip_suffix("/0/*").unwrap().to_owned()
+        });
+        let mainnet = account.replace("/48'/1'/", "/48'/0'/");
+        let edited = |descriptor: &OutputDescriptor, branch, to: [&str; 2]| {
+            let [to_second, to_last] = to.map(|key| match key.split_at(1) {
+                ("B", path) => format!("{second}{path}"),
+                ("C", path) => format!("{account}{path}"),
+                _ => key.replace("MAINNET", &mainnet),
+            });
             let text = descriptor.to_string();
-            let text = text.replace(&format!("{account}/{branch}/*"), to);
+            let text = text.replace(&format!("{account}/{branch}/*"), &to_last);
+            let text = text.replace(&format!("{second}/{branch}/*"), &to_second);
             OutputDescriptor::from_str(text.split('#').next().unwrap())
         };
-        let receiving = edited(&real.receiving_descriptor, 0, &receiving)?;
-        let change = edited(&real.change_descriptor, 1, &change)?;
+        let receiving = edited(&real.receiving_descriptor, 0, receiving)?;
+        let change = edited(&real.change_descriptor, 1, change)?;
         let open = |open: fn(_, _, _, _, _, _) -> anyhow::Result<Wallet>| {
             open(
                 vec![signer.clone()],
