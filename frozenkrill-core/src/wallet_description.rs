@@ -2211,9 +2211,10 @@ mod tests {
             .public_key(&secp);
         let multi_child = multi.derive_priv(&secp, &path)?.to_priv().public_key(&secp);
         psbt.inputs[0].bip32_derivation = [(multi_child.inner, origin)].into();
-        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 2);
+        // Only the key that the input names gets a signature
+        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 1);
         let sigs = &psbt.inputs[0].partial_sigs;
-        assert!(sigs.contains_key(&single_child) && sigs.contains_key(&multi_child));
+        assert!(!sigs.contains_key(&single_child) && sigs.contains_key(&multi_child));
         Ok(())
     }
 

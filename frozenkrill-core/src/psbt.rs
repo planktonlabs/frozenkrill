@@ -554,7 +554,7 @@ impl PsbtExt for Psbt {
         let before = input.partial_sigs.len();
         let mut used = BTreeSet::new();
 
-        for (fingerprint, path) in input.bip32_derivation.values() {
+        for (public_key, (fingerprint, path)) in &input.bip32_derivation {
             // Preserve the first match in each legacy pass when fingerprints collide.
             let keys = key_groups
                 .iter()
@@ -579,6 +579,13 @@ impl PsbtExt for Psbt {
                 };
                 let sk = &derived.0.private_key;
                 let pk = PublicKey::new(sk.public_key(secp));
+                // The network would never accept a signature by a key that the script doesn't have
+                if pk.inner != *public_key {
+                    warn!(
+                        "Input {input_index}: the wallet has another key than {public_key} at {path}, so it can't sign for it"
+                    );
+                    continue;
+                }
                 if used.insert(pk) {
                     let sig = ecdsa::Signature {
                         signature: secp.sign_ecdsa(&msg, sk),
@@ -834,31 +841,25 @@ impl PsbtExt for Psbt {
                 warn!("Not signing input {i}: it doesn't belong to the opened wallet");
                 continue;
             }
-            match self.signing_algorithm(i) {
-                Ok(SigningAlgorithm::Ecdsa) => {
-                    match self.bip32_sign_ecdsa(key_groups, i, &mut cache, secp) {
-                        Ok(input) => {
-                            counts.signed += input.signed;
-                            counts.added += input.added;
-                        }
-                        Err(e) => {
-                            debug!("Can't sign input {i}: {e}");
-                        }
-                    }
-                }
+            let input = match self.signing_algorithm(i) {
+                Ok(SigningAlgorithm::Ecdsa) => self
+                    .bip32_sign_ecdsa(key_groups, i, &mut cache, secp)
+                    .map_err(Into::into),
                 Ok(SigningAlgorithm::Schnorr) => {
-                    match self.bip32_sign_schnorr(key_groups, i, prevouts, &mut cache, secp) {
-                        Ok(input) => {
-                            counts.signed += input.signed;
-                            counts.added += input.added;
-                        }
-                        Err(e) => warn!("Can't sign input {i}: {e:#}"),
-                    }
+                    self.bip32_sign_schnorr(key_groups, i, prevouts, &mut cache, secp)
                 }
-                Err(other) => {
-                    warn!("Can't sign input {i}: {other}");
-                }
+                Err(other) => Err(other.into()),
             };
+            match input {
+                Ok(input) if input.signed > 0 => {
+                    counts.signed += input.signed;
+                    counts.added += input.added;
+                }
+                Ok(_) => {
+                    warn!("Input {i} got no signature from this wallet")
+                }
+                Err(e) => warn!("Can't sign input {i}: {e:#}"),
+            }
         }
         counts
     }
