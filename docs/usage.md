@@ -75,6 +75,8 @@ This saves the same wallet to a new file and keeps the old one. It asks for the 
 ```shell
 $ frozenkrill singlesig-batch-generate-export --wallets-quantity 3 --use-12-words
 ```
+An optional last argument changes where they go: an existing directory receives all the files, and any other text replaces `wallet` at the start of their names. The paths are listed at the end.
+
 For instance this generates:
 ```shell
 $ ls

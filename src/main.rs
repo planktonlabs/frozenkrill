@@ -523,7 +523,7 @@ struct SinglesigBatchGenerateExportArgs {
     #[clap(long, help = "How many wallets to generate", default_value = "10")]
     wallets_quantity: usize,
     #[clap(
-        help = "Files names will be automatically generated based on this prefix",
+        help = "Files names will be automatically generated based on this prefix. If it's a directory, the files are saved into it",
         default_value = "wallet"
     )]
     output_prefix: String,
@@ -1252,6 +1252,15 @@ mod tests {
         assert!(check(&cli_command()) > 0);
     }
 
+    const WALLETS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/frozenkrill-core/tests/fixtures/wallets"
+    );
+    const OPTIONS: [&str; 2] = [
+        "--difficulty=easy",
+        "--password=frozenkrill public test password",
+    ];
+
     /// Runs a command line in this process.
     fn run(connected: bool, args: &[&str]) -> anyhow::Result<()> {
         let args = ["frozenkrill"].iter().chain(args);
@@ -1295,6 +1304,21 @@ mod tests {
         }
         std::fs::create_dir(dir.path().join("disabled"))?;
         assert_eq!(linked_network_interfaces(dir.path()), ["wlan0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_is_saved_to_the_given_directory() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let path = dir.path().to_str().unwrap();
+        let args = ["--wallets-quantity=1", &keyfile, path];
+        run(
+            false,
+            &[&["singlesig-batch-generate-export"], &OPTIONS[..], &args].concat(),
+        )?;
+        // The wallet and its public info
+        assert_eq!(std::fs::read_dir(path)?.count(), 2);
         Ok(())
     }
 }

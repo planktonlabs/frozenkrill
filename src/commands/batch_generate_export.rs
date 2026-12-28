@@ -26,6 +26,8 @@ use frozenkrill_core::{
     },
 };
 
+use path_absolutize::Absolutize;
+
 use crate::commands::{
     common::singlesig::generate_singlesig_public_info, generate::core::new_wallet_password,
 };
@@ -103,15 +105,10 @@ pub(super) fn core_batch_generate_export(
     let difficulty = args.difficulty;
     let mut name_salt = [0u8; KEY_SIZE];
     rng.fill_bytes(&mut name_salt);
-    let output_prefix = match output_prefix.trim() {
-        "" => "".into(),
-        other => {
-            if Path::new(other).is_dir() {
-                "".into()
-            } else {
-                format!("{other}_")
-            }
-        }
+    let (output_dir, output_prefix) = match output_prefix.trim() {
+        "" => (Path::new(""), "".into()),
+        dir if Path::new(dir).is_dir() => (Path::new(dir), "".into()),
+        other => (Path::new(""), format!("{other}_")),
     };
     use frozenkrill_core::rayon::prelude::*;
     let pb = Arc::new(get_prefixed_progress_bar(
@@ -128,7 +125,7 @@ pub(super) fn core_batch_generate_export(
         .map(|i| generate_name(&output_prefix, &name_salt, i, ""))
         .map(|name| {
             pb.inc(1);
-            Path::new(&name).to_owned()
+            output_dir.join(name)
         })
         .collect_into_vec(&mut output_paths);
     pb.finish_using_style();
@@ -321,6 +318,7 @@ pub(super) fn core_batch_generate_export(
         .collect();
     let decrypted_read_wallets = decrypted_read_wallets?;
     pb.finish_using_style();
+    let mut saved_paths = output_paths.clone();
     if !args.disable_public_info_export {
         let pb = Arc::new(get_prefixed_progress_bar(
             wallets_quantity,
@@ -366,6 +364,7 @@ pub(super) fn core_batch_generate_export(
         for (public_info, output_path) in public_infos.into_iter().zip(&output_paths) {
             let output_path = from_wallet_to_public_info_json_path(output_path)?;
             create_file(&public_info, &output_path)?;
+            saved_paths.push(output_path);
         }
         pb.finish_using_style();
         if let Some(non_duress_public_infos) = non_duress_public_infos {
@@ -374,18 +373,22 @@ pub(super) fn core_batch_generate_export(
                 "Non Duress",
                 "Saving...",
             ));
-            for (public_info, output_path) in non_duress_public_infos.into_iter().zip(output_paths)
+            for (public_info, output_path) in non_duress_public_infos.into_iter().zip(&output_paths)
             {
                 let output_path = from_public_info_json_path_to_non_duress(
-                    &from_wallet_to_public_info_json_path(&output_path)?,
+                    &from_wallet_to_public_info_json_path(output_path)?,
                 )?;
                 create_file(&public_info, &output_path)?;
+                saved_paths.push(output_path);
             }
             pb.finish_using_style();
         }
         log::info!(
             "Note: public information (containing xpub, receiving addresses and other params) have a .json extension. The encrypted wallets have no extension"
         );
+    }
+    for path in saved_paths {
+        log::info!("Saved {:?}", path.absolutize()?);
     }
     inform_custom_generate_params_batch(&args);
     log::info!("Finished successfully!");
