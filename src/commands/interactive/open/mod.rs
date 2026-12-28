@@ -9,7 +9,6 @@ use frozenkrill_core::{
     parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::{SecretBox, SecretString},
-    wallet_description::read_decode_wallet,
 };
 
 use crate::{
@@ -17,7 +16,7 @@ use crate::{
     commands::{
         common::{
             ParsedWalletInputFile, PublicInfoInput, multisig::MultisigCoreOpenWalletParam,
-            try_open_as_json_input,
+            read_wallet_input,
         },
         interactive::get_ask_difficulty,
     },
@@ -324,24 +323,18 @@ pub(crate) fn ask_wallet_input_file(
             .interact_on(term)?;
         let file = handle_input_path(&files[file])?.into_owned();
         debug!("Will try to open {file:?}");
-        let json_result = try_open_as_json_input(&file);
-        match json_result {
-            Ok(result) => return Ok((file, ParsedWalletInputFile::PublicInfo(result))),
-            Err(json_error) => match read_decode_wallet(&file) {
-                Ok(w) => return Ok((file, ParsedWalletInputFile::Encrypted(w))),
-                Err(e) => {
-                    eprintln!("Error reading wallet as encrypted: {e} and as json: {json_error}");
-                    if !dialoguer::Confirm::with_theme(theme)
-                        .with_prompt(
-                            "The selected file is invalid, do you want to pick another file?",
-                        )
-                        .default(true)
-                        .interact_on(term)?
-                    {
-                        bail!("No valid wallet file selected");
-                    }
+        match read_wallet_input(&file) {
+            Ok(input) => return Ok((file, input)),
+            Err(e) => {
+                eprintln!("{e:#}");
+                if !dialoguer::Confirm::with_theme(theme)
+                    .with_prompt("The selected file is invalid, do you want to pick another file?")
+                    .default(true)
+                    .interact_on(term)?
+                {
+                    bail!("No valid wallet file selected");
                 }
-            },
+            }
         }
     }
 }

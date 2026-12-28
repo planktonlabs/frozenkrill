@@ -9,7 +9,7 @@ use std::{
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     PaddingParams,
-    anyhow::{self, Context, bail},
+    anyhow::{self, Context, bail, ensure},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
@@ -96,6 +96,7 @@ pub(super) fn core_batch_generate_export(
     if args.enable_duress_wallet && args.disable_public_info_export {
         bail!("--enable-duress-wallet is incompatible with --disable-public-info-export")
     }
+    ensure!(args.wallets_quantity > 0, "There is no wallet to generate");
     warn_difficulty_level(args.difficulty);
     let output_prefix = args.output_prefix;
     let wallets_quantity = args.wallets_quantity;

@@ -33,7 +33,7 @@ use frozenkrill_core::{
     wallet_description::{EncryptedWalletVersion, KEY_SIZE, MultisigType, SALT_SIZE, ScriptType},
 };
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, value_parser};
 
 use dialoguer::{
     console::Term,
@@ -74,6 +74,8 @@ const SCRIPT_TYPE_HELP: &str =
     "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...)";
 const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...), 'taproot' (bc1p..., spent with a script) or 'taproot-musig2' (bc1p..., spent with a single signature that all the signers make together or, if fewer are required, also with a script like in 'taproot'). The signers must be wallets of the same script type, which is 'taproot' for 'taproot-musig2'";
 const ADDRESSES_QUANTITY_HELP: &str = "How many addresses to export on public info json";
+/// So that a file with them can be read back within `utils::MAX_WALLET_FILE_LENGTH`
+const MAX_ADDRESSES_QUANTITY: i64 = 200_000;
 const DIFFICULTY_HELP: &str = {
     const EASY: KeyDerivationDifficulty = KeyDerivationDifficulty::Easy;
     const EASY_TIME: &str = EASY.estimate_time();
@@ -194,7 +196,7 @@ struct GenerateCommon {
         default_value_t = key_derivation::DEFAULT_DIFFICULTY_LEVEL
     )]
     difficulty: KeyDerivationDifficulty,
-    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100")]
+    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100", value_parser = value_parser!(u32).range(..=MAX_ADDRESSES_QUANTITY))]
     addresses_quantity: u32,
     #[clap(long, help = WALLET_FILE_TYPE_HELP,
         default_value_t = WalletFileType::Standard)]
@@ -323,7 +325,7 @@ struct MultisigShowSecretsArgs {}
 
 #[derive(clap::Args)]
 struct CommonExportPublicInfoArgs {
-    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100")]
+    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100", value_parser = value_parser!(u32).range(..=MAX_ADDRESSES_QUANTITY))]
     quantity: u32,
     #[clap(long, help = "Index of first address", default_value = "0")]
     first_index: u32,
@@ -1430,6 +1432,65 @@ mod tests {
         let inputs = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &public_info)?;
         assert_eq!(inputs.receiving_descriptors.len(), 1);
         Ok(())
+    }
+
+    /// Like a raw drive, the pipe goes on after the wallet, and can't be read twice.
+    #[cfg(unix)]
+    #[test]
+    fn wallets_open_from_an_endless_pipe() -> anyhow::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        for (open, name) in [
+            ("singlesig-open", "v0.2.0-rc9-compact-singlesig"),
+            ("multisig-open", "v0.2.0-rc9-compact-multisig"),
+        ] {
+            let [pipe, output] =
+                ["pipe", "public.json"].map(|n| dir.path().join(format!("{open}{n}")));
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+            assert!(made.success());
+            let wallet = std::fs::read(format!("{WALLETS}/{name}"))?;
+            let to = pipe.clone();
+            let writer = std::thread::spawn(move || -> std::io::Result<()> {
+                let mut to = std::fs::OpenOptions::new().write(true).open(to)?;
+                to.write_all(&wallet)?;
+                loop {
+                    to.write_all(&[7; 1 << 16])?;
+                }
+            });
+            let [pipe, export_to] = [&pipe, &output].map(|p| p.to_str().unwrap());
+            let export = ["export-public-info", "--quantity=3", export_to];
+            run(
+                false,
+                &[&[open, &keyfile], &OPTIONS[..], &[pipe], &export].concat(),
+            )?;
+            let error = writer.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            let expected = addresses(Path::new(&format!("{WALLETS}/{name}.json")))?;
+            assert_eq!(addresses(&output)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unusable_quantities_are_refused() {
+        for (args, says) in [
+            (
+                "singlesig-batch-generate-export --keyfile=Cargo.toml --wallets-quantity=0",
+                "no wallet to generate",
+            ),
+            (
+                "singlesig-generate --addresses-quantity=200001 new",
+                "200001",
+            ),
+            (
+                "singlesig-open wallet export-public-info --quantity=200001",
+                "200001",
+            ),
+        ] {
+            let error = error_of(&args.split(' ').collect::<Vec<_>>());
+            assert!(error.contains(says), "{args}: {error}");
+        }
     }
 
     /// Earlier versions accepted keys without /<0;1>/*, whose change goes to the receiving address.

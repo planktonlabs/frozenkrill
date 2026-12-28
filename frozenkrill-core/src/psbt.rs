@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Keypair, Message, Secp256k1, schnorr};
 use bitcoin::{
@@ -70,14 +70,27 @@ pub fn open_psbt_file(p: &Path) -> anyhow::Result<Psbt> {
     Psbt::deserialize(&read_file(p)?).context("failure deserializing PSBT file")
 }
 
+/// Far more than any PSBT needs, even with many large previous transactions.
+const MAX_FILE_LENGTH: u64 = 256 * 1024 * 1024;
+
 fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .open(path)
         .context("failure opening PSBT file")?;
+    read_all(file, MAX_FILE_LENGTH)
+}
+
+fn read_all(reader: impl Read, max: u64) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let length = reader
+        .take(max + 1)
+        .read_to_end(&mut bytes)
         .context("failure reading PSBT file")?;
+    ensure!(
+        length as u64 <= max,
+        "The file has more than {max} bytes, so it can't be a PSBT to sign"
+    );
     Ok(bytes)
 }
 
@@ -881,6 +894,14 @@ mod tests {
         Ok(Secret::from(Box::new(WExtendedPrivKey(
             Xpriv::from_slip132_str(TEST_SPRIV)?,
         ))))
+    }
+
+    #[test]
+    fn endless_files_are_refused() -> anyhow::Result<()> {
+        assert_eq!(read_all(&[7; 9][..], 9)?.len(), 9);
+        let error = read_all(std::io::repeat(7), 9).unwrap_err();
+        assert!(error.to_string().contains("more than 9 bytes"));
+        Ok(())
     }
 
     #[test]

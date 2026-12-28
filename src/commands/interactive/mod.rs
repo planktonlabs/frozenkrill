@@ -18,7 +18,9 @@ use frozenkrill_core::{
     wallet_description::{ScriptType, WordCount},
 };
 
-use crate::{InteractiveArgs, InternetChecker, WalletFileType, handle_output_path};
+use crate::{
+    InteractiveArgs, InternetChecker, MAX_ADDRESSES_QUANTITY, WalletFileType, handle_output_path,
+};
 
 use self::{
     generate_batch::interactive_generate_batch,
@@ -418,6 +420,10 @@ fn ask_addresses_quantity(theme: &dyn Theme, term: &Term) -> anyhow::Result<u32>
         .allow_empty(false)
         .with_initial_text("100")
         .with_prompt("How many receiving addresses to include in the public info json?")
+        .validate_with(|n: &u32| match i64::from(*n) <= MAX_ADDRESSES_QUANTITY {
+            true => Ok(()),
+            false => Err(format!("The maximum is {MAX_ADDRESSES_QUANTITY}")),
+        })
         .interact_text_on(term)?;
     Ok(n)
 }

@@ -143,4 +143,4 @@ The ciphertext is padded to a minimum value to avoid exposing the json size and 
 
 Also by default random bytes are added (see `--min-additional-padding-bytes` and `--max-additional-padding-bytes` on `singlesig-generate` and `multisig-generate`) to make the file size unpredictable.
 
-Note that this layout makes it perfectly possible to write the encrypted wallet directly to a block device (like a SD card).
+Note that this layout makes it perfectly possible to write the encrypted wallet directly to a block device (like a SD card). Only the first 64 MiB of a file or device are read to open it.

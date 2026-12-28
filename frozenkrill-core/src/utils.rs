@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
 
@@ -67,6 +67,21 @@ pub fn open_file(path: &Path) -> anyhow::Result<File> {
 
 pub fn buf_open_file(path: &Path) -> anyhow::Result<BufReader<File>> {
     Ok(BufReader::new(open_file(path)?))
+}
+
+/// How much of a file is read to find a wallet or its public info. Whatever follows a wallet is
+/// ignored, and it can be the rest of a whole drive.
+pub const MAX_WALLET_FILE_LENGTH: usize = 64 * 1024 * 1024;
+
+/// Reads a wallet or its public info up to [`MAX_WALLET_FILE_LENGTH`]. A pipe can be read only once.
+pub fn read_wallet_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    open_file(path)
+        .with_context(|| format!("failure opening {path:?}"))?
+        .take(MAX_WALLET_FILE_LENGTH as u64)
+        .read_to_end(&mut data)
+        .with_context(|| format!("failure reading {path:?}"))?;
+    Ok(data)
 }
 
 #[cfg(all(test, unix))]

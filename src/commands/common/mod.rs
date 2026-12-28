@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::BufReader,
+    path::{Path, PathBuf},
+};
 
 use base32::Alphabet;
 use dialoguer::{console::Term, theme::Theme};
@@ -215,11 +218,27 @@ pub(crate) enum PublicInfoInput {
     MultisigJson(MultisigJsonWalletPublicExportV0),
 }
 
-pub fn try_open_as_json_input(file: &Path) -> anyhow::Result<PublicInfoInput> {
-    match GenericOutputExportJson::deserialize(utils::buf_open_file(file)?) {
+/// Reads a wallet or the public info of a multisig. Opens the file only once, because it can be a
+/// pipe.
+pub(crate) fn read_wallet_input(file: &Path) -> anyhow::Result<ParsedWalletInputFile> {
+    let data = utils::read_wallet_file(file)?;
+    match parse_as_json_input(file, &data) {
+        Ok(public_info) => Ok(ParsedWalletInputFile::PublicInfo(public_info)),
+        Err(json_error) => match EncryptedWalletDescription::deserialize(BufReader::new(&data[..]))
+        {
+            Ok(wallet) => Ok(ParsedWalletInputFile::Encrypted(wallet)),
+            Err(encrypted_error) => bail!(
+                "Got {encrypted_error} while opening as encrypted wallet and {json_error} while opening as pub json"
+            ),
+        },
+    }
+}
+
+fn parse_as_json_input(file: &Path, data: &[u8]) -> anyhow::Result<PublicInfoInput> {
+    match GenericOutputExportJson::deserialize(BufReader::new(data)) {
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
-                let _v = SinglesigJsonWalletPublicExportV0::from_path(file)?;
+                let _v = SinglesigJsonWalletPublicExportV0::deserialize(BufReader::new(data))?;
                 let message = "Using a singlesig json pub export isn't supported right now";
                 debug!("{message}");
                 bail!("{message}")
@@ -228,7 +247,7 @@ pub fn try_open_as_json_input(file: &Path) -> anyhow::Result<PublicInfoInput> {
                 Some(wallet_description::ZERO_MULTISIG_WALLET_VERSION),
                 Some(SigType::Multisig(_)),
             ) => {
-                let v = MultisigJsonWalletPublicExportV0::from_path(file)?;
+                let v = MultisigJsonWalletPublicExportV0::deserialize(BufReader::new(data))?;
                 debug!("Will open {file:?} as multisig pub json");
                 Ok(PublicInfoInput::MultisigJson(v))
             }

@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    io::Read,
+    io::BufReader,
     path::{Path, PathBuf},
     str::{FromStr, Utf8Error, from_utf8},
     sync::Arc,
@@ -21,12 +21,11 @@ use frozenkrill_core::{
     output_descriptor::OutputDescriptor,
     parse_keyfiles_paths,
     secrecy::{ExposeSecret, SecretBox, SecretString},
-    serde_json,
-    utils::{self, buf_open_file},
+    serde_json, utils,
     wallet_description::{
         self, EncryptedWalletDescription, MultiSigWalletDescriptionV0,
         MultisigJsonWalletDescriptionV0, MultisigType, ScriptType, SigType,
-        SingleSigWalletDescriptionV0, read_decode_wallet,
+        SingleSigWalletDescriptionV0,
     },
     wallet_export::{
         GenericOutputExportJson, MultisigJsonWalletPublicExportV0,
@@ -39,8 +38,8 @@ use crate::{
     commands::{
         common::{
             ParsedWalletInputFile, PublicInfoInput,
-            ask_try_open_again_multisig_parse_multisig_input, singlesig::singlesig_core_open,
-            try_open_as_json_input,
+            ask_try_open_again_multisig_parse_multisig_input, read_wallet_input,
+            singlesig::singlesig_core_open,
         },
         interactive::{
             get_ask_difficulty,
@@ -64,29 +63,21 @@ pub(crate) fn open_multisig_wallet_non_interactive(
     let wallet_input_file = &args.common.wallet_input_file;
     log::info!("Trying to open multisig wallet {wallet_input_file:?}",);
     let input_file_path = handle_input_path(wallet_input_file)?;
-    let input_wallet = match try_open_as_json_input(&input_file_path) {
-        Ok(PublicInfoInput::MultisigJson(json)) => {
+    let input_wallet = match read_wallet_input(&input_file_path)? {
+        ParsedWalletInputFile::PublicInfo(PublicInfoInput::MultisigJson(json)) => {
             MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(json)))
         }
-        Err(json_error) => {
-            let password = args
+        ParsedWalletInputFile::Encrypted(input_wallet) => MultisigCoreOpenWalletParam::Encrypted {
+            input_wallet,
+            password: args
                 .common
                 .password
                 .clone()
                 .map(|s| SecretString::new(s.into()))
-                .map(Arc::new);
-            match read_decode_wallet(&input_file_path) {
-                Ok(encrypted_wallet) => MultisigCoreOpenWalletParam::Encrypted {
-                    input_wallet: encrypted_wallet,
-                    password,
-                    keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
-                    difficulty: args.common.difficulty,
-                },
-                Err(encrypted_error) => bail!(
-                    "Got {encrypted_error} while opening as encrypted wallet and {json_error} while opening as pub json"
-                ),
-            }
-        }
+                .map(Arc::new),
+            keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
+            difficulty: args.common.difficulty,
+        },
     };
     // An encrypted wallet has yet to tell its script type, and refuses other signers when it opens
     let script_type = match &input_wallet {
@@ -258,10 +249,12 @@ pub(crate) fn parse_multisig_input(
     let mut receiving_descriptors = HashSet::new();
     let mut change_descriptors = HashSet::new();
     let mut signers = Vec::new();
-    match GenericOutputExportJson::deserialize(utils::buf_open_file(i)?) {
+    // Opened only once, because it can be a pipe
+    let data = utils::read_wallet_file(i)?;
+    match GenericOutputExportJson::deserialize(BufReader::new(&data[..])) {
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
-                let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
+                let v = SinglesigJsonWalletPublicExportV0::deserialize(BufReader::new(&data[..]))?;
                 let signer = v.script_type()?;
                 ensure!(
                     script_type.is_none_or(|multisig| multisig.of_signers() == signer),
@@ -277,14 +270,14 @@ pub(crate) fn parse_multisig_input(
         },
         Err(e) => {
             debug!("Failed to parse {i:?} as public info export json: {e:?}");
-            match try_parse_input_as_simple_descriptor(i) {
+            match try_parse_input_as_simple_descriptor(&data) {
                 Ok((receiving, change)) => {
                     receiving_descriptors.extend(receiving);
                     change_descriptors.extend(change);
                 }
                 Err(key_error) => {
                     debug!("Failed to parse {i:?} as a simple multisig descriptor: {key_error:?}");
-                    match try_parse_input_as_coldcard_json(i) {
+                    match try_parse_input_as_coldcard_json(&data) {
                         Ok((receiving, change)) => {
                             ensure!(
                                 script_type.map(ScriptType::of_signers)
@@ -301,7 +294,8 @@ pub(crate) fn parse_multisig_input(
                                 key_error.is::<Utf8Error>(),
                                 "{i:?} isn't a key ({key_error:#}), a Coldcard export ({e:#}) or a wallet"
                             );
-                            let e = EncryptedWalletDescription::from_path(i)?;
+                            let e =
+                                EncryptedWalletDescription::deserialize(BufReader::new(&data[..]))?;
                             let v = loop {
                                 match ask_try_decrypt(i, &e, theme, term, secp) {
                                     Ok(r) => break r,
@@ -348,15 +342,11 @@ const MAX_SIMPLE_DESCRIPTOR_BYTES: usize = 4096;
 /// Any other ending is refused, because receiving and change would share the same addresses.
 /// The error is an [`Utf8Error`] if the file isn't text.
 fn try_parse_input_as_simple_descriptor(
-    input: &Path,
+    input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let mut buffer = Vec::new();
-    buf_open_file(input)?
-        .take(MAX_SIMPLE_DESCRIPTOR_BYTES as u64 + 1)
-        .read_to_end(&mut buffer)?;
-    let s = from_utf8(&buffer)?.trim();
+    let s = from_utf8(&input[..input.len().min(MAX_SIMPLE_DESCRIPTOR_BYTES + 1)])?.trim();
     ensure!(
-        buffer.len() <= MAX_SIMPLE_DESCRIPTOR_BYTES,
+        input.len() <= MAX_SIMPLE_DESCRIPTOR_BYTES,
         "it has more than {MAX_SIMPLE_DESCRIPTOR_BYTES} bytes"
     );
     let base = s
@@ -384,9 +374,9 @@ struct ColdcardBipDetails {
 }
 
 fn try_parse_input_as_coldcard_json(
-    input: &Path,
+    input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let json = serde_json::from_reader::<_, ColdcardJsonExport>(buf_open_file(input)?)?;
+    let json: ColdcardJsonExport = serde_json::from_slice(input)?;
 
     ensure!(
         json.bip48_2.name == "p2wsh",

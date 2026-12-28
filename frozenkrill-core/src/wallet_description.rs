@@ -244,7 +244,9 @@ impl EncryptedWalletDescription {
         Ok(writer.into_inner()?)
     }
 
-    pub fn deserialize(mut reader: BufReader<impl Read>) -> anyhow::Result<Self> {
+    /// Reads up to [`utils::MAX_WALLET_FILE_LENGTH`] bytes, because the padding can be endless
+    pub fn deserialize(reader: BufReader<impl Read>) -> anyhow::Result<Self> {
+        let mut reader = reader.take(utils::MAX_WALLET_FILE_LENGTH as u64);
         let mut nonce = [0u8; NONCE_SIZE];
         reader
             .read_exact(&mut nonce)
