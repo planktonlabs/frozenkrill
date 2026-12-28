@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, bail, ensure};
 use bip39::Mnemonic;
@@ -416,6 +420,29 @@ pub fn parse_keyfiles_paths(keyfiles: &[String]) -> anyhow::Result<Vec<PathBuf>>
         );
         Ok(keyfiles)
     }
+}
+
+/// Refuses to create a file inside a directory of keyfiles, because it would be taken for another
+/// keyfile the next time and the wallet wouldn't open.
+pub fn ensure_outside_keyfiles(keyfiles: &[String], output: &Path) -> anyhow::Result<()> {
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // Without its directory the file can't be created anyway
+    let Ok(parent) = parent.canonicalize() else {
+        return Ok(());
+    };
+    for keyfile in keyfiles {
+        for entry in walkdir::WalkDir::new(keyfile).follow_links(true) {
+            let entry = entry.context("failure checking keyfiles paths")?;
+            ensure!(
+                !entry.file_type().is_dir() || entry.path().canonicalize()? != parent,
+                "{output:?} is inside the keyfile directory {keyfile:?}, so it would become a keyfile and the wallet wouldn't open anymore. Save it to another directory"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub const MAX_BASE_PADDING_BYTES: usize = 2000;

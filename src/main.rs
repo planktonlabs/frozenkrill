@@ -23,7 +23,7 @@ use frozenkrill_core::{
         Network,
         secp256k1::{All, Secp256k1},
     },
-    custom_logger,
+    custom_logger, ensure_outside_keyfiles,
     key_derivation::{self, KeyDerivationDifficulty, default_derive_key},
     log, mnemonic_utils,
     psbt::musig2::SpendPath,
@@ -737,7 +737,7 @@ fn process_command(
                 let non_duress_output_file_json = args
                     .non_duress_output_file_json
                     .as_ref()
-                    .map(handle_output_path)
+                    .map(|p| handle_output_path_outside(&open_args.common.keyfile, p))
                     .transpose()?
                     .map(|p| p.to_path_buf());
                 let duress_params = match non_duress_password {
@@ -1130,6 +1130,16 @@ fn handle_output_path<S: AsRef<std::ffi::OsStr> + ?Sized>(
     Ok(output_file_path.absolutize()?)
 }
 
+/// Like [`handle_output_path`], but also refuses a file inside a directory of these keyfiles
+fn handle_output_path_outside<'a, S: AsRef<std::ffi::OsStr> + ?Sized>(
+    keyfiles: &[String],
+    output_file: &'a S,
+) -> anyhow::Result<Cow<'a, Path>> {
+    let output_file_path = handle_output_path(output_file)?;
+    ensure_outside_keyfiles(keyfiles, &output_file_path)?;
+    Ok(output_file_path)
+}
+
 fn ui_ask_manually_seed_input(
     rng: &mut impl CryptoRng,
     theme: &dyn Theme,
@@ -1278,6 +1288,10 @@ mod tests {
         process_command(cli.command, theme, &term, checker(connected))
     }
 
+    fn error_of(args: &[&str]) -> String {
+        run(false, args).map_or_else(|e| format!("{e:#}"), |()| "accepted".into())
+    }
+
     #[test]
     fn no_command_starts_while_internet_is_reachable() {
         for args in [
@@ -1305,6 +1319,45 @@ mod tests {
         std::fs::create_dir(dir.path().join("disabled"))?;
         assert_eq!(linked_network_interfaces(dir.path()), ["wlan0"]);
         Ok(())
+    }
+
+    #[test]
+    fn nothing_is_saved_inside_a_keyfile_directory() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(keys.join("more"))?;
+        std::fs::write(keys.join("a"), "a keyfile")?;
+        let keyfile = &*format!("--keyfile={}", keys.display());
+        let [new, deep, keys] =
+            [keys.join("new"), keys.join("more/new"), keys].map(|p| p.display().to_string());
+        let other = format!("--keyfile={WALLETS}/keyfile.txt");
+        let wallet = format!("{WALLETS}/v0.1.0-singlesig");
+        let psbt = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/examples/unsigned.psbt");
+        let open = |keyfile, args: &[&str]| {
+            let open = [&["singlesig-open"], &OPTIONS[..], &[keyfile, &wallet]].concat();
+            error_of(&[&open, args].concat())
+        };
+        let create =
+            |command, args: &[&str]| error_of(&[&[command, keyfile], &OPTIONS[..], args].concat());
+        for error in [
+            create("singlesig-generate", &[&new]),
+            create("singlesig-generate", &[&deep]),
+            create("singlesig-batch-generate-export", &[&keys]),
+            create(
+                "multisig-generate",
+                &["--encrypted-wallet-output-file", &new, "2-of-2", "a", "b"],
+            ),
+            open(keyfile, &["export-public-info", &new]),
+            open(keyfile, &["sign-psbt", psbt, &new]),
+            // Either of the wallets would stop opening
+            open(keyfile, &["reencode", &new]),
+            open(&other, &["reencode", keyfile, &new]),
+        ] {
+            assert!(error.contains("is inside the keyfile directory"), "{error}");
+        }
+        assert_eq!(std::fs::read_dir(&keys)?.count(), 2);
+        // Next to a keyfile that is given by its name, a wallet is safe
+        ensure_outside_keyfiles(&[format!("{keys}/a")], Path::new(&new))
     }
 
     #[test]

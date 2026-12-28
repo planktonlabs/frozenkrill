@@ -9,7 +9,7 @@ These walkthroughs show the main commands. For the interactive mode, installatio
 ```shell
 $ frozenkrill singlesig-generate --keyfile cuteimage.jpg mywallet
 ```
-This example uses [keyfiles](./keyfiles.md), the parameter is optional but recommended. It can be called multiple times and also reference directories (that will be traversed recursively), like `--keyfile file1.txt --keyfile file2.jpg --keyfile secretfolder`
+This example uses [keyfiles](./keyfiles.md), the parameter is optional but recommended. It can be called multiple times and also reference directories (that will be traversed recursively), like `--keyfile file1.txt --keyfile file2.jpg --keyfile secretfolder`. A directory must have the same files when you open the wallet again, so frozenkrill refuses to save anything inside it
 
 The generated **encrypted wallet file** is `mywallet`. This file should be **backed up to multiple places**. **If you lose it, you lose any balance on your wallet**.
 

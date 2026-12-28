@@ -31,7 +31,7 @@ use crate::{
         common::CONTEXT_CORRUPTION_WARNING,
         generate::{core::new_wallet_password, inform_custom_generate_params},
     },
-    get_derivation_key_spinner, handle_output_path, ui_derive_key, warn_difficulty_level,
+    get_derivation_key_spinner, handle_output_path_outside, ui_derive_key, warn_difficulty_level,
 };
 
 use super::common::from_input_to_reencoded;
@@ -56,10 +56,13 @@ pub(crate) fn singlesig_reencode_parse_args(
     args: &SinglesigReencodeArgs,
 ) -> anyhow::Result<SinglesigCoreReencodeArgs> {
     let output_file_path = match &args.wallet_output_file {
-        Some(p) => handle_output_path(p)?.into_owned(),
+        Some(p) => p.into(),
         None => from_input_to_reencoded(Path::new(&open_args.common.wallet_input_file))?,
     };
-    let output_file_path = handle_output_path(&output_file_path)?.into_owned();
+    // The original has to open afterwards, too
+    let all_keyfiles = [&open_args.common.keyfile[..], &args.common.keyfile].concat();
+    let output_file_path =
+        handle_output_path_outside(&all_keyfiles, &output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
     let password = args
@@ -188,10 +191,13 @@ pub(crate) fn multisig_reencode_parse_args(
     args: &MultisigReencodeArgs,
 ) -> anyhow::Result<MultisigCoreReencodeArgs> {
     let output_file_path = match &args.wallet_output_file {
-        Some(p) => handle_output_path(p)?.into_owned(),
+        Some(p) => p.into(),
         None => from_input_to_reencoded(Path::new(&open_args.common.wallet_input_file))?,
     };
-    let output_file_path = handle_output_path(&output_file_path)?.into_owned();
+    // The original has to open afterwards, too
+    let all_keyfiles = [&open_args.common.keyfile[..], &args.common.keyfile].concat();
+    let output_file_path =
+        handle_output_path_outside(&all_keyfiles, &output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
     let password = args

@@ -52,6 +52,17 @@ pub(crate) fn keyfiles_elevator_pitch() {
     eprintln!("For instance, it can be a publicly available picture, song or book. Be creative!");
 }
 
+/// A file added to a keyfile directory is a wrong keyfile that is hard to notice, so all of them
+/// are listed.
+pub(crate) fn wrong_key_help(keyfiles: &[PathBuf]) -> String {
+    if keyfiles.is_empty() {
+        return "failure opening the wallet without keyfiles".into();
+    }
+    format!(
+        "failure opening the wallet with the keyfiles {keyfiles:?}. A file that wasn't in a keyfile directory when the wallet was created has to be moved out of it"
+    )
+}
+
 pub(crate) struct AddressGenerationParams {
     pub first_index: u32,
     pub quantity: u32,
@@ -156,7 +167,9 @@ fn ask_try_decrypt(
         };
     let key = ui_derive_key(&password, &keyfiles, &encrypted_wallet.salt, &difficulty)?;
     let seed_password = &None;
-    let json_wallet = encrypted_wallet.decrypt_singlesig(&key, seed_password, secp)?;
+    let json_wallet = encrypted_wallet
+        .decrypt_singlesig(&key, seed_password, secp)
+        .with_context(|| wrong_key_help(&keyfiles))?;
     let wallet = crate::ui_get_singlesig_wallet_description(&json_wallet, seed_password, secp)?;
     wallet.change_seed_password(&non_duress_password, secp)
 }

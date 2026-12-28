@@ -22,7 +22,7 @@ use crate::open_singlesig_wallet_non_interactive;
 
 use crate::{
     InternetChecker, MultisigOpenArgs, MultisigSignPsbtArgs, SignPsbtArgs, SinglesigOpenArgs,
-    handle_input_path, handle_output_path,
+    handle_input_path, handle_output_path_outside,
 };
 
 use super::common::{
@@ -308,7 +308,8 @@ pub(crate) fn singlesig_sign_non_interactive(
             .to_string(),
     };
     let signed_psbt_output_file_path =
-        handle_output_path(&signed_psbt_output_file_path)?.to_path_buf();
+        handle_output_path_outside(&open_args.common.keyfile, &signed_psbt_output_file_path)?
+            .to_path_buf();
     let (wallet, non_duress_password) =
         open_singlesig_wallet_non_interactive(theme, term, secp, ic, open_args)?;
     let wallet = match non_duress_password {
@@ -355,9 +356,10 @@ pub(crate) fn multisig_sign_non_interactive(
             .to_string(),
     };
     let signed_psbt_output_file_path =
-        handle_output_path(&signed_psbt_output_file_path)?.to_path_buf();
+        handle_output_path_outside(&open_args.common.keyfile, &signed_psbt_output_file_path)?
+            .to_path_buf();
     let round1_psbt_output_file_path = match &args.round1_psbt_output_file {
-        Some(s) => Some(handle_output_path(s)?.to_path_buf()),
+        Some(s) => Some(handle_output_path_outside(&open_args.common.keyfile, s)?.to_path_buf()),
         None => None,
     };
     let wallet = open_multisig_wallet_non_interactive(theme, term, secp, ic, open_args)?;
@@ -376,8 +378,11 @@ pub(crate) fn multisig_sign_non_interactive(
         } else {
             round1_path = match round1_psbt_output_file_path {
                 Some(path) => path,
-                None => handle_output_path(&from_input_to_round1_psbt(&input_psbt_file_path)?)?
-                    .to_path_buf(),
+                None => handle_output_path_outside(
+                    &open_args.common.keyfile,
+                    &from_input_to_round1_psbt(&input_psbt_file_path)?,
+                )?
+                .to_path_buf(),
             };
             Musig2Signing::TwoRounds(&round1_path)
         };

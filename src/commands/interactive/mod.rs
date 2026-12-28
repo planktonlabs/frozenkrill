@@ -65,6 +65,7 @@ pub(crate) fn interactive(
     args: &InteractiveArgs,
 ) -> anyhow::Result<()> {
     let keyfiles = parse_keyfiles_paths(&args.keyfile)?;
+    let given_keyfiles = &args.keyfile;
     let actions = [
         MainActions::SinglesigCreateNewSingle,
         MainActions::MultisigCreateNewSingle,
@@ -95,7 +96,7 @@ pub(crate) fn interactive(
             secp,
             rng,
             ic,
-            keyfiles,
+            given_keyfiles,
             args.difficulty.to_owned(),
             args.enable_duress_wallet,
             password,
@@ -106,7 +107,7 @@ pub(crate) fn interactive(
             secp,
             rng,
             ic,
-            keyfiles,
+            given_keyfiles,
             args.difficulty.to_owned(),
             password,
         )?,
@@ -117,7 +118,7 @@ pub(crate) fn interactive(
                 secp,
                 rng,
                 ic,
-                keyfiles,
+                given_keyfiles,
                 args.difficulty.to_owned(),
                 args.enable_duress_wallet,
                 password,
@@ -199,7 +200,7 @@ fn ask_continue_without_a_keyfile(theme: &dyn Theme, term: &Term) -> anyhow::Res
 pub(crate) fn ask_for_keyfiles_generate(
     theme: &dyn Theme,
     term: &Term,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<Vec<String>> {
     let mut files = fs::read_dir(".")?
         .map(|i| i.map(|i| i.path().display().to_string()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -231,8 +232,7 @@ pub(crate) fn ask_for_keyfiles_generate(
                     return Ok(Vec::new());
                 }
             } else {
-                let keyfiles = parse_keyfiles_paths(&chosen_files)?;
-                return Ok(keyfiles);
+                return Ok(chosen_files);
             }
         }
     }

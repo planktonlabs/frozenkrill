@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
@@ -13,11 +10,16 @@ use frozenkrill_core::{
 };
 use path_absolutize::Absolutize;
 
-use crate::{InternetChecker, commands::batch_generate_export::CoreBatchGenerateExportArgs};
+use crate::{
+    InternetChecker,
+    commands::{
+        batch_generate_export::CoreBatchGenerateExportArgs, generate::generate_check_keyfiles,
+    },
+};
 
 use super::{
-    ask_addresses_quantity, ask_for_keyfiles_generate, ask_network, ask_non_duress_wallet_generate,
-    ask_script_type, ask_wallet_file_type, ask_word_count, get_ask_difficulty,
+    ask_addresses_quantity, ask_network, ask_non_duress_wallet_generate, ask_script_type,
+    ask_wallet_file_type, ask_word_count, get_ask_difficulty,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -27,18 +29,14 @@ pub(super) fn interactive_generate_batch(
     secp: &mut Secp256k1<All>,
     rng: &mut impl CryptoRng,
     ic: impl InternetChecker,
-    keyfiles: Vec<PathBuf>,
+    keyfiles: &[String],
     difficulty: Option<KeyDerivationDifficulty>,
     enable_duress_wallet: bool,
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let wallets_quantity = ask_batch_wallets_quantity(theme, term)?;
     let output_prefix = ask_batch_generate_wallet_prefix(theme, term)?;
-    let keyfiles = if keyfiles.is_empty() {
-        ask_for_keyfiles_generate(theme, term)?
-    } else {
-        keyfiles
-    };
+    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
     let disable_public_info_export = !ask_batch_public_info_export(theme, term)?;
     let addresses_quantity = if disable_public_info_export {
         0

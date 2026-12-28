@@ -16,7 +16,7 @@ use frozenkrill_core::{
     },
     generate_encrypted_encoded_singlesig_wallet, get_padder, itertools,
     key_derivation::{KeyDerivationDifficulty, default_derive_key},
-    log, parse_keyfiles_paths,
+    log,
     rand_core::CryptoRng,
     secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString},
     utils::create_file,
@@ -46,7 +46,7 @@ use crate::{
     warn_difficulty_level,
 };
 
-use super::generate::{generate_check_keyfiles, inform_custom_generate_params};
+use super::generate::{expand_keyfiles, generate_check_keyfiles, inform_custom_generate_params};
 
 type Secret<T> = SecretBox<T>;
 
@@ -69,7 +69,8 @@ impl<const N: usize> Hash for UniqueSecret<N> {
 
 pub(super) struct CoreBatchGenerateExportArgs<'a> {
     pub(super) password: Option<Arc<SecretString>>,
-    pub(super) keyfiles: &'a [PathBuf],
+    /// As given, with directories not expanded
+    pub(super) keyfiles: &'a [String],
     pub(super) word_count: WordCount,
     pub(super) network: Network,
     pub(super) script_type: ScriptType,
@@ -101,7 +102,6 @@ pub(super) fn core_batch_generate_export(
     let nonces_quantity = wallets_quantity
         .checked_mul(2)
         .context("Too many wallets requested")?;
-    let keyfiles = args.keyfiles;
     let difficulty = args.difficulty;
     let mut name_salt = [0u8; KEY_SIZE];
     rng.fill_bytes(&mut name_salt);
@@ -129,6 +129,9 @@ pub(super) fn core_batch_generate_export(
         })
         .collect_into_vec(&mut output_paths);
     pb.finish_using_style();
+    // All of them go to the same directory
+    let first_output: Vec<_> = output_paths.iter().take(1).map(PathBuf::as_path).collect();
+    let keyfiles = &expand_keyfiles(args.keyfiles, &first_output)?;
     // pb.finish_and_clear(); // May overlap with the password prompt below if we don't clear
     if let Some(path) = output_paths.first() {
         let _ = OpenOptions::new().read(false).write(true).create_new(true).open(path).with_context(|| anyhow::anyhow!("failure creating test file {path:?}, check if all directories exist and the permissions are ok"))?;
@@ -390,7 +393,7 @@ pub(super) fn core_batch_generate_export(
     for path in saved_paths {
         log::info!("Saved {:?}", path.absolutize()?);
     }
-    inform_custom_generate_params_batch(&args);
+    inform_custom_generate_params(keyfiles, difficulty, args.enable_duress_wallet);
     log::info!("Finished successfully!");
     Ok(())
 }
@@ -407,10 +410,6 @@ fn par_map_bounded<T: Sync, R: Send>(
     pool.install(|| items.par_iter().map(f).collect())
 }
 
-fn inform_custom_generate_params_batch(args: &CoreBatchGenerateExportArgs) {
-    inform_custom_generate_params(args.keyfiles, args.difficulty, args.enable_duress_wallet);
-}
-
 pub(crate) fn batch_generate_export(
     theme: &dyn Theme,
     term: &Term,
@@ -420,8 +419,7 @@ pub(crate) fn batch_generate_export(
     args: &SinglesigBatchGenerateExportArgs,
 ) -> anyhow::Result<()> {
     args.script_type.ensure_singlesig()?;
-    let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
+    let keyfiles = generate_check_keyfiles(theme, term, &args.common.keyfile)?;
     let word_count = if args.use_12_words {
         WordCount::W12
     } else {

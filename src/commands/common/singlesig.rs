@@ -13,6 +13,7 @@ use frozenkrill_core::{
     wallet_export::SinglesigJsonWalletPublicExportV0,
 };
 
+use super::wrong_key_help;
 use crate::{
     InternetChecker, SinglesigOpenArgs, ask_non_duress_password, ask_password, handle_input_path,
     ui_derive_key, ui_get_singlesig_wallet_description,
@@ -70,7 +71,9 @@ pub(crate) fn singlesig_core_open(
     };
     let key = ui_derive_key(&password, keyfiles, &encrypted_wallet.salt, difficulty)?;
     let seed_password = &None;
-    let json_wallet = encrypted_wallet.decrypt_singlesig(&key, seed_password, secp)?;
+    let json_wallet = encrypted_wallet
+        .decrypt_singlesig(&key, seed_password, secp)
+        .with_context(|| wrong_key_help(keyfiles))?;
     let wallet = ui_get_singlesig_wallet_description(&json_wallet, seed_password, secp)?;
     Ok((wallet, non_duress_password))
 }

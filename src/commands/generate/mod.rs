@@ -11,6 +11,7 @@ use frozenkrill_core::{
         Network,
         secp256k1::{All, Secp256k1},
     },
+    ensure_outside_keyfiles,
     key_derivation::{self, KeyDerivationDifficulty},
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
@@ -177,16 +178,28 @@ pub(super) fn inform_custom_generate_params(
     }
 }
 
+/// The given keyfiles, or else those that the user picks
 pub(crate) fn generate_check_keyfiles(
     theme: &dyn Theme,
     term: &Term,
-    keyfiles: Vec<PathBuf>,
-) -> anyhow::Result<Vec<PathBuf>> {
+    keyfiles: &[String],
+) -> anyhow::Result<Vec<String>> {
     if keyfiles.is_empty() {
         ask_for_keyfiles_generate(theme, term)
     } else {
-        Ok(keyfiles)
+        Ok(keyfiles.to_vec())
     }
+}
+
+/// The files of these keyfiles and directories, which can't be where the outputs are saved
+pub(crate) fn expand_keyfiles(
+    keyfiles: &[String],
+    outputs: &[&Path],
+) -> anyhow::Result<Vec<PathBuf>> {
+    for output in outputs {
+        ensure_outside_keyfiles(keyfiles, output)?;
+    }
+    parse_keyfiles_paths(keyfiles)
 }
 
 pub(crate) fn singlesig_generate(
@@ -209,8 +222,10 @@ pub(crate) fn singlesig_generate(
         None => Some(from_wallet_to_public_info_json_path(&output_file_path)?),
     };
 
-    let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
+    let mut outputs = vec![output_file_path.as_path()];
+    outputs.extend(public_info_json_output.as_deref());
+    let keyfiles = generate_check_keyfiles(theme, term, &args.common.keyfile)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let word_count = if args.use_12_words {
         WordCount::W12
     } else {
@@ -294,8 +309,10 @@ pub(crate) fn multisig_generate(
             &output_file_path_encrypted,
         )?),
     };
-    let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
+    let mut outputs = vec![output_file_path_encrypted.as_path()];
+    outputs.extend(output_file_path_json.as_deref());
+    let keyfiles = generate_check_keyfiles(theme, term, &args.common.keyfile)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let network = if args.common.use_testnet {
         Network::Testnet
     } else {

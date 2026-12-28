@@ -50,7 +50,7 @@ use crate::{
     handle_input_path, ui_derive_key,
 };
 
-use super::ask_try_decrypt;
+use super::{ask_try_decrypt, wrong_key_help};
 
 type Secret<T> = SecretBox<T>;
 
@@ -137,7 +137,9 @@ pub(crate) fn multisig_core_open(
                 .map(Result::Ok)
                 .unwrap_or_else(|| ask_password(theme, term).map(Arc::new))?;
             let key = ui_derive_key(&password, &keyfiles, &input_wallet.salt, &difficulty)?;
-            let json_wallet = input_wallet.decrypt_multisig(&key, secp)?;
+            let json_wallet = input_wallet
+                .decrypt_multisig(&key, secp)
+                .with_context(|| wrong_key_help(&keyfiles))?;
             let params = GetMultisigWalletDescriptionParams {
                 signers,
                 receiving_descriptor: json_wallet.expose_secret().receiving_output_descriptor()?,

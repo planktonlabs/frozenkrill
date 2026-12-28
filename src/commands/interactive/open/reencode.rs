@@ -13,6 +13,7 @@ use crate::{
     InternetChecker,
     commands::{
         common::from_input_to_reencoded,
+        generate::expand_keyfiles,
         interactive::{
             ValidateOutputFile, ask_for_keyfiles_generate, ask_wallet_file_type, get_ask_difficulty,
         },
@@ -34,6 +35,7 @@ pub(super) fn singlesig_reencode(
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &[&output_file_path])?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
     let args = SinglesigCoreReencodeArgs {
         password: None,
@@ -61,6 +63,7 @@ pub(super) fn multisig_reencode(
     let wallet_file_type = ask_wallet_file_type(theme, term)?;
     let suggested_output_path = from_input_to_reencoded(input_path)?;
     let output_file_path = ask_output_file(theme, term, &suggested_output_path)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &[&output_file_path])?;
     let difficulty = get_ask_difficulty(theme, term, None)?;
     let args = MultisigCoreReencodeArgs {
         password: None,
