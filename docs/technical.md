@@ -6,21 +6,78 @@ The encrypted wallet file layout is:
 - encrypted_header: 80 bytes,
 - ciphertext: variable length,
 
-The header key is derived by `argon2id` according to the `difficulty` parameters using as input the `user password` concatenated with the `salt` field. If keyfiles are used, a set of hashes will be deterministically calculated and concatenated to the other inputs. For details see the [key_derivation.rs](../frozenkrill-core/src/key_derivation.rs) file.
+The header key is derived by `argon2id` (version `0x13`, parallelism 1, no secret or associated data, 32 bytes of output) from the password as UTF-8 bytes and the `salt` field. The `difficulty` sets its cost:
 
-Using [XChaCha20-Poly1305](https://en.wikipedia.org/wiki/ChaCha20-Poly1305#XChaCha20-Poly1305_%E2%80%93_extended_nonce_variant) and the `nonce` field the `encrypted_header` header is encrypted/decrypted using above derived header key.
+| Difficulty | Iterations | Memory |
+|---|---|---|
+| easy | 42 | 262144 KiB |
+| normal | 210 | 524288 KiB |
+| hard | 930 | 1048576 KiB |
+| veryhard | 5500 | 2097152 KiB |
+
+If keyfiles are used, each of them is hashed with [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) in its key derivation mode, with the context `frozenkrill keyfiles derivation`. The input is the content of the keyfile, then the password, then the salt. The 32-byte hashes are sorted and concatenated, the password is appended to them, and `argon2id` gets the result instead of the password. The names and the order of the keyfiles don't matter. A directory stands for all the files in it and in its subdirectories. The code is in [key_derivation.rs](../frozenkrill-core/src/key_derivation.rs).
+
+The `encrypted_header` is encrypted with the derived header key and the `nonce` field, using [XChaCha20-Poly1305](https://en.wikipedia.org/wiki/ChaCha20-Poly1305#XChaCha20-Poly1305_%E2%80%93_extended_nonce_variant) without associated data. The last 16 bytes are the authentication tag.
 
 Once decrypted, the header layout is:
 - key: 32 bytes,
 - nonce: 24 bytes,
-- version: 4 bytes,
-- length: 4 bytes,
+- version: 4 bytes, an unsigned little-endian integer,
+- length: 4 bytes, an unsigned little-endian integer,
 
-The `key` encrypts/decrypts the first `length` bytes of `ciphertext` using the header `nonce` and `XChaCha20-Poly1305`.
+The `key` encrypts/decrypts the first `length` bytes of `ciphertext` in the same way, with the `nonce` of the header. They include the tag of 16 bytes, and all bytes after them are random padding.
 
 Once decrypted we have two options depending on `version`:
-- for version = 0, a gzipped json containing exactly what's shown in the `show-secrets` command.
-- for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs, with or without a script. A singlesig wallet is just the seed entropy. A multisig wallet is gzipped and has the number of required signatures, the total number of keys, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them
+- for version = 0, a json compressed with zlib ([RFC 1950](https://www.rfc-editor.org/rfc/rfc1950), not gzip) containing exactly what's shown in the `show-secrets` command.
+- for version = 1 to 6, a compact wallet: 1 and 2 are Native SegWit wallets on mainnet and testnet, 3 and 4 are Taproot ones, 5 and 6 are MuSig2 multisigs, with or without a script. A singlesig wallet is just the seed entropy. A multisig wallet is compressed with zlib and has the number of required signatures, the total number of keys, the number 2, the public keys of the receiving addresses and those of the change addresses. The descriptors are rebuilt from them. The encoding of the keys is in [encoding/wallet.rs](../frozenkrill-core/src/encoding/wallet.rs)
+
+### Test vector
+
+[v0.1.0-singlesig](../frozenkrill-core/tests/fixtures/wallets/v0.1.0-singlesig) is a testnet wallet made by version 0.1.0 with the difficulty easy, the password `frozenkrill public test password` and one keyfile with the text `frozenkrill public test keyfile`, without a line break. Never use it for real coins. It has these values, and the test suite checks them with other libraries than the program's:
+
+| Field | Value |
+|---|---|
+| nonce | `500c91055fdbaa443f485919c519553e331d8ff565797dc7` |
+| salt | `3da0ea7a6b42dd5c6df01c7d347ae920` |
+| derived header key | `6cb8079e1997ef6041652f5c029ea94aa2be7536738839f2b8805d90ff4275a3` |
+| key in the header | `13758607c6246100c9ddf39d6806a3ea4adcdb4e6005bd8de203930f46d52456` |
+| nonce in the header | `1999d26198f362fbb3687b91e8fb56add9309369314f19a1` |
+| version | `0` (`00000000`) |
+| length | `860` (`5c030000`) |
+| seed phrase | `cart imitate apple floor shy follow raw addict bulk govern buzz popular assault tank prize ethics category spin market used chalk pyramid extend huge` |
+| first address | `tb1q2gw4mghge4gn34l95t40emy6q46sqavm5x4pa5` |
+
+### Opening a wallet without frozenkrill
+
+This Python script needs the packages `pynacl` and `blake3`. It shows the secrets of a wallet, so run it only on an offline computer. Its arguments are the difficulty, the wallet and the keyfiles. For a compact wallet it prints the bytes in hexadecimal: those of a singlesig one are the entropy of its [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) seed phrase.
+
+```python
+import sys, zlib
+from getpass import getpass
+from blake3 import blake3
+from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_decrypt as decrypt
+from nacl.pwhash.argon2id import kdf
+
+ITERATIONS, MEMORY_KIB = {
+    "easy": (42, 262144), "normal": (210, 524288),
+    "hard": (930, 1048576), "veryhard": (5500, 2097152),
+}[sys.argv[1]]
+file = open(sys.argv[2], "rb").read()
+keyfiles = [open(path, "rb").read() for path in sys.argv[3:]]
+password = getpass().encode()
+
+nonce, salt, header, ciphertext = file[:24], file[24:40], file[40:120], file[120:]
+context = "frozenkrill keyfiles derivation"
+hashes = sorted(blake3(k + password + salt, derive_key_context=context).digest() for k in keyfiles)
+key = kdf(32, b"".join(hashes) + password, salt, ITERATIONS, MEMORY_KIB * 1024)
+header = decrypt(header, None, nonce, key)
+key, nonce = header[:32], header[32:56]
+version, length = (int.from_bytes(header[i : i + 4], "little") for i in (56, 60))
+data = decrypt(ciphertext[:length], None, nonce, key)
+print(version, zlib.decompress(data).decode() if version == 0 else data.hex())
+```
+
+### Libraries
 
 By default we use [libsodium](https://doc.libsodium.org/)'s implementation of `argon2id` and `XChaCha20-Poly1305`, but there are tests cross-checking alternative libraries. So they can easily be used in future releases if necessary.
 
