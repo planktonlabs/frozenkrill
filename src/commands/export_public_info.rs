@@ -15,7 +15,10 @@ use crate::{
 };
 
 use super::{
-    common::{AddressGenerationParams, from_wallet_to_public_info_json_path},
+    common::{
+        AddressGenerationParams, ensure_outside_picked_keyfiles,
+        from_wallet_to_public_info_json_path,
+    },
     generate::{DuressPublicInfoParams, export_multisig_public_infos},
 };
 
@@ -64,6 +67,7 @@ pub(crate) fn export_multisig(
     public_info_json_output: &Path,
     address_generation_params: &AddressGenerationParams,
 ) -> anyhow::Result<()> {
+    ensure_outside_picked_keyfiles(public_info_json_output)?;
     export_multisig_public_infos(
         secp,
         wallet_description,

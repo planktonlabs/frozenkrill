@@ -181,10 +181,12 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         let wallet_reencoded_path = temp.path().join("mywallet_reencoded");
         let mypassword_reencoded = "Super11Ultra&SAASD*()reencoded";
         let public_info_path_reencoded = temp.path().join("public_info_reencoded.json");
+        let non_duress_path_reencoded = temp.path().join("non_duress_reencoded.json");
         let mut s = run_cli(&[
             "--disable-internet-check",
             "--use-simple-theme",
             "singlesig-open",
+            "--enable-duress-wallet",
             "--difficulty",
             "easy",
             "--keyfile",
@@ -204,20 +206,28 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword)?;
+        s.expect("Enter a non duress seed password")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, mynonduresspassword)?;
 
         s.expect("Enter a new password to encrypt the wallet")?;
         s.expect("Password:")?;
         send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword_reencoded)?;
-        s.expect("Wallet saved to")?;
-        s.expect(Eof)?;
+        // Nothing tells that there is a non duress password
+        let saved = s.expect("Wallet saved to")?;
+        let end = s.expect(Eof)?;
+        let log = [saved.before(), end.before()].concat();
+        assert!(!String::from_utf8_lossy(&log).contains("duress"));
         assert!(wallet_reencoded_path.exists());
 
         let mut s = run_cli(&[
             "--disable-internet-check",
             "--use-simple-theme",
             "singlesig-open",
+            "--enable-duress-wallet",
             "--difficulty",
             "easy",
             "--keyfile",
@@ -225,11 +235,18 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
             wallet_reencoded_path.display().to_string().as_str(),
             "export-public-info",
             public_info_path_reencoded.display().to_string().as_str(),
+            non_duress_path_reencoded.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
         send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword_reencoded)?;
+        s.expect("Enter a non duress seed password")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Enter the non duress seed password again")?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect(Eof)?;
         assert!(public_info_path_reencoded.exists());
         let public_info_reencoded =
@@ -237,6 +254,12 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         assert_eq!(
             public_info_reencoded.to_string_pretty()?,
             info2.to_string_pretty()?
+        );
+        let non_duress_reencoded =
+            SinglesigJsonWalletPublicExportV0::from_path(&non_duress_path_reencoded)?;
+        assert_eq!(
+            non_duress_reencoded.to_string_pretty()?,
+            non_duress_info2.to_string_pretty()?
         );
     }
     Ok(())
@@ -329,7 +352,7 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
         send_password(&mut s, wrongpassword)?;
         s.expect("Enable duress feature for this wallet?")?;
         send(&mut s, "n")?;
-        s.expect("Got an error, try to open another file?")?;
+        s.expect("Got an error, try to open this file again?")?;
         send(&mut s, "y")?;
         for i in 0..3 {
             println!("---> Opening singlesig wallet {i} for multisig generation");

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     io::BufReader,
     path::{Path, PathBuf},
 };
@@ -8,7 +9,7 @@ use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     anyhow::{self, Context, bail},
     bitcoin::secp256k1::{All, Secp256k1},
-    blake3,
+    blake3, ensure_outside_keyfiles,
     log::{self, debug},
     rand_core::CryptoRng,
     utils::{self, create_private_file},
@@ -37,12 +38,28 @@ const REENCODED_FILE_SUFFIX: &str = "_reencoded";
 /// Of PSBTs, public infos and, as some users name them, encrypted wallets
 const KNOWN_EXTENSIONS: [&str; 5] = ["psbt", "json", "txt", "fk", "wallet"];
 
+thread_local! {
+    /// The keyfiles and directories picked at a prompt to open wallets, all of them on this thread
+    static PICKED_KEYFILES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn remember_picked_keyfiles(keyfiles: &[String]) {
+    PICKED_KEYFILES.with_borrow_mut(|picked| picked.extend_from_slice(keyfiles));
+}
+
+/// Refuses an output inside a directory of keyfiles that was picked at a prompt, which can happen
+/// after the output is known. Those of the command line are checked along with it.
+pub(crate) fn ensure_outside_picked_keyfiles(output: &Path) -> anyhow::Result<()> {
+    PICKED_KEYFILES.with_borrow(|picked| ensure_outside_keyfiles(picked, output))
+}
+
 pub(crate) fn ask_try_open_again_multisig_parse_multisig_input(
     theme: &dyn Theme,
     term: &Term,
+    what: &str,
 ) -> anyhow::Result<bool> {
     Ok(dialoguer::Confirm::with_theme(theme)
-        .with_prompt("Got an error, try to open another file?")
+        .with_prompt(format!("Got an error, try to open {what}?"))
         .default(true)
         .interact_on_opt(term)?
         .unwrap_or_default())

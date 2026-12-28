@@ -35,7 +35,7 @@ use crate::{
     commands::{
         common::{
             AddressGenerationParams, CONTEXT_CORRUPTION_WARNING, calculate_non_duress_output,
-            save_checked,
+            ensure_outside_picked_keyfiles, save_checked,
         },
         generate::{
             export_multisig_public_infos, export_singlesig_public_infos,
@@ -209,6 +209,10 @@ pub(crate) fn multisig_core_generate(
 ) -> anyhow::Result<()> {
     warn_difficulty_level(args.difficulty);
     let output_file_path_encrypted = &args.output_file_path_encrypted;
+    ensure_outside_picked_keyfiles(output_file_path_encrypted)?;
+    if let Some(path) = &args.output_file_path_json {
+        ensure_outside_picked_keyfiles(path)?;
+    }
     args.inputs.validate(&args.configuration)?;
     // Refuse bad keys before asking for a password and deriving a key from it, which is slow
     MultiSigWalletDescriptionV0::generate_from_dpks(

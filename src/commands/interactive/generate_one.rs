@@ -239,7 +239,11 @@ pub(crate) fn ask_create_multisig_inputs(
                 Ok(()) => break,
                 Err(e) => {
                     eprintln!("{e:?}");
-                    if !ask_try_open_again_multisig_parse_multisig_input(theme, term)? {
+                    if !ask_try_open_again_multisig_parse_multisig_input(
+                        theme,
+                        term,
+                        "another file",
+                    )? {
                         bail!(
                             "You need valid encrypted singlesig wallets or a json with the public keys to create a multisig"
                         )

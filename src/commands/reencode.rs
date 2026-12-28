@@ -27,7 +27,7 @@ use crate::{
     InternetChecker, MultisigOpenArgs, MultisigReencodeArgs, SinglesigOpenArgs,
     SinglesigReencodeArgs, WalletFileType,
     commands::{
-        common::{CONTEXT_CORRUPTION_WARNING, save_checked},
+        common::{CONTEXT_CORRUPTION_WARNING, ensure_outside_picked_keyfiles, save_checked},
         generate::{
             core::{derive_again, new_wallet_password},
             inform_custom_generate_params,
@@ -236,6 +236,7 @@ pub(crate) fn multisig_core_reencode(
         .to_encrypted_wallet_version(network, wallet.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path_encrypted = &args.output_file_path;
+    ensure_outside_picked_keyfiles(output_file_path_encrypted)?;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
     let password = new_wallet_password(theme, term, Some(ic), args.password)?;
     let salt = get_random_salt(&mut rng)?;

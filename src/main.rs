@@ -1,6 +1,7 @@
 use commands::{
     common::{
-        calculate_non_duress_output, multisig::open_multisig_wallet_non_interactive,
+        calculate_non_duress_output, ensure_outside_picked_keyfiles,
+        multisig::open_multisig_wallet_non_interactive,
         singlesig::open_singlesig_wallet_non_interactive,
     },
     generate::DuressPublicInfoParams,
@@ -724,6 +725,10 @@ fn process_command(
                 )?;
             }
             SinglesigOpenCommands::ExportPublicInfo(args) => {
+                anyhow::ensure!(
+                    open_args.enable_duress_wallet || args.non_duress_output_file_json.is_none(),
+                    "A non duress JSON file needs --enable-duress-wallet before the command"
+                );
                 let (output_file_path, address_generation_params) =
                     commands::export_public_info::export_public_info_parse_args(
                         &open_args.common,
@@ -799,7 +804,7 @@ fn process_command(
             SinglesigOpenCommands::Reencode(args) => {
                 let core_args =
                     commands::reencode::singlesig_reencode_parse_args(&open_args, args)?;
-                // FIXME: should we ask/use non duress password here?
+                // The file never tells that there is a non duress password, so it isn't used here
                 let (wallet, _non_duress_password) = open_singlesig_wallet_non_interactive(
                     theme.as_ref(),
                     term,
@@ -1137,6 +1142,7 @@ fn handle_output_path<S: AsRef<std::ffi::OsStr> + ?Sized>(
             "There is no directory {directory:?} to save {output_file_path:?}"
         );
     }
+    ensure_outside_picked_keyfiles(&output_file_path)?;
     Ok(output_file_path)
 }
 
@@ -1377,6 +1383,15 @@ mod tests {
         ] {
             assert!(error.contains("is inside the keyfile directory"), "{error}");
         }
+        // Picked at a prompt, after or before the output
+        commands::common::remember_picked_keyfiles(std::slice::from_ref(&keys));
+        let multisig = format!("{WALLETS}/v0.1.0-multisig.json");
+        for error in [
+            format!("{:#}", handle_output_path(&new).unwrap_err()),
+            error_of(&["multisig-open", &multisig, "export-public-info", &new]),
+        ] {
+            assert!(error.contains("is inside the keyfile directory"), "{error}");
+        }
         assert_eq!(std::fs::read_dir(&keys)?.count(), 2);
         // Next to a keyfile that is given by its name, a wallet is safe
         ensure_outside_keyfiles(&[format!("{keys}/a")], Path::new(&new))
@@ -1530,6 +1545,13 @@ mod tests {
     }
 
     /// Earlier versions accepted keys without /<0;1>/*, whose change goes to the receiving address.
+    #[test]
+    fn a_non_duress_file_is_never_silently_left_out() {
+        let args = ["wallet", "export-public-info", "public", "non_duress"];
+        let error = error_of(&[&["singlesig-open"], &args[..]].concat());
+        assert!(error.contains("needs --enable-duress-wallet"), "{error}");
+    }
+
     #[test]
     fn a_multisig_that_cant_be_created_anymore_still_opens() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

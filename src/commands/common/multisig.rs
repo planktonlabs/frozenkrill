@@ -302,7 +302,9 @@ pub(crate) fn parse_multisig_input(
                                     Err(e) => {
                                         info!("{e:?}");
                                         if !ask_try_open_again_multisig_parse_multisig_input(
-                                            theme, term,
+                                            theme,
+                                            term,
+                                            "this file again",
                                         )? {
                                             bail!(
                                                 "Aborting because we couldn't open all desired signers"
@@ -511,7 +513,11 @@ fn ask_open_signers(
                 Ok(r) => break r,
                 Err(e) => {
                     eprintln!("{e:?}");
-                    if !ask_try_open_again_multisig_parse_multisig_input(theme, term)? {
+                    if !ask_try_open_again_multisig_parse_multisig_input(
+                        theme,
+                        term,
+                        "another file",
+                    )? {
                         bail!("Aborting because we couldn't open all desired signers")
                     }
                 }

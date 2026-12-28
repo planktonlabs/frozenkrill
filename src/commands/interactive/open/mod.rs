@@ -16,7 +16,7 @@ use crate::{
     commands::{
         common::{
             ParsedWalletInputFile, PublicInfoInput, multisig::MultisigCoreOpenWalletParam,
-            read_wallet_input,
+            read_wallet_input, remember_picked_keyfiles,
         },
         interactive::get_ask_difficulty,
     },
@@ -167,6 +167,7 @@ pub(super) fn singlesig_interactive_open(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn multisig_interactive_open(
     theme: &dyn Theme,
     term: &Term,
@@ -175,6 +176,7 @@ pub(super) fn multisig_interactive_open(
     mut ic: impl InternetChecker,
     keyfiles: Vec<PathBuf>,
     difficulty: Option<KeyDerivationDifficulty>,
+    password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     ic.check()?;
     let (input_file_path, wallet_input) = ask_wallet_input_file(theme, term)?;
@@ -188,7 +190,7 @@ pub(super) fn multisig_interactive_open(
             let difficulty = get_ask_difficulty(theme, term, difficulty)?;
             MultisigCoreOpenWalletParam::Encrypted {
                 input_wallet: encrypted_wallet,
-                password: None,
+                password,
                 keyfiles,
                 difficulty,
             }
@@ -290,8 +292,8 @@ pub(crate) fn ask_for_keyfiles_open(
                     return Ok(Vec::new());
                 }
             } else {
-                let keyfiles = parse_keyfiles_paths(&chosen_files)?;
-                return Ok(keyfiles);
+                remember_picked_keyfiles(&chosen_files);
+                return parse_keyfiles_paths(&chosen_files);
             }
         }
     } else {

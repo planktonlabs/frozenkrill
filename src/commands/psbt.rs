@@ -30,7 +30,8 @@ use crate::{
 };
 
 use super::common::{
-    double_check_non_duress_password, from_input_to_round1_psbt, from_input_to_signed_psbt,
+    double_check_non_duress_password, ensure_outside_picked_keyfiles, from_input_to_round1_psbt,
+    from_input_to_signed_psbt,
 };
 
 /// What the user reads before confirming: every output, then the fee. Whatever isn't usual follows.
@@ -185,6 +186,7 @@ pub(super) fn sign_core(
             })
             .sum::<usize>()
     };
+    ensure_outside_picked_keyfiles(signed_psbt_output_file_path)?;
     // Nothing is signed before the user has seen what it is
     let preview = psbt.preview(wallet, secp)?;
     ensure!(
@@ -263,6 +265,10 @@ pub(super) fn musig2_sign_core(
         !matches!(signing, Musig2Signing::TwoRounds(path) if path == signed_psbt_output_file_path),
         "The PSBTs of the two rounds must have different file names"
     );
+    ensure_outside_picked_keyfiles(signed_psbt_output_file_path)?;
+    if let Musig2Signing::TwoRounds(path) = signing {
+        ensure_outside_picked_keyfiles(path)?;
+    }
     for line in review_lines(psbt.as_psbt(), wallet, wallet.network, secp)? {
         eprintln!("{line}");
     }

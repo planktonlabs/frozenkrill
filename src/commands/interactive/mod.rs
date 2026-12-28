@@ -30,7 +30,7 @@ use self::{
 
 use super::common::{
     from_public_info_json_path_to_non_duress, from_wallet_to_public_info_json_path,
-    keyfiles_elevator_pitch,
+    keyfiles_elevator_pitch, remember_picked_keyfiles,
 };
 
 mod generate_batch;
@@ -68,6 +68,7 @@ pub(crate) fn interactive(
 ) -> anyhow::Result<()> {
     let keyfiles = parse_keyfiles_paths(&args.keyfile)?;
     let given_keyfiles = &args.keyfile;
+    remember_picked_keyfiles(given_keyfiles);
     let actions = [
         MainActions::SinglesigCreateNewSingle,
         MainActions::MultisigCreateNewSingle,
@@ -145,6 +146,7 @@ pub(crate) fn interactive(
             ic,
             keyfiles,
             args.difficulty.to_owned(),
+            password,
         )?,
     };
     Ok(())
