@@ -1,4 +1,4 @@
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bitcoin::secp256k1::{All, Keypair, Message, Secp256k1, schnorr};
 use bitcoin::{
@@ -137,8 +137,17 @@ impl SigningPsbt {
     }
 
     fn from_binary(bytes: &[u8]) -> anyhow::Result<Self> {
-        match Psbt::deserialize(bytes) {
-            Ok(psbt) => Ok(Self { psbt, v2: None }),
+        let mut rest = bytes;
+        match Psbt::deserialize_from_reader(&mut rest) {
+            Ok(psbt) => {
+                ensure!(
+                    rest.is_empty(),
+                    "extra data after the last output map ({} bytes)",
+                    rest.len()
+                );
+                refuse_v2_fields(&psbt)?;
+                Ok(Self { psbt, v2: None })
+            }
             Err(error) => {
                 let (psbt, v2) = v2::V2::decode(bytes, error)?;
                 Ok(Self { psbt, v2: Some(v2) })
@@ -194,6 +203,32 @@ impl SigningPsbt {
     pub fn save<'a>(&self, path: &'a Path) -> anyhow::Result<&'a Path> {
         create_file(&self.serialize(), path)
     }
+}
+
+/// BIP 370 keeps these fields out of version 0. Another program could read another transaction in
+/// them than the one that is reviewed and signed here.
+fn refuse_v2_fields(psbt: &Psbt) -> anyhow::Result<()> {
+    let maps = [("global", &psbt.unknown, 0x02..=0x06)]
+        .into_iter()
+        .chain(
+            psbt.inputs
+                .iter()
+                .map(|i| ("input", &i.unknown, 0x0e..=0x12)),
+        )
+        .chain(
+            psbt.outputs
+                .iter()
+                .map(|o| ("output", &o.unknown, 0x03..=0x04)),
+        );
+    for (map, unknown, forbidden) in maps {
+        if let Some(key) = unknown.keys().find(|k| forbidden.contains(&k.type_value)) {
+            bail!(
+                "the {map} field 0x{:02x} is only for version 2, but the PSBT has version 0",
+                key.type_value
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn save_psbt_file<'a>(psbt: &Psbt, path: &'a Path) -> anyhow::Result<&'a Path> {
@@ -620,7 +655,8 @@ impl PsbtExt for Psbt {
     ///
     /// - Ok: Counts of signatures made and newly added. If a key of ours can't sign, `problems` says
     ///   why.
-    /// - Err: Error encountered trying to calculate the sighash AND we had the signing key.
+    /// - Err: Error encountered trying to calculate the sighash, when a fingerprint and depth match
+    ///   one of our keys. That key wasn't derived yet, so it may turn out not to be ours.
     fn bip32_sign_ecdsa<C, T>(
         &mut self,
         key_groups: &[KeyGroup<'_>],

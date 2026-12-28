@@ -2441,6 +2441,37 @@ fn v2_rejects_malformed_maps() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn v0_refuses_what_other_readers_would_take_differently() -> anyhow::Result<()> {
+    let base = spend(
+        vec![(foreign_script(1), 1000)],
+        vec![(foreign_script(2), 900)],
+    )?;
+    let error = |bytes: &[u8]| match SigningPsbt::from_bytes(bytes) {
+        Ok(_) => "accepted".into(),
+        Err(e) => format!("{e:#}"),
+    };
+    assert_eq!(error(&base.serialize()), "accepted");
+    let longer = error(&[&base.serialize()[..], &[0]].concat());
+    assert!(longer.contains("extra data"), "{longer}");
+    let field = |type_value| {
+        let key = Key {
+            type_value,
+            key: vec![],
+        };
+        (key, vec![1])
+    };
+    let [mut global, mut input, mut output] = [base.clone(), base.clone(), base];
+    global.unknown.extend([field(0x04)]);
+    input.inputs[0].unknown.extend([field(0x12)]);
+    output.outputs[0].unknown.extend([field(0x03)]);
+    for psbt in [global, input, output] {
+        let mixed = error(&psbt.serialize());
+        assert!(mixed.contains("is only for version 2"), "{mixed}");
+    }
+    Ok(())
+}
+
 #[path = "psbt_review/fuzz.rs"]
 mod fuzz;
 #[path = "psbt_review/oracle.rs"]
