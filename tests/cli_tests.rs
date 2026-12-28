@@ -1717,7 +1717,9 @@ fn test_multisig_keys_are_checked_before_the_password() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Runs the program itself, which the emulated ARM tests of the CI can't do
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     for (name, key) in [
@@ -1790,8 +1792,9 @@ fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Resu
     Ok(())
 }
 
+// Runs the program itself, which the emulated ARM tests of the CI can't do
 #[test]
-#[cfg(unix)]
+#[cfg(all(unix, target_arch = "x86_64"))]
 fn test_failed_write_leaves_no_wallet() -> frozenkrill_core::anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     std::fs::write(temp.path().join("key"), "keyfile")?;

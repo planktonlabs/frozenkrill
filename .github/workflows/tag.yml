@@ -15,7 +15,8 @@ jobs:
   # Runs code of the dependencies, so it can only read. The draft job has the write access.
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # The tests take about 50 minutes for each ARM target under emulation
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
