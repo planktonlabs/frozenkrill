@@ -8,7 +8,6 @@ use frozenkrill_core::{
         absolute::LockTime,
         relative,
         secp256k1::{All, Secp256k1},
-        transaction::Version,
     },
     log::{self, debug},
     psbt::{
@@ -139,7 +138,8 @@ fn relative_lock_times(tx: &Transaction) -> Vec<String> {
             }
             _ => continue,
         };
-        if tx.version >= Version::TWO {
+        // The network takes the version as unsigned, so a negative one counts too
+        if tx.version.0 as u32 >= 2 {
             waits.push(format!(
                 "Lock time: it can only be mined {wait} after the coin of input {index}"
             ));
@@ -522,7 +522,7 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     use frozenkrill_core::{
-        bitcoin::{Amount, ScriptBuf, Sequence},
+        bitcoin::{Amount, ScriptBuf, Sequence, transaction::Version},
         key_derivation::KeyDerivationDifficulty,
         psbt::open_psbt_file,
         rand,
@@ -606,6 +606,13 @@ mod tests {
         let waits = relative_lock_times(&many);
         assert_eq!(waits.len(), 9);
         assert!(waits[8].contains("65535 blocks after the coin of input 8"));
+        // Only the versions 0 and 1 have none
+        many.input[8].sequence = Sequence::from_512_second_intervals(1);
+        for (version, count) in [(-1, 9), (0, 0), (1, 0), (3, 9)] {
+            many.version = Version(version);
+            let waits = relative_lock_times(&many);
+            assert_eq!(waits.len(), count, "{version}");
+        }
         unusual.unsigned_tx.input[0].sequence = Sequence::MAX;
         // The outputs stay in sight, however many bytes they have
         let outputs = &mut unusual.unsigned_tx.output;
