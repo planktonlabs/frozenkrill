@@ -105,7 +105,7 @@ pub(crate) fn singlesig_core_generate(
     let key = ui_derive_key(&password, args.keyfiles, &salt, args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
     let mnemonic = if let Some(ref mnemonic) = args.user_mnemonic {
         Arc::clone(mnemonic)
@@ -228,7 +228,7 @@ pub(crate) fn multisig_core_generate(
     let key = ui_derive_key(&password, args.keyfiles, &salt, args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
     let encrypted_wallet = generate_encrypted_encoded_multisig_wallet(
         args.configuration,

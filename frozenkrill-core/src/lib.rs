@@ -50,7 +50,7 @@ pub mod wallet_export;
 
 pub use {
     anyhow, bip39, bitcoin, blake3, env_logger, hex, itertools, log, miniscript, rand, rand_core,
-    rayon, secrecy, serde, serde_json,
+    rayon, secrecy, serde, serde_json, zeroize,
 };
 
 pub struct PaddingParams {

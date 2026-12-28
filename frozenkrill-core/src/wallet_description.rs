@@ -3342,7 +3342,7 @@ mod tests {
         println!("header length: {ENCRYPTED_HEADER_LENGTH}");
         let mut rng = rand::rng();
 
-        let key = Secret::from(Box::new(get_random_key(&mut rng)?));
+        let key = get_random_key(&mut rng);
         let nonce = get_random_nonce(&mut rng)?;
 
         let original =

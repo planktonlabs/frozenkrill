@@ -18,6 +18,7 @@ use frozenkrill_core::{
     key_derivation::{KeyDerivationDifficulty, default_derive_key},
     log,
     rand_core::CryptoRng,
+    random_generation_utils::get_random_key,
     secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString},
     utils::{create_file, create_private_file},
     wallet_description::{
@@ -175,7 +176,7 @@ pub(super) fn core_batch_generate_export(
     let pb = get_prefixed_progress_bar(wallets_quantity, "Header keys", "Generating...");
     let mut header_keys = HashSet::with_capacity(wallets_quantity);
     while header_keys.len() < wallets_quantity {
-        let header_key = Secret::init_with_mut(|k: &mut [u8; KEY_SIZE]| rng.fill_bytes(k));
+        let header_key = get_random_key(rng);
         header_keys.insert(UniqueSecret(header_key));
         pb.set_position(header_keys.len().try_into()?);
     }

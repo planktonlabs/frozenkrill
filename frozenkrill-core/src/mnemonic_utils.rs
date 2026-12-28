@@ -9,7 +9,7 @@ const ENGLISH: bip39::Language = bip39::Language::English;
 pub fn complete_words_with_checksum(
     rng: &mut impl CryptoRng,
     words: &[String],
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Zeroizing<Vec<String>>> {
     anyhow::ensure!(
         words.len() == 11 || words.len() == 23,
         "Only 11 or 23 words inputs are supported, got {}",
@@ -36,7 +36,7 @@ pub fn complete_words_with_checksum(
     data.extend_from_slice(&checksum);
     let mut cursor = bitcoin::io::Cursor::new(&data[..]);
     let mut reader = BitStreamReader::new(&mut cursor);
-    let mut mnemonic = Vec::with_capacity(words.len() + 1);
+    let mut mnemonic = Zeroizing::new(Vec::with_capacity(words.len() + 1));
     let mlen = data.len() * 3 / 4;
     for _ in 0..mlen {
         let i: usize = reader.read(11)?.try_into()?;

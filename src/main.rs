@@ -41,6 +41,7 @@ use dialoguer::{
     theme::{ColorfulTheme, SimpleTheme, Theme},
 };
 use frozenkrill_core::secrecy::{ExposeSecret, SecretBox, SecretString};
+use frozenkrill_core::zeroize::Zeroizing;
 use indicatif::ProgressBar;
 
 use frozenkrill_core::wallet_description::{
@@ -1188,7 +1189,8 @@ fn ui_ask_manually_seed_input(
         .report(show_seeds_history)
         .max_length(10);
     loop {
-        let mut words = Vec::with_capacity(total_words.into());
+        // Never grows, which would leave a copy of the words in memory
+        let mut words = Zeroizing::new(Vec::with_capacity(total_words.into()));
         for i in 1..=words_to_ask {
             let word_index = fuzzy_select
                 .clone()
@@ -1200,7 +1202,7 @@ fn ui_ask_manually_seed_input(
         if !will_fill_everything {
             words = mnemonic_utils::complete_words_with_checksum(rng, &words)?;
         }
-        match Mnemonic::from_str(&words.join(" ")) {
+        match Mnemonic::from_str(&Zeroizing::new(words.join(" "))) {
             Ok(mnemonic) => return Ok(Secret::from(Box::new(mnemonic))),
             Err(bip39::Error::InvalidChecksum) => {
                 if !dialoguer::Confirm::with_theme(theme)

@@ -16,7 +16,7 @@ use frozenkrill_core::{
     key_derivation::KeyDerivationDifficulty,
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
-    secrecy::{ExposeSecret, SecretBox, SecretString},
+    secrecy::{ExposeSecret, SecretString},
     wallet_description::{
         MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, SingleSigWalletDescriptionV0,
         SinglesigJsonWalletDescriptionV0, read_decode_wallet,
@@ -37,8 +37,6 @@ use crate::{
 };
 
 use super::common::from_input_to_reencoded;
-
-type Secret<T> = SecretBox<T>;
 
 /// Reencoding keeps the wallet's network, script type and addresses
 fn reencode_network(requested: Option<Network>, wallet: Network) -> anyhow::Result<Network> {
@@ -120,7 +118,7 @@ pub(crate) fn singlesig_core_reencode(
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
     let mnemonic = Arc::clone(&wallet.mnemonic);
     let seed_password = &None;
@@ -243,7 +241,7 @@ pub(crate) fn multisig_core_reencode(
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
     let copy = MultiSigWalletDescriptionV0::reopen_from_dpks(
         wallet.inputs.clone(),

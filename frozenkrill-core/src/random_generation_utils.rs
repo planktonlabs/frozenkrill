@@ -8,6 +8,7 @@ use miniscript::{
 };
 use rand::Rng;
 use rand_core::CryptoRng;
+use secrecy::SecretBox;
 
 use crate::{
     MAX_BASE_PADDING_BYTES, OptOrigin, PaddingParams,
@@ -26,10 +27,9 @@ pub fn get_random_nonce(rng: &mut impl CryptoRng) -> anyhow::Result<[u8; NONCE_S
     Ok(nonce)
 }
 
-pub fn get_random_key(rng: &mut impl CryptoRng) -> anyhow::Result<[u8; KEY_SIZE]> {
-    let mut key = [0u8; KEY_SIZE];
-    rng.fill_bytes(&mut key);
-    Ok(key)
+/// Written in place, so that no other copy of the key stays in memory
+pub fn get_random_key(rng: &mut impl CryptoRng) -> SecretBox<[u8; KEY_SIZE]> {
+    SecretBox::init_with_mut(|key: &mut [u8; KEY_SIZE]| rng.fill_bytes(key))
 }
 
 pub fn get_additional_random_padding_bytes(
