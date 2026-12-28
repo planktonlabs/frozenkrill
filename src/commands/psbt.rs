@@ -34,7 +34,8 @@ use super::common::{
     from_input_to_signed_psbt,
 };
 
-/// What the user reads before confirming: every output, then the fee. Whatever isn't usual follows.
+/// What the user reads before confirming: the inputs that have to wait, every output, then the fee.
+/// Whatever isn't usual about the whole transaction follows.
 fn review_lines(
     psbt: &Psbt,
     wallet: &impl PsbtWallet,
@@ -43,7 +44,7 @@ fn review_lines(
 ) -> anyhow::Result<Vec<String>> {
     let fee = verified_fee(psbt)?;
     let change_indexes = wallet.find_change_indexes(psbt, secp)?;
-    let mut lines = Vec::new();
+    let mut lines = relative_lock_times(&psbt.unsigned_tx);
     let mut sent = 0;
     for (output_index, (output, change_index)) in psbt
         .unsigned_tx
@@ -96,7 +97,7 @@ fn review_lines(
         fee.to_sat()
     ));
     lines.extend(high_fee(&psbt.unsigned_tx, fee.to_sat(), sent));
-    lines.extend(lock_times(&psbt.unsigned_tx));
+    lines.extend(lock_time(&psbt.unsigned_tx));
     Ok(lines)
 }
 
@@ -115,19 +116,20 @@ fn high_fee(tx: &Transaction, fee: u64, sent: u64) -> Option<String> {
     })
 }
 
-/// The lock times that the network will enforce.
-fn lock_times(tx: &Transaction) -> Vec<String> {
-    let mut lines = Vec::new();
-    if tx.is_lock_time_enabled() {
-        let until = match tx.lock_time {
-            LockTime::Blocks(height) => format!("block {}", height.to_consensus_u32()),
-            LockTime::Seconds(time) => utc(time.to_consensus_u32()),
-        };
-        // A lock time of zero is always over
-        if tx.lock_time != LockTime::ZERO {
-            lines.push(format!("Lock time: it can only be mined after {until}"));
-        }
-    }
+/// The lock time of the transaction, if the network will enforce it.
+fn lock_time(tx: &Transaction) -> Option<String> {
+    let until = match tx.lock_time {
+        LockTime::Blocks(height) => format!("block {}", height.to_consensus_u32()),
+        LockTime::Seconds(time) => utc(time.to_consensus_u32()),
+    };
+    // A lock time of zero is always over
+    (tx.is_lock_time_enabled() && tx.lock_time != LockTime::ZERO)
+        .then(|| format!("Lock time: it can only be mined after {until}"))
+}
+
+/// The lock times of the inputs that the network will enforce. All of them, or the longest one could
+/// be hidden.
+fn relative_lock_times(tx: &Transaction) -> Vec<String> {
     let mut waits = Vec::new();
     for (index, input) in tx.input.iter().enumerate() {
         let wait = match input.sequence.to_relative_lock_time() {
@@ -143,12 +145,7 @@ fn lock_times(tx: &Transaction) -> Vec<String> {
             ));
         }
     }
-    let more = waits.len().saturating_sub(3);
-    lines.extend(waits.into_iter().take(3));
-    if more > 0 {
-        lines.push(format!("The coins of {more} more inputs have a lock time"));
-    }
-    lines
+    waits
 }
 
 /// The date and time of a Unix time, by the usual algorithm for the Gregorian calendar.
@@ -570,36 +567,47 @@ mod tests {
             example_docs.contains(&format!("```\n{}\n```", lines.join("\n"))),
             "docs/examples/README.md is out of date"
         );
-        // Whatever isn't usual is added below
+        // Whatever isn't usual is added below, or above if it's about an input
         let mut unusual = psbt.clone();
         let sequences = [Sequence::ENABLE_LOCKTIME_NO_RBF, Sequence::from_height(144)];
         let mined = "Lock time: it can only be mined";
-        for (lock_time, sequence, says) in [
-            (0, sequences[0], None),
-            (900_000, sequences[0], Some("after block 900000")),
-            (900_000, Sequence::MAX, None),
+        for (lock_time, sequence, above, below) in [
+            (0, sequences[0], None, None),
+            (900_000, sequences[0], None, Some("after block 900000")),
+            (900_000, Sequence::MAX, None, None),
             (
                 1_835_438_400,
                 sequences[0],
+                None,
                 Some("after 2028-02-29 12:00 UTC"),
             ),
             (
-                0,
+                900_000,
                 sequences[1],
                 Some("144 blocks after the coin of input 0"),
+                Some("after block 900000"),
             ),
         ] {
             unusual.unsigned_tx.lock_time = LockTime::from_consensus(lock_time);
             unusual.unsigned_tx.input[0].sequence = sequence;
-            let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
-            let says: Vec<_> = says.iter().map(|says| format!("{mined} {says}")).collect();
-            assert_eq!(lines[3..], says);
+            let expected: Vec<_> = above
+                .map(|says| format!("{mined} {says}"))
+                .into_iter()
+                .chain(lines.iter().cloned())
+                .chain(below.map(|says| format!("{mined} {says}")))
+                .collect();
+            let unusual = review_lines(&unusual, &wallet, wallet.network, &secp)?;
+            assert_eq!(unusual, expected);
         }
-        // The outputs stay in sight, however many inputs or bytes there are
+        // The longest one can't hide behind others
         let mut many = unusual.unsigned_tx.clone();
         many.input = vec![many.input[0].clone(); 9];
-        let lines = lock_times(&many);
-        assert_eq!(lines[3..], ["The coins of 6 more inputs have a lock time"]);
+        many.input[8].sequence = Sequence::from_height(65_535);
+        let waits = relative_lock_times(&many);
+        assert_eq!(waits.len(), 9);
+        assert!(waits[8].contains("65535 blocks after the coin of input 8"));
+        unusual.unsigned_tx.input[0].sequence = Sequence::MAX;
+        // The outputs stay in sight, however many bytes they have
         let outputs = &mut unusual.unsigned_tx.output;
         outputs[1].value = Amount::from_sat(34_000);
         let far = wallet.derive_change_addresses(150, 1, &secp)?;

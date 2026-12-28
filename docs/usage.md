@@ -63,7 +63,8 @@ Before you confirm, frozenkrill shows every output and the fee. Only outputs who
 There are more lines only if something is unusual:
 - a fee of 10% or more of the amount sent, or of 1000 sats/vB or more;
 - a lock time that the network will enforce. Many wallets set the current block height, which doesn't delay anything;
-- each input that the wallet can't sign, with the reason. These lines and the next ones come before the outputs;
+- each input whose coin has to wait before it can be spent. These lines and the next ones come before the outputs;
+- each input that the wallet can't sign, with the reason;
 - each input that spends a coin outside the addresses of the opened wallet, like that of another account or a multisig, but that its seed can sign.
 
 Nothing is signed before you confirm.
