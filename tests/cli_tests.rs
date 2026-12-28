@@ -1345,6 +1345,14 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         &[("Sign the transaction with the above outputs?", "n")],
     )?;
     s.expect(Eof)?;
+    unnamed.inputs.remove(0);
+    unnamed.unsigned_tx.input.remove(0);
+    save_psbt_file(&unnamed, &dir.join("unnamed1.psbt"))?;
+    let only = [&sign[..], &["unnamed1.psbt", "n2.psbt"]].concat();
+    let mut s = open("small", &["a"], &only)?;
+    s.expect("the PSBT names no key of this wallet for it")?;
+    s.expect("No input of this PSBT file could be matched to this wallet")?;
+    s.expect(Eof)?;
     assert!(!dir.join("n1.psbt").exists() && !dir.join("n2.psbt").exists());
 
     // The same with version 2, where one of the signers gets something else to sign

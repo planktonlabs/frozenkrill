@@ -272,7 +272,7 @@ pub(super) fn musig2_sign_core(
     };
     ensure!(
         psbt.check_musig2(wallet, spend_path, secp)? > 0,
-        "This PSBT file has no input of this wallet"
+        "No input of this PSBT file could be matched to this wallet"
     );
     ensure!(
         !matches!(signing, Musig2Signing::TwoRounds(path) if path == signed_psbt_output_file_path),
