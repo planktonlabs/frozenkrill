@@ -134,7 +134,7 @@ fn relative_lock_times(tx: &Transaction) -> Vec<String> {
         let wait = match input.sequence.to_relative_lock_time() {
             Some(relative::LockTime::Blocks(n)) if n.value() > 0 => format!("{} blocks", n.value()),
             Some(relative::LockTime::Time(n)) if n.value() > 0 => {
-                format!("{} minutes", u32::from(n.value()) * 512 / 60)
+                format!("{} minutes", (u32::from(n.value()) * 512).div_ceil(60))
             }
             _ => continue,
         };
@@ -606,12 +606,17 @@ mod tests {
         let waits = relative_lock_times(&many);
         assert_eq!(waits.len(), 9);
         assert!(waits[8].contains("65535 blocks after the coin of input 8"));
-        // Only the versions 0 and 1 have none
+        // Only the versions 0 and 1 have none, and the time isn't understated
         many.input[8].sequence = Sequence::from_512_second_intervals(1);
         for (version, count) in [(-1, 9), (0, 0), (1, 0), (3, 9)] {
             many.version = Version(version);
             let waits = relative_lock_times(&many);
             assert_eq!(waits.len(), count, "{version}");
+            assert!(
+                waits
+                    .last()
+                    .is_none_or(|wait| wait.contains("mined 9 minutes after"))
+            );
         }
         unusual.unsigned_tx.input[0].sequence = Sequence::MAX;
         // The outputs stay in sight, however many bytes they have
