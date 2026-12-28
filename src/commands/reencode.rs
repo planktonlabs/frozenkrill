@@ -380,7 +380,7 @@ mod tests {
                     }
                 })
             };
-            MultiSigWalletDescriptionV0::generate_from_ddpks(
+            MultiSigWalletDescriptionV0::reopen_from_ddpks(
                 vec![],
                 descriptor(0)?,
                 descriptor(change)?,

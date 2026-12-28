@@ -526,25 +526,22 @@ impl MultisigInputs {
     }
 
     // return quantity of new descriptors added
+    // changes nothing if there are none, or in case of an error
     pub fn merge(&mut self, other: MultisigInputs) -> anyhow::Result<u32> {
-        let mut receiving_added = 0;
-        let mut change_added = 0;
-        for v in other.receiving_descriptors {
-            if self.receiving_descriptors.insert(v) {
-                receiving_added += 1;
-            }
-        }
-        for v in other.change_descriptors {
-            if self.change_descriptors.insert(v) {
-                change_added += 1;
-            }
-        }
-        self.signers.extend(other.signers);
+        let new = |ours: &HashSet<_>, theirs: &HashSet<_>| theirs.difference(ours).count();
+        let receiving_added = new(&self.receiving_descriptors, &other.receiving_descriptors);
+        let change_added = new(&self.change_descriptors, &other.change_descriptors);
         anyhow::ensure!(
             change_added == receiving_added,
             "Expected change descriptor added {change_added} to be the same as receiving descriptor added {receiving_added}"
         );
-        Ok(receiving_added)
+        if receiving_added > 0 {
+            self.receiving_descriptors
+                .extend(other.receiving_descriptors);
+            self.change_descriptors.extend(other.change_descriptors);
+            self.signers.extend(other.signers);
+        }
+        Ok(receiving_added.try_into()?)
     }
 }
 
@@ -562,7 +559,34 @@ mod tests {
         let input1_ = MultisigInputs { change_descriptors: [DescriptorPublicKey::from_str("[0367a450/48'/0'/0'/2']xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2/1/*")?].into(), receiving_descriptors: [DescriptorPublicKey::from_str("[0367a450/48'/0'/0'/2']xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2/0/*")?].into(), signers: vec![] };
         let mut i = MultisigInputs::default();
         assert_eq!(1, i.merge(input1)?);
-        assert_eq!(0, i.merge(input1_)?);
+        assert_eq!(0, i.merge(input1_.clone())?);
+        // Neither a wallet with nothing new nor a refused one leaves anything behind
+        let secp = random_generation_utils::get_secp(&mut rand::rng());
+        let mnemonic = bip39::Mnemonic::from_entropy(&[0; 16])?;
+        let signer = SingleSigWalletDescriptionV0::generate(
+            Arc::new(Secret::from(Box::new(mnemonic))),
+            &None,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+            &secp,
+        )?;
+        let duplicate = MultisigInputs {
+            signers: vec![signer.clone()],
+            ..input1_.clone()
+        };
+        assert_eq!(0, i.merge(duplicate)?);
+        let half_new = MultisigInputs {
+            receiving_descriptors: [signer.receiving_multisig_public_descriptor()].into(),
+            signers: vec![signer],
+            ..input1_
+        };
+        assert!(i.merge(half_new).is_err());
+        let sizes = [
+            i.receiving_descriptors.len(),
+            i.change_descriptors.len(),
+            i.signers.len(),
+        ];
+        assert_eq!(sizes, [1, 1, 0]);
         Ok(())
     }
 }

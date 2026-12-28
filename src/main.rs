@@ -1447,17 +1447,26 @@ mod tests {
         let compact = format!("{WALLETS}/v0.2.0-rc9-one-address-compact-multisig");
         let reencode = [&["reencode", &keyfile], &OPTIONS[..], &[&new]].concat();
         open(&compact, &reencode)?;
-        for wallet in [&name, &new] {
+        // Whoever has only the public info could sign with it, if another key has both paths
+        let json = format!("{name}.json");
+        for wallet in [&name, &new, &json] {
             open(
                 wallet,
                 &["export-public-info", "--quantity=3", &public_info],
             )?;
-            let expected = addresses(Path::new(&format!("{name}.json")))?;
+            let expected = addresses(Path::new(&json))?;
             assert_eq!(addresses(Path::new(&public_info))?, expected);
             std::fs::remove_file(&public_info)?;
         }
-        // The public info isn't authenticated, so someone may have changed the keys
-        let error = open(&format!("{name}.json"), &["show-secrets"]).unwrap_err();
+        // The public info isn't authenticated, so someone may have changed the keys of the change
+        let read = |path: &str| -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        };
+        let mut changed = read(&format!("{WALLETS}/v0.1.0-multisig.json"))?;
+        let change = "change_output_descriptor";
+        changed[change] = read(&json)?[change].take();
+        std::fs::write(&public_info, changed.to_string())?;
+        let error = open(&public_info, &["show-secrets"]).unwrap_err();
         assert!(error.to_string().contains("may have been tampered with"));
         Ok(())
     }

@@ -2157,7 +2157,67 @@ fn change_of_other_signers_is_refused_or_never_shown() -> anyhow::Result<()> {
     // An encrypted file of an earlier version still opens
     let reopened = open(Wallet::reopen_from_ddpks)?;
     assert!(reopened.cosigner_problem().unwrap().contains(says));
+    assert!(reopened.has_different_signers());
     assert_eq!(reopened.find_change_indexes(&psbt, &secp)?, [None; 6]);
+    Ok(())
+}
+
+/// Earlier versions created SegWit multisigs with keys like these, and could sign with the others.
+#[test]
+fn segwit_multisigs_with_refused_keys_still_open_and_sign() -> anyhow::Result<()> {
+    type Wallet = MultiSigWalletDescriptionV0;
+    let secp = get_secp(&mut rand::rng());
+    let real = multisig_of(ScriptType::SegwitNative, &[], &secp)?;
+    let signer = wallet(SEEDS[0], &secp)?;
+    let changed = wallet(SEEDS[2], &secp)?.receiving_multisig_public_descriptor();
+    let changed = changed.to_string();
+    let account = changed.strip_suffix("/0/*").unwrap();
+    let mainnet = account.replace("/48'/1'/", "/48'/0'/");
+    for (receiving, change, says, knows_its_change) in [
+        (account.into(), account.into(), "is the same for", false),
+        (
+            format!("{mainnet}/0/*"),
+            format!("{mainnet}/1/*"),
+            "has the coin type 0'",
+            true,
+        ),
+        (
+            changed.clone(),
+            format!("{account}/7/*"),
+            "doesn't end with /1/*",
+            true,
+        ),
+    ] {
+        let edited = |descriptor: &OutputDescriptor, branch, to: &str| {
+            let text = descriptor.to_string();
+            let text = text.replace(&format!("{account}/{branch}/*"), to);
+            OutputDescriptor::from_str(text.split('#').next().unwrap())
+        };
+        let receiving = edited(&real.receiving_descriptor, 0, &receiving)?;
+        let change = edited(&real.change_descriptor, 1, &change)?;
+        let open = |open: fn(_, _, _, _, _, _) -> anyhow::Result<Wallet>| {
+            open(
+                vec![signer.clone()],
+                receiving.clone(),
+                change.clone(),
+                real.configuration,
+                real.network,
+                real.script_type,
+            )
+        };
+        let refused = open(Wallet::generate_from_ddpks).err().unwrap();
+        assert!(refused.to_string().contains(says), "{says}: {refused}");
+        let wallet = open(Wallet::reopen_from_ddpks)?;
+        assert!(!wallet.has_different_signers(), "{says}");
+        assert_eq!(wallet.cosigner_problem().is_none(), knows_its_change);
+        let mut psbt = spend_from(
+            &[(&receiving, 0)],
+            (change.at_derivation_index(0)?.script_pubkey(), 1000),
+        )?;
+        let found = wallet.find_change_indexes(&psbt, &secp)?;
+        assert_eq!(found, [knows_its_change.then_some(0)], "{says}");
+        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 1, "{says}");
+    }
     Ok(())
 }
 

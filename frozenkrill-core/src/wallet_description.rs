@@ -1025,10 +1025,10 @@ pub fn ensure_origin_matches(
 
 /// The accounts behind the keys of one branch of a multisig: each key without the path of its branch.
 /// Refuses two keys of one account, and raw keys, whose account can't be known.
-fn cosigner_accounts(
-    keys: &HashSet<DescriptorPublicKey>,
-) -> anyhow::Result<HashSet<(&Option<KeySource>, Xpub, Wildcard)>> {
-    let mut accounts = HashSet::with_capacity(keys.len());
+fn cosigner_accounts<'a>(
+    keys: impl Iterator<Item = &'a DescriptorPublicKey>,
+) -> anyhow::Result<HashSet<(&'a Option<KeySource>, Xpub, Wildcard)>> {
+    let mut accounts = HashSet::new();
     for key in keys {
         let DescriptorPublicKey::XPub(xpub) = key else {
             bail!("The key {key} isn't an extended public key that ends with /0/* or /1/*");
@@ -1054,10 +1054,51 @@ fn ensure_same_cosigners(
         );
     }
     ensure!(
-        cosigner_accounts(receiving)? == cosigner_accounts(change)?,
+        cosigner_accounts(receiving.iter())? == cosigner_accounts(change.iter())?,
         "The receiving and change descriptors don't have the same signers"
     );
     Ok(())
+}
+
+/// Whether the change surely needs other signers than the receiving addresses. Keys without a branch
+/// and raw keys, which earlier versions accepted for new multisigs, don't show that.
+fn have_different_signers(
+    receiving: &HashSet<DescriptorPublicKey>,
+    change: &HashSet<DescriptorPublicKey>,
+) -> bool {
+    let [receiving, change] = [receiving, change].map(|keys| {
+        let extended = |key: &&DescriptorPublicKey| matches!(key, DescriptorPublicKey::XPub(_));
+        cosigner_accounts(keys.iter().filter(extended)).ok()
+    });
+    receiving.is_none() || receiving != change
+}
+
+/// Checks that a key is for the network and matches its origin.
+fn ensure_key_matches(key: &DescriptorPublicKey, network: Network) -> anyhow::Result<()> {
+    ensure!(
+        key.xkey_network().is_none_or(|kind| kind == network.into()),
+        "The key {key} isn't for the {network} network"
+    );
+    ensure_origin_matches(key, network.into())
+}
+
+/// Checks that an extended key ends with the path of its branch, where wallets look for its coins.
+fn ensure_ends_with(key: &DescriptorPublicKey, branch: u32) -> anyhow::Result<()> {
+    if let DescriptorPublicKey::XPub(xpub) = key {
+        ensure!(
+            xpub.derivation_path.as_ref() == [ChildNumber::Normal { index: branch }],
+            "The key {key} doesn't end with /{branch}/*"
+        );
+    }
+    Ok(())
+}
+
+/// What is wrong with the keys of a multisig that must still open.
+#[derive(Default)]
+struct KeyProblems {
+    cosigners: Option<String>,
+    different_signers: bool,
+    paths: Option<String>,
 }
 
 /// Whether a key of a MuSig2 descriptor is the one of a loaded signer. The descriptor may leave out
@@ -1080,7 +1121,7 @@ pub struct MultiSigWalletDescriptionV0 {
     pub configuration: MultisigType,
     pub network: Network,
     pub script_type: ScriptType,
-    cosigner_problem: Option<String>,
+    problems: KeyProblems,
 }
 
 impl MultiSigWalletDescriptionV0 {
@@ -1090,12 +1131,11 @@ impl MultiSigWalletDescriptionV0 {
         network: bitcoin::Network,
         script_type: ScriptType,
     ) -> anyhow::Result<Self> {
-        Self::reopen_from_dpks(inputs, configuration, network, script_type)?
-            .refuse_cosigner_problem()
+        Self::reopen_from_dpks(inputs, configuration, network, script_type)?.refuse_problems()
     }
 
-    /// Like [`Self::generate_from_dpks`], but for the keys of an encrypted file, which may have a
-    /// [`Self::cosigner_problem`].
+    /// Like [`Self::generate_from_dpks`], but for the keys of an existing file, which may have a
+    /// [`Self::cosigner_problem`] or a [`Self::path_problem`].
     pub fn reopen_from_dpks(
         inputs: MultisigInputs,
         configuration: MultisigType,
@@ -1112,7 +1152,7 @@ impl MultiSigWalletDescriptionV0 {
             &configuration,
             script_type,
         )?;
-        let cosigner_problem = Self::validate_descriptors(
+        let problems = Self::validate_descriptors(
             &receiving_descriptor,
             &change_descriptor,
             &configuration,
@@ -1127,7 +1167,7 @@ impl MultiSigWalletDescriptionV0 {
             configuration,
             network,
             script_type,
-            cosigner_problem,
+            problems,
         })
     }
 
@@ -1147,11 +1187,11 @@ impl MultiSigWalletDescriptionV0 {
             network,
             script_type,
         )?
-        .refuse_cosigner_problem()
+        .refuse_problems()
     }
 
-    /// Like [`Self::generate_from_ddpks`], but for the descriptors of an encrypted file, which may
-    /// have a [`Self::cosigner_problem`].
+    /// Like [`Self::generate_from_ddpks`], but for the descriptors of an existing file, which may
+    /// have a [`Self::cosigner_problem`] or a [`Self::path_problem`].
     pub fn reopen_from_ddpks(
         signers: Vec<SingleSigWalletDescriptionV0>,
         receiving_descriptor: OutputDescriptor,
@@ -1163,7 +1203,7 @@ impl MultiSigWalletDescriptionV0 {
         let receiving_descriptors =
             ms_ddpk_to_dpks(&receiving_descriptor, &configuration, &script_type)?;
         let change_descriptors = ms_ddpk_to_dpks(&change_descriptor, &configuration, &script_type)?;
-        let cosigner_problem = Self::validate_descriptors(
+        let problems = Self::validate_descriptors(
             &receiving_descriptor,
             &change_descriptor,
             &configuration,
@@ -1182,20 +1222,33 @@ impl MultiSigWalletDescriptionV0 {
             configuration,
             network,
             script_type,
-            cosigner_problem,
+            problems,
         })
     }
 
     /// Why the change of this wallet may belong to someone else, if it may. Its outputs are then
-    /// never reported as change. Only a SegWit multisig from the encrypted file of an earlier
-    /// version can have this problem.
+    /// never reported as change. Only a SegWit multisig from the file of an earlier version can have
+    /// this problem.
     pub fn cosigner_problem(&self) -> Option<&str> {
-        self.cosigner_problem.as_deref()
+        self.problems.cosigners.as_deref()
     }
 
-    fn refuse_cosigner_problem(self) -> anyhow::Result<Self> {
-        match self.cosigner_problem {
-            Some(problem) => bail!(problem),
+    /// Whether the [`Self::cosigner_problem`] is that the change needs other signers. No version
+    /// created such a multisig from the keys of its signers.
+    pub fn has_different_signers(&self) -> bool {
+        self.problems.different_signers
+    }
+
+    /// Why the signers or other wallets may not find the coins of this wallet, if they may not. All
+    /// its keys still belong to the signers. Only the file of an earlier version, or one written by
+    /// something else, can have this problem.
+    pub fn path_problem(&self) -> Option<&str> {
+        self.problems.paths.as_deref()
+    }
+
+    fn refuse_problems(self) -> anyhow::Result<Self> {
+        match self.cosigner_problem().or(self.path_problem()) {
+            Some(problem) => bail!("{problem}"),
             None => Ok(self),
         }
     }
@@ -1320,7 +1373,6 @@ impl MultiSigWalletDescriptionV0 {
         !self.inputs.signers.is_empty()
     }
 
-    /// Returns the [`Self::cosigner_problem`]
     fn validate_descriptors(
         receiving: &OutputDescriptor,
         change: &OutputDescriptor,
@@ -1328,7 +1380,7 @@ impl MultiSigWalletDescriptionV0 {
         signers: &[SingleSigWalletDescriptionV0],
         network: Network,
         script_type: &ScriptType,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<KeyProblems> {
         anyhow::ensure!(
             signers.len() <= configuration.total.try_into()?,
             "Got {} signers but there are only {} signatures",
@@ -1347,21 +1399,25 @@ impl MultiSigWalletDescriptionV0 {
         }
         let receiving = ms_ddpk_to_dpks(receiving, configuration, script_type)?;
         let change = ms_ddpk_to_dpks(change, configuration, script_type)?;
-        let cosigners = ensure_same_cosigners(&receiving, &change);
+        let mut problems = KeyProblems::default();
         // SegWit files that break these rules can exist, and must still open
-        let cosigner_problem = if *script_type == ScriptType::SegwitNative {
-            cosigners.err().map(|e| e.to_string())
-        } else {
-            for key in receiving.iter().chain(&change) {
-                ensure!(
-                    key.xkey_network().is_none_or(|kind| kind == network.into()),
-                    "The key {key} isn't for the {network} network"
-                );
-                ensure_origin_matches(key, network.into())?;
+        for (key, branch) in (receiving.iter().map(|key| (key, 0)))
+            .chain(change.iter().map(|key| (key, 1)))
+            .sorted()
+        {
+            let found = match ensure_key_matches(key, network) {
+                Err(e) if *script_type != ScriptType::SegwitNative => return Err(e),
+                matches => matches.and_then(|()| ensure_ends_with(key, branch)),
+            };
+            if let Err(e) = found {
+                problems.paths.get_or_insert(e.to_string());
             }
-            cosigners?;
-            None
-        };
+        }
+        if let Err(e) = ensure_same_cosigners(&receiving, &change) {
+            ensure!(*script_type == ScriptType::SegwitNative, e);
+            problems.cosigners = Some(e.to_string());
+            problems.different_signers = have_different_signers(&receiving, &change);
+        }
         for signer in signers {
             signer.ensure_script_type(*script_type)?;
             for (branch, keys, key) in [
@@ -1387,7 +1443,7 @@ impl MultiSigWalletDescriptionV0 {
                 );
             }
         }
-        Ok(cosigner_problem)
+        Ok(problems)
     }
 }
 
@@ -1427,7 +1483,7 @@ impl PsbtWallet for MultiSigWalletDescriptionV0 {
     }
 
     fn knows_its_change(&self) -> bool {
-        self.cosigner_problem.is_none()
+        self.problems.cosigners.is_none()
     }
 
     fn derive_change_addresses(
