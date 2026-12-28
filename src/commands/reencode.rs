@@ -244,17 +244,20 @@ pub(crate) fn multisig_core_reencode(
     let header_nonce = get_random_nonce(&mut rng)?;
     let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
     let padder = get_padder(&mut rng, &args.padding_params)?;
-    let encrypted_wallet = frozenkrill_core::generate_encrypted_encoded_multisig_wallet(
-        wallet.configuration,
+    let copy = MultiSigWalletDescriptionV0::reopen_from_dpks(
         wallet.inputs.clone(),
+        wallet.configuration,
+        network,
+        wallet.script_type,
+    )?;
+    let encrypted_wallet = frozenkrill_core::encrypt_encode_multisig_wallet(
+        copy,
         &key,
         header_key,
         salt,
         nonce,
         header_nonce,
         padder,
-        wallet.script_type,
-        network,
         encrypted_wallet_version,
         secp,
     )?;
@@ -282,7 +285,7 @@ pub(crate) fn multisig_core_reencode(
     let read_json_wallet_description = read_encrypted_wallet
         .decrypt_multisig(&key, secp)
         .context(CONTEXT_CORRUPTION_WARNING)?;
-    let read_wallet_description = MultiSigWalletDescriptionV0::generate_from_ddpks(
+    let read_wallet_description = MultiSigWalletDescriptionV0::reopen_from_ddpks(
         vec![],
         read_json_wallet_description
             .expose_secret()

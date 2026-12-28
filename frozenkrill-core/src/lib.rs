@@ -326,7 +326,6 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     encrypted_wallet_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    encrypted_wallet_version.ensure_matches(network, script_type)?;
     // Compact files drop the signers and network, so check them for both formats
     let wallet_description = MultiSigWalletDescriptionV0::generate_from_dpks(
         inputs,
@@ -335,6 +334,35 @@ pub fn generate_encrypted_encoded_multisig_wallet(
         script_type,
     )
     .context("failure generating wallet")?;
+    encrypt_encode_multisig_wallet(
+        wallet_description,
+        key,
+        header_key,
+        salt,
+        nonce,
+        header_nonce,
+        padder,
+        encrypted_wallet_version,
+        secp,
+    )
+}
+
+/// Writes a wallet that is already open, even one with a
+/// [cosigner problem](MultiSigWalletDescriptionV0::cosigner_problem).
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_encode_multisig_wallet(
+    wallet_description: MultiSigWalletDescriptionV0,
+    key: &SecretBox<[u8; KEY_SIZE]>,
+    header_key: SecretBox<[u8; KEY_SIZE]>,
+    salt: [u8; SALT_SIZE],
+    nonce: [u8; NONCE_SIZE],
+    header_nonce: [u8; NONCE_SIZE],
+    padder: CiphertextPadder,
+    encrypted_wallet_version: EncryptedWalletVersion,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<Vec<u8>> {
+    encrypted_wallet_version
+        .ensure_matches(wallet_description.network, wallet_description.script_type)?;
     wallet_description.ensure_derivable(secp)?;
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {
@@ -353,7 +381,7 @@ pub fn generate_encrypted_encoded_multisig_wallet(
             debug!("Creating compact wallet");
             let inputs = wallet_description.inputs;
             let wallet = MultiSigCompactWalletDescriptionV0::new(
-                configuration,
+                wallet_description.configuration,
                 inputs.receiving_descriptors,
                 inputs.change_descriptors,
             )?;

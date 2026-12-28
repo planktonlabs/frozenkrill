@@ -2122,6 +2122,45 @@ fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Someone replaced the key of the third signer, but only for the change.
+#[test]
+fn change_of_other_signers_is_refused_or_never_shown() -> anyhow::Result<()> {
+    type Wallet = MultiSigWalletDescriptionV0;
+    let secp = get_secp(&mut rand::rng());
+    let loaded = wallet(SEEDS[0], &secp)?;
+    let real = multisig_of(ScriptType::SegwitNative, &[], &secp)?;
+    let [replaced, theirs] = [
+        SEEDS[2],
+        "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+    ]
+    .map(|seed| wallet(seed, &secp).map(|w| w.change_multisig_public_descriptor()));
+    let (replaced, theirs) = (replaced?.to_string(), theirs?.to_string());
+    let change = real
+        .change_descriptor
+        .to_string()
+        .replace(&replaced, &theirs);
+    let change = OutputDescriptor::from_str(change.split('#').next().unwrap())?;
+    let psbt = change_candidates(&change, &real.receiving_descriptor)?;
+    let open = |open: fn(_, _, _, _, _, _) -> anyhow::Result<Wallet>| {
+        open(
+            vec![loaded.clone()],
+            real.receiving_descriptor.clone(),
+            change.clone(),
+            real.configuration,
+            real.network,
+            real.script_type,
+        )
+    };
+    let says = "don't have the same signers";
+    let refused = open(Wallet::generate_from_ddpks).err().unwrap();
+    assert!(refused.to_string().contains(says));
+    // An encrypted file of an earlier version still opens
+    let reopened = open(Wallet::reopen_from_ddpks)?;
+    assert!(reopened.cosigner_problem().unwrap().contains(says));
+    assert_eq!(reopened.find_change_indexes(&psbt, &secp)?, [None; 6]);
+    Ok(())
+}
+
 #[test]
 fn bip370_vectors() -> anyhow::Result<()> {
     for line in include_str!("fixtures/bip370.tsv")

@@ -149,6 +149,15 @@ pub(crate) fn multisig_core_open(
                 script_type: json_wallet.expose_secret().script_type()?,
             };
             let wallet = ui_get_multisig_wallet_description(theme, term, params, secp)?;
+            if let Some(problem) = wallet.cosigner_problem() {
+                log::warn!("{problem}");
+                log::warn!(
+                    "So the change of this wallet may belong to someone else, and no output of a PSBT will be shown as Change"
+                );
+                log::warn!(
+                    "Compare its keys with those of each signer before using it, and consider moving the coins to a new wallet"
+                );
+            }
             Ok(wallet)
         }
         MultisigCoreOpenWalletParam::Json(json_wallet) => {
@@ -171,6 +180,11 @@ pub(crate) fn multisig_core_open(
                 )?,
             };
             let wallet = ui_get_multisig_wallet_description(theme, term, params, secp)?;
+            if let Some(problem) = wallet.cosigner_problem() {
+                bail!(
+                    "{problem}. This public file may have been tampered with, open the encrypted wallet instead"
+                );
+            }
             Ok(wallet)
         }
     }
@@ -426,7 +440,7 @@ fn ui_get_multisig_wallet_description(
     let signers = params.signers.map(Result::Ok).unwrap_or_else(|| {
         ask_open_signers(theme, term, &params.configuration, params.script_type, secp)
     })?;
-    let w = MultiSigWalletDescriptionV0::generate_from_ddpks(
+    let w = MultiSigWalletDescriptionV0::reopen_from_ddpks(
         signers,
         params.receiving_descriptor,
         params.change_descriptor,

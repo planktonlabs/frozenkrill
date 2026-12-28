@@ -1041,6 +1041,25 @@ fn cosigner_accounts(
     Ok(accounts)
 }
 
+/// Checks that the receiving and change addresses of a multisig belong to the same signers, each
+/// with a key of its own for either. Without all the signers loaded, nothing else tells whose keys
+/// the change goes to.
+fn ensure_same_cosigners(
+    receiving: &HashSet<DescriptorPublicKey>,
+    change: &HashSet<DescriptorPublicKey>,
+) -> anyhow::Result<()> {
+    if let Some(key) = receiving.intersection(change).next() {
+        bail!(
+            "The key {key} is the same for receiving and change addresses. It should end with /<0;1>/*"
+        );
+    }
+    ensure!(
+        cosigner_accounts(receiving)? == cosigner_accounts(change)?,
+        "The receiving and change descriptors don't have the same signers"
+    );
+    Ok(())
+}
+
 /// Whether a key of a MuSig2 descriptor is the one of a loaded signer. The descriptor may leave out
 /// the origin, which isn't needed to sign with MuSig2. If it has one, it must be the signer's.
 fn is_musig2_key_of(key: &DescriptorPublicKey, signer: &DescriptorPublicKey) -> bool {
@@ -1061,10 +1080,23 @@ pub struct MultiSigWalletDescriptionV0 {
     pub configuration: MultisigType,
     pub network: Network,
     pub script_type: ScriptType,
+    cosigner_problem: Option<String>,
 }
 
 impl MultiSigWalletDescriptionV0 {
     pub fn generate_from_dpks(
+        inputs: MultisigInputs,
+        configuration: MultisigType,
+        network: bitcoin::Network,
+        script_type: ScriptType,
+    ) -> anyhow::Result<Self> {
+        Self::reopen_from_dpks(inputs, configuration, network, script_type)?
+            .refuse_cosigner_problem()
+    }
+
+    /// Like [`Self::generate_from_dpks`], but for the keys of an encrypted file, which may have a
+    /// [`Self::cosigner_problem`].
+    pub fn reopen_from_dpks(
         inputs: MultisigInputs,
         configuration: MultisigType,
         network: bitcoin::Network,
@@ -1080,7 +1112,7 @@ impl MultiSigWalletDescriptionV0 {
             &configuration,
             script_type,
         )?;
-        Self::validate_descriptors(
+        let cosigner_problem = Self::validate_descriptors(
             &receiving_descriptor,
             &change_descriptor,
             &configuration,
@@ -1095,6 +1127,7 @@ impl MultiSigWalletDescriptionV0 {
             configuration,
             network,
             script_type,
+            cosigner_problem,
         })
     }
 
@@ -1106,10 +1139,31 @@ impl MultiSigWalletDescriptionV0 {
         network: bitcoin::Network,
         script_type: ScriptType,
     ) -> anyhow::Result<Self> {
+        Self::reopen_from_ddpks(
+            signers,
+            receiving_descriptor,
+            change_descriptor,
+            configuration,
+            network,
+            script_type,
+        )?
+        .refuse_cosigner_problem()
+    }
+
+    /// Like [`Self::generate_from_ddpks`], but for the descriptors of an encrypted file, which may
+    /// have a [`Self::cosigner_problem`].
+    pub fn reopen_from_ddpks(
+        signers: Vec<SingleSigWalletDescriptionV0>,
+        receiving_descriptor: OutputDescriptor,
+        change_descriptor: OutputDescriptor,
+        configuration: MultisigType,
+        network: bitcoin::Network,
+        script_type: ScriptType,
+    ) -> anyhow::Result<Self> {
         let receiving_descriptors =
             ms_ddpk_to_dpks(&receiving_descriptor, &configuration, &script_type)?;
         let change_descriptors = ms_ddpk_to_dpks(&change_descriptor, &configuration, &script_type)?;
-        Self::validate_descriptors(
+        let cosigner_problem = Self::validate_descriptors(
             &receiving_descriptor,
             &change_descriptor,
             &configuration,
@@ -1128,7 +1182,22 @@ impl MultiSigWalletDescriptionV0 {
             configuration,
             network,
             script_type,
+            cosigner_problem,
         })
+    }
+
+    /// Why the change of this wallet may belong to someone else, if it may. Its outputs are then
+    /// never reported as change. Only a SegWit multisig from the encrypted file of an earlier
+    /// version can have this problem.
+    pub fn cosigner_problem(&self) -> Option<&str> {
+        self.cosigner_problem.as_deref()
+    }
+
+    fn refuse_cosigner_problem(self) -> anyhow::Result<Self> {
+        match self.cosigner_problem {
+            Some(problem) => bail!(problem),
+            None => Ok(self),
+        }
     }
 
     fn derive_addresses(
@@ -1251,6 +1320,7 @@ impl MultiSigWalletDescriptionV0 {
         !self.inputs.signers.is_empty()
     }
 
+    /// Returns the [`Self::cosigner_problem`]
     fn validate_descriptors(
         receiving: &OutputDescriptor,
         change: &OutputDescriptor,
@@ -1258,7 +1328,7 @@ impl MultiSigWalletDescriptionV0 {
         signers: &[SingleSigWalletDescriptionV0],
         network: Network,
         script_type: &ScriptType,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         anyhow::ensure!(
             signers.len() <= configuration.total.try_into()?,
             "Got {} signers but there are only {} signatures",
@@ -1277,8 +1347,11 @@ impl MultiSigWalletDescriptionV0 {
         }
         let receiving = ms_ddpk_to_dpks(receiving, configuration, script_type)?;
         let change = ms_ddpk_to_dpks(change, configuration, script_type)?;
-        // SegWit files that break the rules of this block can exist, and must still open
-        if *script_type != ScriptType::SegwitNative {
+        let cosigners = ensure_same_cosigners(&receiving, &change);
+        // SegWit files that break these rules can exist, and must still open
+        let cosigner_problem = if *script_type == ScriptType::SegwitNative {
+            cosigners.err().map(|e| e.to_string())
+        } else {
             for key in receiving.iter().chain(&change) {
                 ensure!(
                     key.xkey_network().is_none_or(|kind| kind == network.into()),
@@ -1286,17 +1359,9 @@ impl MultiSigWalletDescriptionV0 {
                 );
                 ensure_origin_matches(key, network.into())?;
             }
-            if let Some(key) = receiving.intersection(&change).next() {
-                bail!(
-                    "The key {key} is the same for receiving and change addresses. It should end with /<0;1>/*"
-                );
-            }
-            // Without all the signers loaded, nothing else tells whose keys the change goes to
-            ensure!(
-                cosigner_accounts(&receiving)? == cosigner_accounts(&change)?,
-                "The receiving and change descriptors don't have the same signers"
-            );
-        }
+            cosigners?;
+            None
+        };
         for signer in signers {
             signer.ensure_script_type(*script_type)?;
             for (branch, keys, key) in [
@@ -1322,7 +1387,7 @@ impl MultiSigWalletDescriptionV0 {
                 );
             }
         }
-        Ok(())
+        Ok(cosigner_problem)
     }
 }
 
@@ -1359,6 +1424,10 @@ impl PsbtWallet for MultiSigWalletDescriptionV0 {
             .iter()
             .map(|s| s.get_multisig_pub_fingerprint())
             .collect()
+    }
+
+    fn knows_its_change(&self) -> bool {
+        self.cosigner_problem.is_none()
     }
 
     fn derive_change_addresses(
@@ -1452,7 +1521,7 @@ impl MultiSigCompactWalletDescriptionV0 {
         network: bitcoin::Network,
         script_type: ScriptType,
     ) -> anyhow::Result<MultiSigWalletDescriptionV0> {
-        MultiSigWalletDescriptionV0::generate_from_dpks(
+        MultiSigWalletDescriptionV0::reopen_from_dpks(
             MultisigInputs {
                 receiving_descriptors: self.receiving_descriptors,
                 change_descriptors: self.change_descriptors,
@@ -1617,6 +1686,11 @@ pub trait PsbtWallet {
 
     fn get_pub_fingerprints(&self) -> Vec<Fingerprint>;
 
+    /// Whether the addresses on the wallet's change branch are surely its own
+    fn knows_its_change(&self) -> bool {
+        true
+    }
+
     fn derive_change_addresses(
         &self,
         start: u32,
@@ -1630,12 +1704,16 @@ pub trait PsbtWallet {
     /// If the first [`CHANGE_SCAN_QUANTITY`] indexes yield no match, up to
     /// [`MAX_TOTAL_SIGS_MULTISIG`] distinct non-hardened indexes from the output's BIP32 and
     /// Taproot key origins are tried, lowest first. Anyone can write a key origin, so it is never
-    /// proof by itself. Without a script match the output is `None`, even if it is real change.
+    /// proof by itself. Without a script match the output is `None`, even if it is real change. So
+    /// are all of them if the wallet doesn't [know its change](Self::knows_its_change).
     fn find_change_indexes(
         &self,
         psbt: &Psbt,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<Vec<Option<u32>>> {
+        if !self.knows_its_change() {
+            return Ok(vec![None; psbt.unsigned_tx.output.len()]);
+        }
         let scanned = self.derive_change_addresses(0, CHANGE_SCAN_QUANTITY, secp)?;
         let mut indexes = Vec::with_capacity(psbt.unsigned_tx.output.len());
         for (position, output) in psbt.unsigned_tx.output.iter().enumerate() {
@@ -2613,7 +2691,7 @@ mod tests {
                 network,
                 &script_type,
             )
-            .map_or_else(|e| e.to_string(), |()| "accepted".into())
+            .map_or_else(|e| e.to_string(), |_| "accepted".into())
         };
         let ours = [receiving, change];
         // The same keys with one origin changed
@@ -2883,7 +2961,6 @@ mod tests {
                 "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
             ];
             let parity = |key: &str| [format!("02{key}"), format!("03{key}")];
-            let taproot = script_type == ScriptType::Taproot;
             let musig = script_type == ScriptType::TaprootMusig2;
             // A MuSig2 descriptor can't even be made with these keys
             let refused = |by_musig| {
@@ -2894,7 +2971,6 @@ mod tests {
                 })
             };
             let underivable = refused("The same public key appears twice");
-            let for_taproot = |says| if taproot { Some(says) } else { underivable };
             let no_branch = "Expected an extended key that ends with";
             for (name, receiving, change, says) in [
                 (
@@ -2919,7 +2995,11 @@ mod tests {
                     "only the change",
                     [a.clone(), b.clone()],
                     [a_change.clone(), bare(&a_change)],
-                    for_taproot("don't have the same signers"),
+                    if musig {
+                        underivable
+                    } else {
+                        Some("don't have the same signers")
+                    },
                 ),
                 (
                     "hardened children",
@@ -2927,15 +3007,13 @@ mod tests {
                     [a_change.clone(), hardened(&b_change)],
                     refused(no_branch),
                 ),
-                // SegWit scripts have the parity, so they are different keys there
                 (
                     "both parities",
                     parity(g),
                     parity(g2),
                     match script_type {
-                        ScriptType::SegwitNative => None,
-                        ScriptType::Taproot => Some("isn't an extended public key"),
                         ScriptType::TaprootMusig2 => Some(no_branch),
+                        _ => Some("isn't an extended public key"),
                     },
                 ),
             ] {

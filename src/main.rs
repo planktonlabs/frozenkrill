@@ -1218,6 +1218,8 @@ fn ui_get_singlesig_wallet_description(
 mod tests {
     use std::fs::File;
 
+    use frozenkrill_core::serde_json;
+
     use super::*;
 
     #[test]
@@ -1290,6 +1292,15 @@ mod tests {
 
     fn error_of(args: &[&str]) -> String {
         run(false, args).map_or_else(|e| format!("{e:#}"), |()| "accepted".into())
+    }
+
+    fn addresses(public_info: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
+        let info: serde_json::Value = serde_json::from_slice(&std::fs::read(public_info)?)?;
+        let branches = ["receiving_addresses", "change_addresses"].map(|i| info[i].as_array());
+        Ok(branches
+            .into_iter()
+            .flat_map(|b| b.expect("addresses").iter().map(|i| i["address"].clone()))
+            .collect())
     }
 
     #[test]
@@ -1372,6 +1383,36 @@ mod tests {
         )?;
         // The wallet and its public info
         assert_eq!(std::fs::read_dir(path)?.count(), 2);
+        Ok(())
+    }
+
+    /// Earlier versions accepted keys without /<0;1>/*, whose change goes to the receiving address.
+    #[test]
+    fn a_multisig_that_cant_be_created_anymore_still_opens() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let name = format!("{WALLETS}/v0.2.0-rc9-one-address-multisig");
+        let output = |name| dir.path().join(name).display().to_string();
+        let [new, public_info] = ["new", "public.json"].map(output);
+        let open = |wallet: &str, args: &[&str]| {
+            let open = [&["multisig-open", &keyfile], &OPTIONS[..], &[wallet]].concat();
+            run(false, &[&open, args].concat())
+        };
+        let compact = format!("{WALLETS}/v0.2.0-rc9-one-address-compact-multisig");
+        let reencode = [&["reencode", &keyfile], &OPTIONS[..], &[&new]].concat();
+        open(&compact, &reencode)?;
+        for wallet in [&name, &new] {
+            open(
+                wallet,
+                &["export-public-info", "--quantity=3", &public_info],
+            )?;
+            let expected = addresses(Path::new(&format!("{name}.json")))?;
+            assert_eq!(addresses(Path::new(&public_info))?, expected);
+            std::fs::remove_file(&public_info)?;
+        }
+        // The public info isn't authenticated, so someone may have changed the keys
+        let error = open(&format!("{name}.json"), &["show-secrets"]).unwrap_err();
+        assert!(error.to_string().contains("may have been tampered with"));
         Ok(())
     }
 }
