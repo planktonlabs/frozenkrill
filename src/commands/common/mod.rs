@@ -22,6 +22,7 @@ use frozenkrill_core::{
 
 use frozenkrill_core::secrecy::{ExposeSecret, SecretString};
 use frozenkrill_core::wallet_description::SingleSigWalletDescriptionV0;
+use frozenkrill_core::zeroize::Zeroizing;
 
 use crate::{ask_password, handle_output_path, ui_derive_key};
 
@@ -193,8 +194,9 @@ pub(crate) fn double_check_non_duress_password(
         let again = dialoguer::Password::with_theme(theme)
             .with_prompt("Enter the non duress seed password again")
             .interact_on(term)
+            .map(Zeroizing::new)
             .context("failure reading password")?;
-        if non_duress_password.expose_secret() == again {
+        if non_duress_password.expose_secret() == again.as_str() {
             return Ok(());
         } else {
             log::error!("Passwords don't match. Type the same password as used before")
