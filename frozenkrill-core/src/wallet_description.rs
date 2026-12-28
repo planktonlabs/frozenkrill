@@ -2259,8 +2259,8 @@ impl DecodedHeaderV0 {
     }
 
     pub(crate) fn serialize(&self) -> anyhow::Result<Secret<Vec<u8>>> {
-        // Write straight into the secret: the capacity is exact, so the vector never
-        // reallocates and no unwiped copy of the key is left behind
+        // Write straight into the secret: everything fits in its capacity, so the vector never
+        // reallocates and leaves no unwiped copy of the key on the heap
         let mut secret = Secret::from(Box::new(Vec::with_capacity(HEADER_LENGTH)));
         let writer = secret.expose_secret_mut();
         writer.write_all(self.key.expose_secret())?;
