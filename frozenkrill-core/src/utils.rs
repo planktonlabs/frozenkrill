@@ -5,6 +5,8 @@ use std::{
 };
 
 use anyhow::{self, Context};
+use serde::de::DeserializeOwned;
+use serde_json::error::Category;
 
 /// Creates a file and only returns once it's on the disk, name included.
 pub fn create_file<'a>(data: &[u8], output_file_path: &'a Path) -> anyhow::Result<&'a Path> {
@@ -81,6 +83,20 @@ pub fn open_file(path: &Path) -> anyhow::Result<File> {
 
 pub fn buf_open_file(path: &Path) -> anyhow::Result<BufReader<File>> {
     Ok(BufReader::new(open_file(path)?))
+}
+
+/// Parses JSON. The errors of `serde_json` can quote the text, like a seed phrase that is a JSON
+/// string, so only its position and the name of a missing field are told.
+pub fn parse_json<T: DeserializeOwned>(data: impl Read) -> anyhow::Result<T> {
+    serde_json::from_reader(data).map_err(|e| {
+        let text = e.to_string();
+        match e.classify() {
+            Category::Io => e.into(),
+            Category::Data if text.starts_with("missing field") => anyhow::anyhow!(text),
+            Category::Data => anyhow::anyhow!("unexpected JSON value at line {}", e.line()),
+            Category::Syntax | Category::Eof => anyhow::anyhow!("invalid JSON"),
+        }
+    })
 }
 
 /// How much of a file is read to find a wallet or its public info. Whatever follows a wallet is

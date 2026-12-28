@@ -21,7 +21,7 @@ use frozenkrill_core::{
     output_descriptor::OutputDescriptor,
     parse_keyfiles_paths,
     secrecy::{ExposeSecret, SecretBox, SecretString},
-    serde_json, utils,
+    utils,
     wallet_description::{
         self, EncryptedWalletDescription, MultiSigWalletDescriptionV0,
         MultisigJsonWalletDescriptionV0, MultisigType, ScriptType, SigType,
@@ -342,7 +342,8 @@ const MAX_SIMPLE_DESCRIPTOR_BYTES: usize = 4096;
 /// Reads a key like `[origin]xpub/<0;1>/*`, or with `/0/*`, whose change path is then `/1/*`.
 ///
 /// Any other ending is refused, because receiving and change would share the same addresses.
-/// The error is an [`Utf8Error`] if the file isn't text.
+/// The error is an [`Utf8Error`] if the file isn't text. It never quotes the file, which can be a
+/// seed phrase that was picked by mistake.
 fn try_parse_input_as_simple_descriptor(
     input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
@@ -355,10 +356,18 @@ fn try_parse_input_as_simple_descriptor(
         .strip_suffix("/<0;1>/*")
         .or_else(|| s.strip_suffix("/0/*"))
         .context("it must end with /<0;1>/* or /0/*")?;
-    let receiving = DescriptorPublicKey::from_str(&format!("{base}/0/*"))?;
-    let change = DescriptorPublicKey::from_str(&format!("{base}/1/*"))?;
+    let [receiving, change] = parse_branches(base)?;
 
     Ok((HashSet::from([receiving]), HashSet::from([change])))
+}
+
+/// The keys of the receiving and change branches, with an error that doesn't quote them
+fn parse_branches(base: &str) -> anyhow::Result<[DescriptorPublicKey; 2]> {
+    let parse = |branch| DescriptorPublicKey::from_str(&format!("{base}/{branch}/*"));
+    match (parse(0), parse(1)) {
+        (Ok(receiving), Ok(change)) => Ok([receiving, change]),
+        _ => bail!("its extended public key or the origin before it is invalid"),
+    }
 }
 
 // Coldcard generic/sparrow json export, only the relevant parts
@@ -378,21 +387,15 @@ struct ColdcardBipDetails {
 fn try_parse_input_as_coldcard_json(
     input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let json: ColdcardJsonExport = serde_json::from_slice(input)?;
+    let json: ColdcardJsonExport = utils::parse_json(input)?;
 
     ensure!(
         json.bip48_2.name == "p2wsh",
-        format!(
-            "expected bip48_2 to contain a p2wsh, but found: {}",
-            json.bip48_2.name
-        )
+        "expected bip48_2 to contain a p2wsh"
     );
     let derivation_path = json.bip48_2.deriv.replace("m/", &format!("{}/", json.xfp));
     let base_descriptor = format!("[{derivation_path}]{}", json.bip48_2.xpub);
-    let receiving = DescriptorPublicKey::from_str(&format!("{base_descriptor}/0/*"))
-        .with_context(|| format!("while building receiving from {base_descriptor}"))?;
-    let change = DescriptorPublicKey::from_str(&format!("{base_descriptor}/1/*"))
-        .with_context(|| format!("while building change from {base_descriptor}"))?;
+    let [receiving, change] = parse_branches(&base_descriptor)?;
 
     Ok((HashSet::from([receiving]), HashSet::from([change])))
 }
@@ -742,6 +745,40 @@ mod tests {
             )?])
         );
         assert!(input.signers.is_empty());
+
+        // Something else that was picked by mistake may be secret
+        let secret = "zoo wrong";
+        let export = r#"{"wallet": "frozenkrill", "version": "zoo wrong"}"#;
+        let coldcard = |name, deriv| {
+            format!(
+                r#"{{"xfp": "", "bip48_2": {{"name": "{name}", "deriv": "{deriv}", "xpub": ""}}}}"#
+            )
+        };
+        for text in [
+            secret.to_owned(),
+            format!("\"{secret}\""),
+            format!("[\"{secret}\"]"),
+            format!("{secret}/<0;1>/*"),
+            format!("[73c5da0a/{secret}]tpub/0/*"),
+            export.into(),
+            export.replace("frozenkrill", secret),
+            coldcard(secret, ""),
+            coldcard("p2wsh", secret),
+        ] {
+            let file = tempdir.path().join("secret");
+            std::fs::write(&file, &text)?;
+            let parsed = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &file);
+            for error in [
+                parsed.err().unwrap(),
+                read_wallet_input(&file).err().unwrap(),
+            ] {
+                let error = format!("{error:?}");
+                assert!(
+                    !error.contains("zoo") && !error.contains("wrong"),
+                    "{error}"
+                );
+            }
+        }
         Ok(())
     }
 }

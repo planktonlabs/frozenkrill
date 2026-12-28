@@ -932,7 +932,7 @@ impl SinglesigJsonWalletDescriptionV0 {
     }
 
     pub fn deserialize(data: BufReader<impl Read>) -> anyhow::Result<Secret<Self>> {
-        let w = serde_json::from_reader::<_, Self>(data).context("failure parsing wallet json")?;
+        let w: Self = utils::parse_json(data).context("failure parsing wallet json")?;
         anyhow::ensure!(
             w.version == ZERO_SINGLESIG_WALLET_VERSION,
             "Version {} isn't {ZERO_SINGLESIG_WALLET_VERSION}",
@@ -1725,7 +1725,7 @@ impl MultisigJsonWalletDescriptionV0 {
     }
 
     pub fn deserialize<R: Read>(data: R) -> anyhow::Result<Secret<Self>> {
-        let w = serde_json::from_reader::<_, Self>(data).context("failure parsing wallet json")?;
+        let w: Self = utils::parse_json(data).context("failure parsing wallet json")?;
         anyhow::ensure!(
             w.version == ZERO_MULTISIG_WALLET_VERSION,
             "Version {} isn't {ZERO_MULTISIG_WALLET_VERSION}",
