@@ -1401,8 +1401,9 @@ mod tests {
         ] {
             assert!(error.contains("is inside the keyfile directory"), "{error}");
         }
-        // Picked at a prompt, after or before the output
-        commands::common::remember_picked_keyfiles(std::slice::from_ref(&keys));
+        // Picked at a prompt, after or before the output. The drive of the first ones was taken out
+        let removed = dir.path().join("removed").display().to_string();
+        commands::common::remember_picked_keyfiles(&[removed, keys.clone()]);
         let multisig = format!("{WALLETS}/v0.1.0-multisig.json");
         for error in [
             format!("{:#}", handle_output_path(&new).unwrap_err()),
@@ -1411,6 +1412,12 @@ mod tests {
             assert!(error.contains("is inside the keyfile directory"), "{error}");
         }
         assert_eq!(std::fs::read_dir(&keys)?.count(), 2);
+        let outside = dir.path().join("public.json").display().to_string();
+        run(
+            false,
+            &["multisig-open", &multisig, "export-public-info", &outside],
+        )?;
+        assert!(Path::new(&outside).exists());
         // Next to a keyfile that is given by its name, a wallet is safe
         ensure_outside_keyfiles(&[format!("{keys}/a")], Path::new(&new))
     }

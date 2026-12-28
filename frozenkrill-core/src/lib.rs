@@ -463,9 +463,11 @@ pub fn ensure_outside_keyfiles(keyfiles: &[String], output: &Path) -> anyhow::Re
     };
     for keyfile in keyfiles {
         for entry in walkdir::WalkDir::new(keyfile).follow_links(true) {
-            let entry = entry.context("failure checking keyfiles paths")?;
+            // A drive with keyfiles may be gone since the wallet was opened. That can't stop a save
+            let Ok(entry) = entry else { continue };
             ensure!(
-                !entry.file_type().is_dir() || entry.path().canonicalize()? != parent,
+                !entry.file_type().is_dir()
+                    || entry.path().canonicalize().ok().as_ref() != Some(&parent),
                 "{output:?} is inside the keyfile directory {keyfile:?}, so it would become a keyfile and the wallet wouldn't open anymore. Save it to another directory"
             );
         }

@@ -1348,8 +1348,19 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     answer(&mut a, &[(NONCES, "d1.psbt\n")])?;
     answer(&mut a, &[("Another place to save", "keys/c3.psbt\n")])?;
     a.expect("is inside the keyfile directory")?;
+    // Like a drive with the keyfiles that was taken out
+    fs::remove_dir_all(dir.join("keys"))?;
     answer(&mut a, &[("Another place to save", "c3.psbt\n")])?;
     a.expect(Eof)?;
+    let signer = fs::read_to_string(dir.join("a.json"))?;
+    let signer: serde_json::Value = serde_json::from_str(&signer)?;
+    let signer = Xpub::from_str(signer["multisig_xpub"].as_str().unwrap())?.public_key;
+    let saved = SigningPsbt::open(&dir.join("c3.psbt"))?;
+    let fields = saved.as_psbt().inputs[0].unknown.keys();
+    // Of type PSBT_IN_MUSIG2_PARTIAL_SIG
+    let mut signatures = fields.filter(|field| field.type_value == 0x1c);
+    let signature = signatures.next().context("no partial signature")?;
+    assert!(signature.key.starts_with(&signer.serialize()) && signatures.next().is_none());
     let mut changed = SigningPsbt::open(&dir.join("d1.psbt"))?.as_psbt().clone();
     changed.unsigned_tx.output[0].value -= Amount::ONE_SAT;
     save_psbt_file(&changed, &dir.join("changed.psbt"))?;
@@ -1359,7 +1370,6 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     answer(&mut cancelled, &[(NONCES, "\n")])?;
     cancelled.expect("The secret nonces were erased")?;
     cancelled.expect(Eof)?;
-    assert!(dir.join("c3.psbt").exists());
     assert!(!dir.join("d2.psbt").exists() && !dir.join("e2.psbt").exists());
 
     // Both signers in the same session need a single round
