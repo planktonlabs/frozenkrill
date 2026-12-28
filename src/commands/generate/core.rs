@@ -313,10 +313,14 @@ fn ask_non_duress_params(
         &args.non_duress_output_file_json,
         &args.public_json_file_path,
     )? {
-        Some(non_duress_public_info_json_output) => Some(DuressPublicInfoParams {
-            non_duress_password: ask_non_duress_password(theme, term)?,
-            non_duress_public_info_json_output,
-        }),
+        Some(non_duress_public_info_json_output) => {
+            let non_duress_password = ask_non_duress_password(theme, term)?;
+            warn_outside_ascii(&non_duress_password);
+            Some(DuressPublicInfoParams {
+                non_duress_password,
+                non_duress_public_info_json_output,
+            })
+        }
         None => None,
     };
     Ok(duress_params)
@@ -332,7 +336,9 @@ pub(crate) fn new_wallet_password(
     given: Option<Arc<SecretString>>,
 ) -> anyhow::Result<Arc<SecretString>> {
     let Some(password) = given else {
-        return generate_ask_password(theme, term, ic);
+        let password = generate_ask_password(theme, term, ic)?;
+        warn_outside_ascii(&password);
+        return Ok(password);
     };
     let exposed = password.expose_secret();
     ensure!(
@@ -348,7 +354,18 @@ pub(crate) fn new_wallet_password(
     if score < zxcvbn::Score::Three {
         log::warn!("This password is very weak (score of {score}, from 0 to 4)");
     }
+    warn_outside_ascii(&password);
     Ok(password)
+}
+
+/// The key comes from the bytes of the password, and the same text can have different ones on
+/// another system. Changing that now would lock out those who already have such a password.
+pub(crate) fn warn_outside_ascii(new_password: &SecretString) {
+    if !new_password.expose_secret().is_ascii() {
+        log::warn!(
+            "This password has characters outside ASCII, like accented letters. Another keyboard or system may type them differently, and then the password won't work"
+        );
+    }
 }
 
 fn generate_ask_password(

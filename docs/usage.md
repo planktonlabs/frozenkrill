@@ -75,6 +75,11 @@ Frozenkrill reads PSBT versions 0 and 2 in binary or base64 and saves a binary f
 
 To try signing with a public example wallet, see [the example files](./examples/README.md).
 
+## Passwords
+Frozenkrill asks for the password, unless it's in `--password` or the `PASSWORD` environment variable. Prefer the prompt: other programs of the same user can read the variable while frozenkrill runs, and every user can read `--password` in the list of processes. `PASSWORD` may also have been set for another program, so a warning appears when it encrypts a new wallet.
+
+Use only ASCII characters: letters without accents, digits and common symbols. The key comes from the exact bytes of the password, and another keyboard or system may type the same accented letter with different bytes. Then the right password doesn't open the wallet, and typing it on a system like the one where it was created does. Frozenkrill warns about such a new password. This matters even more for the non duress password, because a different one doesn't fail but opens another, empty wallet.
+
 ## Changing the password, keyfiles or difficulty
 ```shell
 $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg reencode --keyfile anotherimage.jpg mywallet2

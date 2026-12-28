@@ -29,7 +29,8 @@ use frozenkrill_core::{
 use path_absolutize::Absolutize;
 
 use crate::commands::{
-    common::singlesig::generate_singlesig_public_info, generate::core::new_wallet_password,
+    common::singlesig::generate_singlesig_public_info,
+    generate::core::{new_wallet_password, warn_outside_ascii},
 };
 use frozenkrill_core::wallet_description::{
     SinglesigJsonWalletDescriptionV0, WordCount, read_decode_wallet,
@@ -142,7 +143,9 @@ pub(super) fn core_batch_generate_export(
     let password = new_wallet_password(theme, term, Some(ic), args.password.clone())?;
 
     let non_duress_password = if args.enable_duress_wallet {
-        Some(ask_non_duress_password(theme, term)?)
+        let password = ask_non_duress_password(theme, term)?;
+        warn_outside_ascii(&password);
+        Some(password)
     } else {
         None
     };
