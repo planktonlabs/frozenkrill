@@ -153,7 +153,8 @@ impl FromStr for SigType {
         match s.to_lowercase().as_str() {
             "singlesig" => Ok(Self::Singlesig),
             multi if multi.contains("of") => Ok(Self::Multisig(MultisigType::from_str(multi)?)),
-            _ => bail!("Invalid sigtype: {s}"),
+            // Never quoted, because it can be from a file that was picked by mistake
+            _ => bail!("Invalid sigtype"),
         }
     }
 }
@@ -195,8 +196,9 @@ impl FromStr for ScriptType {
             "segwit-native" => Ok(Self::SegwitNative),
             "taproot" => Ok(Self::Taproot),
             "taproot-musig2" => Ok(Self::TaprootMusig2),
+            // Not quoted either. For an option, clap names it with its value
             _ => bail!(
-                "Got unknown script type: {s}, expected 'segwit-native', 'taproot' or 'taproot-musig2'"
+                "Got unknown script type, expected 'segwit-native', 'taproot' or 'taproot-musig2'"
             ),
         }
     }
@@ -843,7 +845,7 @@ impl SinglesigJsonWalletDescriptionV0 {
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<SingleSigWalletDescriptionV0> {
         let mnemonic = Secret::from(Box::new(bip39::Mnemonic::from_str(&self.seed_phrase)?));
-        let network = Network::from_str(&self.network)?;
+        let network = MultisigJsonWalletDescriptionV0::network_from_str(&self.network)?;
         let script_type = ScriptType::from_str(&self.script_type)?;
         SingleSigWalletDescriptionV0::generate(
             Arc::new(mnemonic),
@@ -1678,7 +1680,8 @@ impl MultisigJsonWalletDescriptionV0 {
     }
 
     pub fn network_from_str(s: &str) -> anyhow::Result<Network> {
-        Ok(Network::from_str(s)?)
+        // The error of the library quotes it
+        Network::from_str(s).ok().context("Got unknown network")
     }
 
     pub fn network(&self) -> anyhow::Result<Network> {
@@ -1706,7 +1709,8 @@ impl MultisigJsonWalletDescriptionV0 {
     }
 
     pub fn configuration_from_str(s: &str) -> anyhow::Result<MultisigType> {
-        MultisigType::from_str(s)
+        // The error of an option quotes it
+        MultisigType::from_str(s).ok().context("Invalid sigtype")
     }
 
     pub fn configuration(&self) -> anyhow::Result<MultisigType> {
