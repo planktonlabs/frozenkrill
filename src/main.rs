@@ -666,10 +666,23 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn process(cli: Cli, theme: Box<dyn Theme>, term: &Term) -> Result<(), anyhow::Error> {
+    let ic = InternetCheckerImpl::new(cli.disable_internet_check);
+    process_command(cli.command, theme, term, ic)
+}
+
+fn process_command(
+    command: Commands,
+    theme: Box<dyn Theme>,
+    term: &Term,
+    mut ic: impl InternetChecker,
+) -> anyhow::Result<()> {
     let mut rng = rand::rng();
     let mut secp = get_secp(&mut rng);
-    let ic = InternetCheckerImpl::new(cli.disable_internet_check);
-    match cli.command {
+    // Before anything secret is typed, read or made
+    if !matches!(command, Commands::Benchmark(_) | Commands::Version(_)) {
+        ic.check()?;
+    }
+    match command {
         Commands::SinglesigGenerate(args) => {
             commands::generate::singlesig_generate(
                 theme.as_ref(),
@@ -967,9 +980,36 @@ impl InternetCheckerImpl {
     }
 }
 
+/// The network interfaces with a link, other than the loopback. Linux lists them in this directory,
+/// and nothing is found on other systems.
+fn linked_network_interfaces(sys_class_net: &Path) -> Vec<String> {
+    let Ok(interfaces) = std::fs::read_dir(sys_class_net) else {
+        return Vec::new();
+    };
+    let mut linked: Vec<_> = interfaces
+        .flatten()
+        .filter(|i| {
+            // It can't be read while the interface is disabled
+            std::fs::read_to_string(i.path().join("carrier")).is_ok_and(|c| c.trim() == "1")
+        })
+        .map(|i| i.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "lo")
+        .collect();
+    linked.sort();
+    linked
+}
+
 impl InternetChecker for InternetCheckerImpl {
     fn check(&mut self) -> anyhow::Result<()> {
         if let Some(h) = self.h.lock().expect("to lock").take() {
+            // The check below only finds a connection that can resolve names
+            let interfaces = linked_network_interfaces(Path::new("/sys/class/net"));
+            if !interfaces.is_empty() {
+                log::warn!(
+                    "This computer has a network connection: {}. Disconnect it before going on, even if internet seems unreachable",
+                    interfaces.join(", ")
+                );
+            }
             if !h.is_finished() {
                 log::info!("Making sure internet is disconnected...")
             }
@@ -1210,5 +1250,51 @@ mod tests {
             checked + cmd.get_subcommands().map(check).sum::<usize>()
         }
         assert!(check(&cli_command()) > 0);
+    }
+
+    /// Runs a command line in this process.
+    fn run(connected: bool, args: &[&str]) -> anyhow::Result<()> {
+        let args = ["frozenkrill"].iter().chain(args);
+        let cli = Cli::from_arg_matches(&cli_command().try_get_matches_from(args)?)?;
+        fn checker(connected: bool) -> MockInternetChecker {
+            let mut ic = MockInternetChecker::new();
+            ic.expect_check().returning(move || {
+                anyhow::ensure!(!connected, "Internet is reachable");
+                Ok(())
+            });
+            ic.expect_clone().returning(move || checker(connected));
+            ic
+        }
+        let (term, theme) = get_term_theme(true);
+        process_command(cli.command, theme, &term, checker(connected))
+    }
+
+    #[test]
+    fn no_command_starts_while_internet_is_reachable() {
+        for args in [
+            "interactive",
+            "singlesig-generate new",
+            "singlesig-batch-generate-export new",
+            "multisig-generate 2-of-2 a b",
+            "singlesig-open wallet show-secrets",
+            "singlesig-open wallet sign-psbt a.psbt",
+            "multisig-open wallet show-secrets",
+            "multisig-open wallet export-public-info",
+        ] {
+            let error = run(true, &args.split(' ').collect::<Vec<_>>()).unwrap_err();
+            assert_eq!(error.to_string(), "Internet is reachable", "{args}");
+        }
+    }
+
+    #[test]
+    fn network_connections_are_found_without_internet() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (name, carrier) in [("lo", "1\n"), ("eth0", "0\n"), ("wlan0", "1\n")] {
+            std::fs::create_dir(dir.path().join(name))?;
+            std::fs::write(dir.path().join(name).join("carrier"), carrier)?;
+        }
+        std::fs::create_dir(dir.path().join("disabled"))?;
+        assert_eq!(linked_network_interfaces(dir.path()), ["wlan0"]);
+        Ok(())
     }
 }

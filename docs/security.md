@@ -12,6 +12,7 @@ It requires that:
    - In particular it's imperative that _swap memory_ is disabled and hibernation is off so the operating system doesn't write RAM contents to disk through swapping or hibernation (core dumps and VM snapshots can still persist memory; when signing with MuSig2 inside a virtual machine, never snapshot, clone, or restore the VM between rounds — reusing a secret nonce reveals the private key)
    - And, of course, that `frozenkrill` is the official version and no tampering has happened
 3) the system will never get connected to internet during key generation and it will be reset before connecting again
+   - `frozenkrill` looks up `github.com` before it does anything else and stops if that works. It also warns about network interfaces with a link, but only on Linux. A computer can be connected without either of them noticing, so unplug the cable and turn off the radios yourself
 4) the password is reasonably strong and has not been reused (and will not be reused) outside of `frozenkrill`
 5) no one is watching you
 
