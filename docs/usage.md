@@ -58,12 +58,14 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
-Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. A label like **Change (index 150, beyond the first 100)** deserves a second look, because other wallets may not look for coins that far. Any output without a matching script on the wallet's change branch appears as **Output**, including unrecognised change.
+Before you confirm, frozenkrill shows the coin of every input and whether you sign for it, every output, the fee, and how much you sign for in total. In a transaction that several people pay together, check that total and the inputs: the outputs and the fee don't tell whose coins are spent. An input that you don't sign can still be a coin of your multisig, if another signer has already signed for it.
+
+Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. A label like **Change (index 150, beyond the first 100)** deserves a second look, because other wallets may not look for coins that far. Any output without a matching script on the wallet's change branch appears as **Output**, including unrecognised change.
 
 There are more lines only if something is unusual:
 - a fee of 10% or more of the amount sent, or of 1000 sats/vB or more;
 - a lock time that the network will enforce. Many wallets set the current block height, which doesn't delay anything;
-- each input whose coin has to wait before it can be spent. These lines and the next ones come before the outputs;
+- each input whose coin has to wait before it can be spent. These lines and the next ones come before the coins and the outputs;
 - each input that the wallet can't sign, with the reason;
 - each input that spends a coin outside the addresses of the opened wallet, like that of another account or a multisig, but that its seed can sign.
 

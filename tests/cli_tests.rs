@@ -1086,6 +1086,7 @@ fn spend_to_change(info: &serde_json::Value) -> anyhow::Result<Psbt> {
 fn confirm_spend_to_change(s: &mut Session) -> anyhow::Result<()> {
     s.expect("Change (index 2) bc1p")?;
     s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+    s.expect("In total you sign for 0.00010000 BTC (1 of 1 inputs). 0.00009000 BTC comes back")?;
     s.expect("Sign the transaction with the above outputs?")?;
     send(s, "y")
 }

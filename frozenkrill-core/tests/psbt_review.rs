@@ -1131,7 +1131,12 @@ fn musig2_signs_in_one_or_two_rounds_in_v0_and_v2() -> anyhow::Result<()> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut psbt = SigningPsbt::from_bytes(&bytes)?;
             for wallet in &wallets {
-                assert_eq!(psbt.check_musig2(wallet, SpendPath::Key, &secp)?, 2);
+                let coins = psbt.check_musig2(wallet, SpendPath::Key, &secp)?;
+                assert_eq!(coins.len(), 2);
+                for (coin, input) in coins.iter().zip(&psbt.as_psbt().inputs) {
+                    assert!(coin.signed);
+                    assert_eq!(Some(&coin.output), input.witness_utxo.as_ref());
+                }
                 assert_eq!(wallet.has_all_musig2_signers()?, sessions.len() == 1);
             }
             if let [wallet] = &wallets[..] {

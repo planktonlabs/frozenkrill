@@ -108,7 +108,7 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This generates `wallet_1-00aacc123_signed.psbt`, which you can load in a wallet connected to a Bitcoin node to broadcast it.
 
-Before you confirm, frozenkrill shows every output and the fee. Only outputs matching the wallet's change branch are labelled **Change**, with their index. An unusually high index deserves a second look. All other outputs, including unrecognised change, are labelled **Output**. See [the full walkthrough](./docs/usage.md#signing-a-psbt-partially-signed-bitcoin-transaction) or [try it with a public example wallet](./docs/examples/README.md).
+Before you confirm, frozenkrill shows the coin of every input, every output, the fee and how much you sign for in total. Only outputs matching the wallet's change branch are labelled **Change**, with their index. An unusually high index deserves a second look. All other outputs, including unrecognised change, are labelled **Output**. See [the full walkthrough](./docs/usage.md#signing-a-psbt-partially-signed-bitcoin-transaction) or [try it with a public example wallet](./docs/examples/README.md).
 
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one. Only PSBTs whose inputs are all Taproot can leave them out. [Which wallets include them](./docs/usage.md#full-previous-transactions-are-required).

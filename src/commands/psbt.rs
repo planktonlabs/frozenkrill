@@ -4,14 +4,14 @@ use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
     anyhow::{self, bail, ensure},
     bitcoin::{
-        Address, Network, Psbt, Transaction,
+        Address, Amount, Network, Psbt, Script, Transaction,
         absolute::LockTime,
         relative,
         secp256k1::{All, Secp256k1},
     },
     log::{self, debug},
     psbt::{
-        SigningPsbt, SigningWallet,
+        SigningPsbt, SigningWallet, SpentCoin,
         musig2::{SecondRound, SpendPath},
         validate_for_signing, verified_fee,
     },
@@ -33,10 +33,15 @@ use super::common::{
     from_input_to_signed_psbt,
 };
 
-/// What the user reads before confirming: the inputs that have to wait, every output, then the fee.
-/// Whatever isn't usual about the whole transaction follows.
+/// What the user reads before confirming: the inputs that have to wait, the coin of every input,
+/// every output, then the fee and how much gets signed. Whatever isn't usual about the whole
+/// transaction follows.
+///
+/// The outputs and the fee alone don't tell who pays: in a transaction of several people, a coin of
+/// this wallet could take the place of one of theirs.
 fn review_lines(
     psbt: &Psbt,
+    coins: &[SpentCoin],
     wallet: &impl PsbtWallet,
     network: Network,
     secp: &Secp256k1<All>,
@@ -44,7 +49,20 @@ fn review_lines(
     let fee = verified_fee(psbt)?;
     let change_indexes = wallet.find_change_indexes(psbt, secp)?;
     let mut lines = relative_lock_times(&psbt.unsigned_tx);
+    for (index, SpentCoin { output, signed }) in coins.iter().enumerate() {
+        lines.push(format!(
+            "- Input {index} {}: {}: {:.8} BTC",
+            if *signed {
+                "that you sign"
+            } else {
+                "that you don't sign"
+            },
+            address_or_script(&output.script_pubkey, network),
+            output.value.to_btc()
+        ));
+    }
     let mut sent = 0;
+    let mut change = 0;
     for (output_index, (output, change_index)) in psbt
         .unsigned_tx
         .output
@@ -54,29 +72,21 @@ fn review_lines(
     {
         let label = match change_index {
             // Change goes to the next unused index, so the coins may be hard to find there
-            Some(index) if index >= CHANGE_SCAN_QUANTITY => {
-                format!("Change (index {index}, beyond the first {CHANGE_SCAN_QUANTITY})")
+            Some(index) => {
+                change += output.value.to_sat();
+                if index >= CHANGE_SCAN_QUANTITY {
+                    format!("Change (index {index}, beyond the first {CHANGE_SCAN_QUANTITY})")
+                } else {
+                    format!("Change (index {index})")
+                }
             }
-            Some(index) => format!("Change (index {index})"),
             None => {
                 sent += output.value.to_sat();
                 "Output".to_string()
             }
         };
         let address = Address::from_script(output.script_pubkey.as_script(), network);
-        let s = address
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|_| {
-                // It can be long enough to push the other outputs off the screen
-                let script = output.script_pubkey.as_script().to_string();
-                match script.get(..200) {
-                    Some(start) if script.len() > 200 => {
-                        format!("{start}... ({} bytes)", output.script_pubkey.len())
-                    }
-                    _ => script,
-                }
-            });
+        let s = address_or_script(&output.script_pubkey, network);
         let address_type = match address.as_ref().map(|a| a.address_type()) {
             Ok(Some(address_type)) => address_type.to_string(),
             _ if output.script_pubkey.is_op_return() => "data".to_string(),
@@ -95,9 +105,36 @@ fn review_lines(
         fee.to_btc(),
         fee.to_sat()
     ));
+    lines.push(total(coins, change));
     lines.extend(high_fee(&psbt.unsigned_tx, fee.to_sat(), sent));
     lines.extend(lock_time(&psbt.unsigned_tx));
     Ok(lines)
+}
+
+fn address_or_script(script: &Script, network: Network) -> String {
+    if let Ok(address) = Address::from_script(script, network) {
+        return address.to_string();
+    }
+    // It can be long enough to push the other lines off the screen
+    let text = script.to_string();
+    match text.get(..200) {
+        Some(start) if text.len() > 200 => format!("{start}... ({} bytes)", script.len()),
+        _ => text,
+    }
+}
+
+/// Doesn't tell what the wallet pays, because it can't be sure. An input that isn't signed now may
+/// still be of this wallet, and an output that isn't change may be one of its receiving addresses.
+fn total(coins: &[SpentCoin], change: u64) -> String {
+    let btc = |sats| format!("{:.8} BTC", Amount::from_sat(sats).to_btc());
+    let signed = coins.iter().filter(|coin| coin.signed);
+    format!(
+        "In total you sign for {} ({} of {} inputs). {} comes back as change",
+        btc(signed.clone().map(|coin| coin.output.value.to_sat()).sum()),
+        signed.count(),
+        coins.len(),
+        btc(change)
+    )
 }
 
 /// Warns about a fee above 10% of the amount sent, or above any usual fee rate.
@@ -220,7 +257,7 @@ pub(super) fn sign_core(
     for note in preview.notes {
         eprintln!("{note}");
     }
-    for line in review_lines(psbt.as_psbt(), wallet, network, secp)? {
+    for line in review_lines(psbt.as_psbt(), &preview.coins, wallet, network, secp)? {
         eprintln!("{line}");
     }
     eprintln!("The signed PSBT will be saved in binary format.");
@@ -270,8 +307,9 @@ pub(super) fn musig2_sign_core(
         Musig2Signing::OneRound | Musig2Signing::TwoRounds(_) => SpendPath::Key,
         Musig2Signing::Script => SpendPath::Script,
     };
+    let coins = psbt.check_musig2(wallet, spend_path, secp)?;
     ensure!(
-        psbt.check_musig2(wallet, spend_path, secp)? > 0,
+        coins.iter().any(|coin| coin.signed),
         "No input of this PSBT file could be matched to this wallet"
     );
     ensure!(
@@ -282,7 +320,7 @@ pub(super) fn musig2_sign_core(
     if let Musig2Signing::TwoRounds(path) = signing {
         ensure_outside_picked_keyfiles(path)?;
     }
-    for line in review_lines(psbt.as_psbt(), wallet, wallet.network, secp)? {
+    for line in review_lines(psbt.as_psbt(), &coins, wallet, wallet.network, secp)? {
         eprintln!("{line}");
     }
     eprintln!("The signed PSBT will be saved in binary format.");
@@ -522,7 +560,8 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     use frozenkrill_core::{
-        bitcoin::{Amount, ScriptBuf, Sequence, transaction::Version},
+        anyhow::Context,
+        bitcoin::{ScriptBuf, Sequence, WPubkeyHash, hashes::Hash, transaction::Version},
         key_derivation::KeyDerivationDifficulty,
         psbt::open_psbt_file,
         rand,
@@ -553,13 +592,19 @@ mod tests {
             ))),
         )?;
         let mut psbt = open_psbt_file(&docs.join("unsigned.psbt"))?;
-        let lines = review_lines(&psbt, &wallet, wallet.network, &secp)?;
+        let coins = SigningPsbt::open(&docs.join("unsigned.psbt"))?
+            .preview(&wallet, &secp)?
+            .coins;
+        let review = |psbt: &Psbt| review_lines(psbt, &coins, &wallet, wallet.network, &secp);
+        let lines = review(&psbt)?;
         assert_eq!(
             lines,
             [
+                "- Input 0 that you sign: tb1qdnerkw5tr60fvhj5y2w7jqlutw3306hy6jre67: 0.00100000 BTC",
                 "- 0: Output tb1qysjzgfpyysjzgfpyysjzgfpyysjzgfpynu3cgm (p2wpkh): 0.00060000 BTC",
                 "- 1: Change (index 0) tb1qr9jw8taqt4ytdgswj4z0m7elkp62zc8hkzzw88 (p2wpkh): 0.00039000 BTC",
                 "Fee: 0.00001000 BTC (1000 sats)",
+                "In total you sign for 0.00100000 BTC (1 of 1 inputs). 0.00039000 BTC comes back as change",
             ]
         );
         let example_docs = include_str!("../../docs/examples/README.md");
@@ -596,8 +641,7 @@ mod tests {
                 .chain(lines.iter().cloned())
                 .chain(below.map(|says| format!("{mined} {says}")))
                 .collect();
-            let unusual = review_lines(&unusual, &wallet, wallet.network, &secp)?;
-            assert_eq!(unusual, expected);
+            assert_eq!(review(&unusual)?, expected);
         }
         // The longest one can't hide behind others
         let mut many = unusual.unsigned_tx.clone();
@@ -628,13 +672,14 @@ mod tests {
         for (_, path) in unusual.outputs[1].bip32_derivation.values_mut() {
             *path = "84'/1'/0'/1/150".parse()?;
         }
-        let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
-        assert!(lines[0].contains("070707 (data): "), "{}", lines[0]);
-        assert!(lines[1].starts_with("- 1: Change (index 150, beyond the first 100) tb1q"));
-        assert!(lines[3].starts_with("WARNING: this fee is very high: 10% of the amount sent"));
+        let lines = review(&unusual)?;
+        assert!(lines[1].contains("070707 (data): "), "{}", lines[1]);
+        assert!(lines[2].starts_with("- 1: Change (index 150, beyond the first 100) tb1q"));
+        assert!(lines[5].starts_with("WARNING: this fee is very high: 10% of the amount sent"));
         unusual.unsigned_tx.output[0].script_pubkey = ScriptBuf::from(vec![0x6a; 5000]);
-        let lines = review_lines(&unusual, &wallet, wallet.network, &secp)?;
-        assert!(lines[0].contains("... (5000 bytes) (data): ") && lines[0].len() < 300);
+        let lines = review(&unusual)?;
+        assert!(lines[1].contains("... (5000 bytes) (data): ") && lines[1].len() < 300);
+        a_swapped_coin_is_seen(&psbt, &wallet, &secp)?;
 
         // Another wallet can't sign, and says why before asking anything
         let other = Some(Arc::new(SecretString::new("other".into())));
@@ -655,6 +700,49 @@ mod tests {
 
         wallet.sign_psbt(&mut psbt, &secp)?;
         assert!(psbt == open_psbt_file(&docs.join("signed.psbt"))?);
+        Ok(())
+    }
+
+    /// Two people pay together. The coin of the other one is replaced by one of this wallet.
+    fn a_swapped_coin_is_seen(
+        example: &Psbt,
+        wallet: &impl SigningWallet,
+        secp: &Secp256k1<All>,
+    ) -> anyhow::Result<()> {
+        let shared = |coin_is_ours: bool| -> anyhow::Result<Vec<String>> {
+            let mut psbt = example.clone();
+            let mut input = psbt.inputs[0].clone();
+            let previous = input.non_witness_utxo.as_mut().context("no transaction")?;
+            // Another transaction with the same output, ten times as big
+            previous.lock_time = LockTime::from_consensus(1);
+            let mut tx_input = psbt.unsigned_tx.input[0].clone();
+            let coin = &mut previous.output[tx_input.previous_output.vout as usize];
+            coin.value = Amount::from_sat(1_000_000);
+            if !coin_is_ours {
+                coin.script_pubkey = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7; 20]));
+                input.bip32_derivation.clear();
+            }
+            input.witness_utxo = input.witness_utxo.is_some().then(|| coin.clone());
+            tx_input.previous_output.txid = previous.compute_txid();
+            psbt.unsigned_tx.input.push(tx_input);
+            psbt.inputs.push(input);
+            psbt.unsigned_tx.output[0].value += Amount::from_sat(1_000_000);
+            let coins = SigningPsbt::from_bytes(&psbt.serialize())?
+                .preview(wallet, secp)?
+                .coins;
+            review_lines(&psbt, &coins, wallet, Network::Testnet, secp)
+        };
+        let [honest, swapped] = [shared(false)?, shared(true)?];
+        assert!(honest[1].starts_with("- Input 1 that you don't sign: tb1q"));
+        assert!(swapped[1].starts_with("- Input 1 that you sign: tb1q"));
+        for lines in [&honest, &swapped] {
+            assert!(lines[1].ends_with(": 0.01000000 BTC"), "{}", lines[1]);
+        }
+        // The outputs and the fee, which don't tell
+        assert_eq!(honest[2..5], swapped[2..5]);
+        assert!(honest[4].starts_with("Fee: "));
+        assert!(honest[5].starts_with("In total you sign for 0.00100000 BTC (1 of 2 inputs). "));
+        assert!(swapped[5].starts_with("In total you sign for 0.01100000 BTC (2 of 2 inputs). "));
         Ok(())
     }
 }

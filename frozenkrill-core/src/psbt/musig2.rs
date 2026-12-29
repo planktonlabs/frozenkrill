@@ -29,8 +29,8 @@ use crate::{
 };
 
 use super::{
-    ErasedKeypair, SigningPsbt, check_script, not_ours, sealed::SignatureCounts, sign_verified,
-    spent_outputs, validate_for_signing,
+    ErasedKeypair, SigningPsbt, SpentCoin, check_script, not_ours, sealed::SignatureCounts,
+    sign_verified, spent_outputs, validate_for_signing,
 };
 
 const OUTPUT_PARTICIPANTS: u8 = 0x08;
@@ -684,21 +684,25 @@ impl MultiSigWalletDescriptionV0 {
 }
 
 impl SigningPsbt {
-    /// Checks a PSBT for a MuSig2 multisig, to be spent by one of its paths, and returns how many
-    /// inputs belong to it. Only this warns about the others, since signing repeats the checks.
+    /// Checks a PSBT for a MuSig2 multisig, to be spent by one of its paths, and returns the
+    /// coin that each input spends. Only this warns about those of others, since signing repeats the
+    /// checks.
     pub fn check_musig2(
         &self,
         wallet: &MultiSigWalletDescriptionV0,
         path: SpendPath,
         secp: &Secp256k1<All>,
-    ) -> anyhow::Result<usize> {
-        let (_, owned) = owned_inputs(&self.psbt, wallet, path, secp)?;
-        for (index, input) in self.psbt.inputs.iter().enumerate() {
-            if owned.binary_search_by_key(&index, |i| i.index).is_err() {
+    ) -> anyhow::Result<Vec<SpentCoin>> {
+        let (prevouts, owned) = owned_inputs(&self.psbt, wallet, path, secp)?;
+        let coins = prevouts.into_iter().enumerate().map(|(index, output)| {
+            let signed = owned.binary_search_by_key(&index, |i| i.index).is_ok();
+            if !signed {
+                let input = &self.psbt.inputs[index];
                 warn!("Not signing input {index}: {}", not_ours(input));
             }
-        }
-        Ok(owned.len())
+            SpentCoin { output, signed }
+        });
+        Ok(coins.collect())
     }
 
     /// The first round of a MuSig2 signature: adds a new public nonce of each loaded signer to each
