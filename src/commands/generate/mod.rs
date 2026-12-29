@@ -5,17 +5,17 @@ use std::{
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    PaddingParams,
     anyhow::{self, Context, bail},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
     },
+    ensure_outside_keyfiles,
     key_derivation::{self, KeyDerivationDifficulty},
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::SecretString,
-    utils::create_file,
+    utils::{create_file, create_private_file},
     wallet_description::{MultiSigWalletDescriptionV0, SingleSigWalletDescriptionV0},
     wallet_export::MultisigJsonWalletPublicExportV0,
 };
@@ -86,14 +86,14 @@ pub(super) fn export_singlesig_public_infos(
             params.quantity,
         )
         .context("failure exporting public info")?;
-        create_file(&json, &duress_params.non_duress_public_info_json_output).with_context(
-            || {
+        // It reveals the wallet that must stay hidden
+        create_private_file(&json, &duress_params.non_duress_public_info_json_output)
+            .with_context(|| {
                 anyhow::anyhow!(
                     "failure exporting non duress public info to {:?}",
                     duress_params.non_duress_public_info_json_output
                 )
-            },
-        )?;
+            })?;
         log::info!(
             "Exported non duress public info to {:?}",
             duress_params.non_duress_public_info_json_output
@@ -177,16 +177,28 @@ pub(super) fn inform_custom_generate_params(
     }
 }
 
+/// The given keyfiles, or else those that the user picks
 pub(crate) fn generate_check_keyfiles(
     theme: &dyn Theme,
     term: &Term,
-    keyfiles: Vec<PathBuf>,
-) -> anyhow::Result<Vec<PathBuf>> {
+    keyfiles: &[String],
+) -> anyhow::Result<Vec<String>> {
     if keyfiles.is_empty() {
         ask_for_keyfiles_generate(theme, term)
     } else {
-        Ok(keyfiles)
+        Ok(keyfiles.to_vec())
     }
+}
+
+/// The files of these keyfiles and directories, which can't be where the outputs are saved
+pub(crate) fn expand_keyfiles(
+    keyfiles: &[String],
+    outputs: &[&Path],
+) -> anyhow::Result<Vec<PathBuf>> {
+    for output in outputs {
+        ensure_outside_keyfiles(keyfiles, output)?;
+    }
+    parse_keyfiles_paths(keyfiles)
 }
 
 pub(crate) fn singlesig_generate(
@@ -206,11 +218,16 @@ pub(crate) fn singlesig_generate(
     let public_info_json_output = match args.public_info_json_output {
         Some(p) if p.trim().is_empty() => None,
         Some(p) => Some(handle_output_path(&p)?.into_owned()),
-        None => Some(from_wallet_to_public_info_json_path(&output_file_path)?),
+        None => {
+            let path = from_wallet_to_public_info_json_path(&output_file_path)?;
+            Some(handle_output_path(&path)?.into_owned())
+        }
     };
 
-    let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
+    let mut outputs = vec![output_file_path.as_path()];
+    outputs.extend(public_info_json_output.as_deref());
+    let keyfiles = generate_check_keyfiles(theme, term, &args.common.keyfile)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let word_count = if args.use_12_words {
         WordCount::W12
     } else {
@@ -259,10 +276,10 @@ pub(crate) fn singlesig_generate(
         network,
         difficulty: &args.common.difficulty,
         addresses_quantity: args.common.addresses_quantity,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         encrypted_wallet_version: args
             .common
@@ -290,12 +307,15 @@ pub(crate) fn multisig_generate(
     let output_file_path_json = match args.json_output_file {
         Some(p) if p.trim().is_empty() => None,
         Some(p) => Some(handle_output_path(&p)?.into_owned()),
-        None => Some(from_wallet_to_public_info_json_path(
-            &output_file_path_encrypted,
-        )?),
+        None => {
+            let path = from_wallet_to_public_info_json_path(&output_file_path_encrypted)?;
+            Some(handle_output_path(&path)?.into_owned())
+        }
     };
-    let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
-    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
+    let mut outputs = vec![output_file_path_encrypted.as_path()];
+    outputs.extend(output_file_path_json.as_deref());
+    let keyfiles = generate_check_keyfiles(theme, term, &args.common.keyfile)?;
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let network = if args.common.use_testnet {
         Network::Testnet
     } else {
@@ -317,10 +337,10 @@ pub(crate) fn multisig_generate(
         script_type,
         difficulty: &args.common.difficulty,
         addresses_quantity: args.common.addresses_quantity,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         configuration: args.configuration,
         inputs,

@@ -2,7 +2,7 @@
 name = "frozenkrill"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [workspace]
 members = ["frozenkrill-core"]
@@ -19,13 +19,13 @@ qr2term = "0.3"
 serde = { version = "1", features = ["derive"] }
 termimad = "0.35"
 zxcvbn = "3"
-expectrl = { version = "0.7", optional = true }
 
 [features]
 default = []
-cli_tests = ["expectrl"]
+cli_tests = []
 
 [dev-dependencies]
+expectrl = "0.7"
 mockall = "0.15"
 pretty_assertions = "1"
 tempfile = "3.21"
@@ -33,6 +33,8 @@ tempfile = "3.21"
 [profile.release]
 strip = true
 opt-level = 3
+# A wrong amount or index must stop the program instead of wrapping around
+overflow-checks = true
 
 [profile.release.package."*"]
 opt-level = 3

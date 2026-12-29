@@ -23,15 +23,18 @@ use crate::{
     InternetChecker,
     commands::{
         common::ask_try_open_again_multisig_parse_multisig_input,
-        generate::core::{DuressInputArgs, MultisigCoreGenerateArgs, SinglesigCoreGenerateArgs},
+        generate::{
+            core::{DuressInputArgs, MultisigCoreGenerateArgs, SinglesigCoreGenerateArgs},
+            expand_keyfiles, generate_check_keyfiles,
+        },
     },
     handle_input_path, handle_output_path, ui_ask_manually_seed_input,
 };
 
 use super::{
-    ValidateOutputFile, ask_addresses_quantity, ask_for_keyfiles_generate, ask_network,
-    ask_non_duress_wallet_generate, ask_public_info_json_output, ask_script_type,
-    ask_user_generated_seed, ask_wallet_file_type, ask_word_count, get_ask_difficulty,
+    ValidateOutputFile, ask_addresses_quantity, ask_network, ask_non_duress_wallet_generate,
+    ask_public_info_json_output, ask_script_type, ask_user_generated_seed, ask_wallet_file_type,
+    ask_word_count, get_ask_difficulty,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -41,18 +44,17 @@ pub(super) fn singlesig_interactive_generate_one(
     secp: &mut Secp256k1<All>,
     mut rng: &mut impl CryptoRng,
     ic: impl InternetChecker,
-    keyfiles: Vec<PathBuf>,
+    keyfiles: &[String],
     difficulty: Option<KeyDerivationDifficulty>,
     enable_duress_wallet: bool,
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let output_file_path = ask_generate_wallet_output_file(theme, term, rng)?;
-    let keyfiles = if keyfiles.is_empty() {
-        ask_for_keyfiles_generate(theme, term)?
-    } else {
-        keyfiles
-    };
+    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
     let public_info_json_output = ask_public_info_json_output(theme, term, &output_file_path)?;
+    let mut outputs = vec![output_file_path.as_path()];
+    outputs.extend(public_info_json_output.as_deref());
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let addresses_quantity = match public_info_json_output {
         Some(_) => ask_addresses_quantity(theme, term)?,
         None => 0,
@@ -237,7 +239,11 @@ pub(crate) fn ask_create_multisig_inputs(
                 Ok(()) => break,
                 Err(e) => {
                     eprintln!("{e:?}");
-                    if !ask_try_open_again_multisig_parse_multisig_input(theme, term)? {
+                    if !ask_try_open_again_multisig_parse_multisig_input(
+                        theme,
+                        term,
+                        "another file",
+                    )? {
                         bail!(
                             "You need valid encrypted singlesig wallets or a json with the public keys to create a multisig"
                         )
@@ -256,7 +262,7 @@ pub(super) fn multisig_interactive_generate_single(
     secp: &mut Secp256k1<All>,
     rng: &mut impl CryptoRng,
     mut ic: impl InternetChecker,
-    keyfiles: Vec<PathBuf>,
+    keyfiles: &[String],
     difficulty: Option<KeyDerivationDifficulty>,
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
@@ -276,13 +282,12 @@ pub(super) fn multisig_interactive_generate_single(
     ic.check()?;
     let inputs = ask_create_multisig_inputs(theme, term, secp, &configuration, script_type)?;
     let output_file_path_encrypted = ask_generate_wallet_output_file(theme, term, rng)?;
-    let keyfiles = if keyfiles.is_empty() {
-        ask_for_keyfiles_generate(theme, term)?
-    } else {
-        keyfiles
-    };
+    let keyfiles = generate_check_keyfiles(theme, term, keyfiles)?;
     let output_file_path_json =
         ask_public_info_json_output(theme, term, &output_file_path_encrypted)?;
+    let mut outputs = vec![output_file_path_encrypted.as_path()];
+    outputs.extend(output_file_path_json.as_deref());
+    let keyfiles = expand_keyfiles(&keyfiles, &outputs)?;
     let addresses_quantity = match output_file_path_json {
         Some(_) => ask_addresses_quantity(theme, term)?,
         None => 0,

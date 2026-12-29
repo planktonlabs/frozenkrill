@@ -8,14 +8,15 @@ permissions:
   contents: read
 
 env:
-  # Keep in step with the CI workflow so releases use the compiler CI tested.
+  # Keep in step with the CI workflow so releases use the compiler CI tested, also for ARM.
   RUST_VERSION: "1.100.1"
 
 jobs:
+  # Runs code of the dependencies, so it can only read. The draft job has the write access.
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    # The tests take about 50 minutes for each ARM target under emulation
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,9 +27,8 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Update stable Rust for cross
-        run: rustup update stable
+        # As the default toolchain, which cross takes into its images. See also Cross.toml.
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - name: Show cargo version
         run: rustup run "$RUST_VERSION" cargo --version
       - name: Show rustc version
@@ -49,7 +49,6 @@ jobs:
         run: |
           rustup run "$RUST_VERSION" cargo fetch --locked
           nix develop -c cargo fetch --locked
-          cargo fetch --locked
       - name: Build x86_64-unknown-linux-gnu
         run: |
           rustup run "$RUST_VERSION" cargo build --target=x86_64-unknown-linux-gnu --release --frozen
@@ -92,9 +91,49 @@ jobs:
             tar cvzf ${i}.tar.gz $i
             sha512sum ${i}.tar.gz $i/* >> sha512-manifest-checksums.txt
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            frozenkrill-*-linux.tar.gz
+            sha512-manifest-checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+          # Only the files of an earlier attempt of the same run
+          overwrite: true
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Only for the text of the release. Nothing of the repository or of the packages runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Release.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          # Apart from Release.md, which the build must not be able to replace
+          path: release
+      - name: Check that there are only the files of the release
+        run: |
+          cat > "$RUNNER_TEMP/expected" <<'EOF'
+          frozenkrill-aarch64-linux.tar.gz f
+          frozenkrill-armv7-linux.tar.gz f
+          frozenkrill-x86_64-linux.tar.gz f
+          sha512-manifest-checksums.txt f
+          EOF
+          find release -mindepth 1 -printf '%P %y\n' | LC_ALL=C sort | diff "$RUNNER_TEMP/expected" -
       - uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
-          artifacts: "frozenkrill-x86_64-linux.tar.gz,frozenkrill-armv7-linux.tar.gz,frozenkrill-aarch64-linux.tar.gz,sha512-manifest-checksums.txt"
+          artifacts: "release/frozenkrill-x86_64-linux.tar.gz,release/frozenkrill-armv7-linux.tar.gz,release/frozenkrill-aarch64-linux.tar.gz,release/sha512-manifest-checksums.txt"
           bodyFile: "Release.md"
-          prerelease: true
+          # Only for a version like v0.2.0-rc1, or v0.2.0 would never be the latest release
+          prerelease: ${{ contains(github.ref_name, '-') }}
           draft: true
+          artifactErrorsFailBuild: true

@@ -9,13 +9,17 @@ These walkthroughs show the main commands. For the interactive mode, installatio
 ```shell
 $ frozenkrill singlesig-generate --keyfile cuteimage.jpg mywallet
 ```
-This example uses [keyfiles](./keyfiles.md), the parameter is optional but recommended. It can be called multiple times and also reference directories (that will be traversed recursively), like `--keyfile file1.txt --keyfile file2.jpg --keyfile secretfolder`
+This example uses [keyfiles](./keyfiles.md), the parameter is optional but recommended. It can be called multiple times and also reference directories (that will be traversed recursively), like `--keyfile file1.txt --keyfile file2.jpg --keyfile secretfolder`. A directory must have the same files when you open the wallet again, so frozenkrill refuses to save anything inside it
 
 The generated **encrypted wallet file** is `mywallet`. This file should be **backed up to multiple places**. **If you lose it, you lose any balance on your wallet**.
 
 The `mywallet_pub.json` will be the file containing the receiving addresses, public keys and other information. It can be generated again if needed with the command `frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg export-public-info`.
 
-Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. Earlier versions of frozenkrill can't open wallet types added in newer versions (Taproot singlesig, Taproot multisig, MuSig2, and hybrid k-of-n MuSig2). Native SegWit wallet files work in all of them. All signers of a [multisig](#taproot-multisig) need the script type of the multisig, or `taproot` if it's a [MuSig2](#musig2-multisig) one.
+Encrypted wallets and the public info of a non duress wallet can only be read by the user who created them. If that was `root`, use `chown` before opening them as another user. All other files get the usual permissions.
+
+Wallets use Native SegWit addresses (`bc1q...`, [BIP 84](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki)) by default. Add `--script-type taproot` to `singlesig-generate` or `singlesig-batch-generate-export` to use Taproot addresses (`bc1p...`, [BIP 86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)). The choice is saved in the wallet, and `reencode` keeps it. All signers of a [multisig](#taproot-multisig) need the script type of the multisig, or `taproot` if it's a [MuSig2](#musig2-multisig) one.
+
+An older version of frozenkrill may not open a file made by a newer one, whose type of wallet or file it doesn't know. In particular, v0.1.0 opens the standard files of new Native SegWit multisigs, but no singlesig or compact ones. The file isn't damaged: a newer version opens it and can show its seed phrase.
 
 Let's take a look at an abridged excerpt of `mywallet_pub.json` (see [docs/examples/public.json](./examples/public.json) for a complete export including the `multisig_*_output_descriptor_key` and `change_addresses` fields):
 ```json
@@ -54,7 +58,16 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg sign-psbt wallet_1
 
 This will generate `wallet_1-00aacc123_signed.psbt`. Which can be loaded again on a wallet connected to a bitcoin node to be broadcasted.
 
-Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. An unusually high index deserves a second look. Any output without a matching script on the wallet's change branch appears as **Output**, including unrecognised change.
+Before you confirm, frozenkrill shows every output and the fee. Only outputs whose address it derives itself are labelled **Change**, along with their index, whatever the PSBT says. A label like **Change (index 150, beyond the first 100)** deserves a second look, because other wallets may not look for coins that far. Any output without a matching script on the wallet's change branch appears as **Output**, including unrecognised change.
+
+There are more lines only if something is unusual:
+- a fee of 10% or more of the amount sent, or of 1000 sats/vB or more;
+- a lock time that the network will enforce. Many wallets set the current block height, which doesn't delay anything;
+- each input whose coin has to wait before it can be spent. These lines and the next ones come before the outputs;
+- each input that the wallet can't sign, with the reason;
+- each input that spends a coin outside the addresses of the opened wallet, like that of another account or a multisig, but that its seed can sign.
+
+Nothing is signed before you confirm.
 
 ### Full previous transactions are required
 Every input of the PSBT must include its full previous transaction (`non_witness_utxo` in [BIP 174](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki)), otherwise frozenkrill refuses to sign. Without it, whoever created the PSBT could lie about the input amounts, show you a small fee and have you pay a huge one.
@@ -65,10 +78,23 @@ Frozenkrill reads PSBT versions 0 and 2 in binary or base64 and saves a binary f
 
 To try signing with a public example wallet, see [the example files](./examples/README.md).
 
+## Passwords
+Frozenkrill asks for the password, unless it's in `--password` or the `PASSWORD` environment variable. Prefer the prompt: other programs of the same user can read the variable while frozenkrill runs, and every user can read `--password` in the list of processes. `PASSWORD` may also have been set for another program, so a warning appears when it encrypts a new wallet.
+
+Use only ASCII characters: letters without accents, digits and common symbols. The key comes from the exact bytes of the password, and another keyboard or system may type the same accented letter with different bytes. Then the right password doesn't open the wallet, and typing it on a system like the one where it was created does. Frozenkrill warns about such a new password. This matters even more for the non duress password, because a different one doesn't fail but opens another, empty wallet.
+
+## Changing the password, keyfiles or difficulty
+```shell
+$ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg reencode --keyfile anotherimage.jpg mywallet2
+```
+This saves the same wallet to a new file and keeps the old one. It asks for the password of the new file, or takes it from `--password` after `reencode`. The `PASSWORD` environment variable only opens the old file.
+
 ## Generating 3 wallets in a batch, each one containing a 12 word seed phrase
 ```shell
 $ frozenkrill singlesig-batch-generate-export --wallets-quantity 3 --use-12-words
 ```
+An optional last argument changes where they go: an existing directory receives all the files, and any other text replaces `wallet` at the start of their names. The paths are listed at the end.
+
 For instance this generates:
 ```shell
 $ ls
@@ -138,7 +164,11 @@ Besides wallet files, `multisig-generate` accepts text files with a public key:
 | `segwit-native` | all but Taproot's (`86'` and `48'/x'/x'/3'`) |
 | `taproot`, `taproot-musig2` | only `48'/0'/x'/3'` on mainnet and `48'/1'/x'/3'` on testnet |
 
-A key without an origin is accepted for all of them, so check yourself that it belongs there. Only a `taproot-musig2` multisig can later be opened with the signer of such a key. End each key with `/<0;1>/*` or `/0/*`. Both mean the same here: branch 0 for receiving addresses and branch 1 for change. A Taproot multisig refuses keys without a branch, keys of another network, and extended keys whose depth or child number doesn't match their origin. The receiving and change keys must also belong to the same accounts, so raw public keys are refused. Coldcard's JSON export has keys for `segwit-native` only.
+A key without an origin is accepted for all of them, so check yourself that it belongs there. Only a `taproot-musig2` multisig can later be opened with the signer of such a key. End each key with `/<0;1>/*` or `/0/*`. Both mean the same here: branch 0 for receiving addresses and branch 1 for change. Keys of another network are refused, and so are extended keys whose depth, child number or coin type doesn't match their origin. Coldcard's JSON export has keys for `segwit-native` only.
+
+The receiving and change keys must belong to the same accounts, so raw public keys and keys without a branch are refused.
+
+Until v0.2.0-rc9, a `segwit-native` multisig could be created with any of these keys. Its files still open, but with a warning. If it has raw public keys or keys without a branch, frozenkrill never labels an output as **Change**, because it can't tell whose it is. A public info file whose receiving and change keys belong to different accounts is refused: it isn't encrypted, so someone may have changed it. Open the encrypted wallet instead.
 
 ## Signing a multisig PSBT
 Supposing a PSBT `wallet_1-00ded6dd.psbt` generated by some wallet, then we can sign it using one or more signers plus the multisig wallet information:
@@ -217,7 +247,7 @@ $ frozenkrill singlesig-open mywallet --keyfile cuteimage.jpg show-secrets --ack
  > The above time is an estimate for modern cpus
  > It may take much longer on some platforms
  > This is our main protection against brute force attacks
-●●●●●● Key derivation finished in 37s                                                                                                                                                                                              
+●●●●●● Key derivation finished in 37s
 
 {
   "version": 0,

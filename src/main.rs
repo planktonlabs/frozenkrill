@@ -1,6 +1,7 @@
 use commands::{
     common::{
-        calculate_non_duress_output, multisig::open_multisig_wallet_non_interactive,
+        calculate_non_duress_output, ensure_outside_picked_keyfiles,
+        multisig::open_multisig_wallet_non_interactive,
         singlesig::open_singlesig_wallet_non_interactive,
     },
     generate::DuressPublicInfoParams,
@@ -16,14 +17,14 @@ use std::{
 };
 
 use frozenkrill_core::{
-    DEFAULT_MAX_ADDITIONAL_PADDING, DEFAULT_MIN_ADDITIONAL_PADDING,
+    DEFAULT_MAX_ADDITIONAL_PADDING, DEFAULT_MIN_ADDITIONAL_PADDING, PaddingParams,
     anyhow::{self, Context, bail},
     bip39::{self, Language, Mnemonic},
     bitcoin::{
         Network,
         secp256k1::{All, Secp256k1},
     },
-    custom_logger,
+    custom_logger, ensure_outside_keyfiles,
     key_derivation::{self, KeyDerivationDifficulty, default_derive_key},
     log, mnemonic_utils,
     psbt::musig2::SpendPath,
@@ -33,13 +34,14 @@ use frozenkrill_core::{
     wallet_description::{EncryptedWalletVersion, KEY_SIZE, MultisigType, SALT_SIZE, ScriptType},
 };
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, value_parser};
 
 use dialoguer::{
     console::Term,
     theme::{ColorfulTheme, SimpleTheme, Theme},
 };
 use frozenkrill_core::secrecy::{ExposeSecret, SecretBox, SecretString};
+use frozenkrill_core::zeroize::Zeroizing;
 use indicatif::ProgressBar;
 
 use frozenkrill_core::wallet_description::{
@@ -60,6 +62,8 @@ const PASSWORD_ENV: &str = "PASSWORD";
 const PASSWORD_HELP: &str =
     "Password used to encrypt the file. If not given, a prompt will ask for one";
 
+const REENCODE_PASSWORD_HELP: &str = "New password to encrypt the new file. If not given, a prompt will ask for one: the PASSWORD environment variable is only used to open the wallet";
+
 const KEYFILE_HELP: &str = "Files to be used for a complementary 'password'. Can be given multiple times. Multiple files and directories are allowed. Directories are followed recursively";
 const ENABLE_DURESS_WALLET: &str = "Will enable plausible deniability making the default wallet password a duress one (i.e to be used under coercion)";
 const INPUT_WALLET_HELP: &str =
@@ -72,6 +76,8 @@ const SCRIPT_TYPE_HELP: &str =
     "Kind of addresses to derive: 'segwit-native' (BIP-84, bc1q...) or 'taproot' (BIP-86, bc1p...)";
 const MULTISIG_SCRIPT_TYPE_HELP: &str = "Kind of addresses to derive: 'segwit-native' (P2WSH, bc1q...), 'taproot' (bc1p..., spent with a script) or 'taproot-musig2' (bc1p..., spent with a single signature that all the signers make together or, if fewer are required, also with a script like in 'taproot'). The signers must be wallets of the same script type, which is 'taproot' for 'taproot-musig2'";
 const ADDRESSES_QUANTITY_HELP: &str = "How many addresses to export on public info json";
+/// So that a file with them can be read back within `utils::MAX_WALLET_FILE_LENGTH`
+const MAX_ADDRESSES_QUANTITY: i64 = 200_000;
 const DIFFICULTY_HELP: &str = {
     const EASY: KeyDerivationDifficulty = KeyDerivationDifficulty::Easy;
     const EASY_TIME: &str = EASY.estimate_time();
@@ -192,7 +198,7 @@ struct GenerateCommon {
         default_value_t = key_derivation::DEFAULT_DIFFICULTY_LEVEL
     )]
     difficulty: KeyDerivationDifficulty,
-    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100")]
+    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100", value_parser = value_parser!(u32).range(..=MAX_ADDRESSES_QUANTITY))]
     addresses_quantity: u32,
     #[clap(long, help = WALLET_FILE_TYPE_HELP,
         default_value_t = WalletFileType::Standard)]
@@ -201,17 +207,34 @@ struct GenerateCommon {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WalletFileType {
     Standard,
     Compact,
 }
 impl WalletFileType {
+    fn padding_params(
+        self,
+        disable_all: bool,
+        min: u32,
+        max: u32,
+    ) -> anyhow::Result<PaddingParams> {
+        let defaults = (
+            DEFAULT_MIN_ADDITIONAL_PADDING,
+            DEFAULT_MAX_ADDITIONAL_PADDING,
+        );
+        if self == Self::Compact && (min, max) != defaults {
+            log::warn!("A compact wallet has no padding, so the padding options are ignored");
+        }
+        PaddingParams::new(disable_all, Some(min), Some(max))
+    }
+
     pub fn to_encrypted_wallet_version(
         self,
         network: Network,
@@ -320,7 +343,7 @@ struct MultisigShowSecretsArgs {}
 
 #[derive(clap::Args)]
 struct CommonExportPublicInfoArgs {
-    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100")]
+    #[clap(long, help = ADDRESSES_QUANTITY_HELP, default_value = "100", value_parser = value_parser!(u32).range(..=MAX_ADDRESSES_QUANTITY))]
     quantity: u32,
     #[clap(long, help = "Index of first address", default_value = "0")]
     first_index: u32,
@@ -450,6 +473,7 @@ struct CommonOpenArgs {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
@@ -519,7 +543,7 @@ struct SinglesigBatchGenerateExportArgs {
     #[clap(long, help = "How many wallets to generate", default_value = "10")]
     wallets_quantity: usize,
     #[clap(
-        help = "Files names will be automatically generated based on this prefix",
+        help = "Files names will be automatically generated based on this prefix. If it's a directory, the files are saved into it",
         default_value = "wallet"
     )]
     output_prefix: String,
@@ -548,6 +572,7 @@ struct InteractiveArgs {
     #[clap(
         long,
         env = PASSWORD_ENV,
+        hide_env_values = true,
         help = PASSWORD_HELP
     )]
     password: Option<String>,
@@ -613,6 +638,10 @@ fn cli_command() -> clap::Command {
         cmd = cmd.mut_subcommand(open, |sub| {
             sub.mut_subcommand("reencode", |re| {
                 re.mut_arg("use_testnet", |a| a.help(REENCODE_USE_TESTNET_HELP))
+                    // It has the password of the wallet being opened, which may be the one to replace
+                    .mut_arg("password", |a| {
+                        a.env(None::<&str>).help(REENCODE_PASSWORD_HELP)
+                    })
             })
         });
     }
@@ -657,10 +686,23 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn process(cli: Cli, theme: Box<dyn Theme>, term: &Term) -> Result<(), anyhow::Error> {
+    let ic = InternetCheckerImpl::new(cli.disable_internet_check);
+    process_command(cli.command, theme, term, ic)
+}
+
+fn process_command(
+    command: Commands,
+    theme: Box<dyn Theme>,
+    term: &Term,
+    mut ic: impl InternetChecker,
+) -> anyhow::Result<()> {
     let mut rng = rand::rng();
     let mut secp = get_secp(&mut rng);
-    let ic = InternetCheckerImpl::new(cli.disable_internet_check);
-    match cli.command {
+    // Before anything secret is typed, read or made
+    if !matches!(command, Commands::Benchmark(_) | Commands::Version(_)) {
+        ic.check()?;
+    }
+    match command {
         Commands::SinglesigGenerate(args) => {
             commands::generate::singlesig_generate(
                 theme.as_ref(),
@@ -700,6 +742,10 @@ fn process(cli: Cli, theme: Box<dyn Theme>, term: &Term) -> Result<(), anyhow::E
                 )?;
             }
             SinglesigOpenCommands::ExportPublicInfo(args) => {
+                anyhow::ensure!(
+                    open_args.enable_duress_wallet || args.non_duress_output_file_json.is_none(),
+                    "A non duress JSON file needs --enable-duress-wallet before the command"
+                );
                 let (output_file_path, address_generation_params) =
                     commands::export_public_info::export_public_info_parse_args(
                         &open_args.common,
@@ -715,7 +761,7 @@ fn process(cli: Cli, theme: Box<dyn Theme>, term: &Term) -> Result<(), anyhow::E
                 let non_duress_output_file_json = args
                     .non_duress_output_file_json
                     .as_ref()
-                    .map(handle_output_path)
+                    .map(|p| handle_output_path_outside(&open_args.common.keyfile, p))
                     .transpose()?
                     .map(|p| p.to_path_buf());
                 let duress_params = match non_duress_password {
@@ -775,7 +821,7 @@ fn process(cli: Cli, theme: Box<dyn Theme>, term: &Term) -> Result<(), anyhow::E
             SinglesigOpenCommands::Reencode(args) => {
                 let core_args =
                     commands::reencode::singlesig_reencode_parse_args(&open_args, args)?;
-                // FIXME: should we ask/use non duress password here?
+                // The file never tells that there is a non duress password, so it isn't used here
                 let (wallet, _non_duress_password) = open_singlesig_wallet_non_interactive(
                     theme.as_ref(),
                     term,
@@ -958,9 +1004,36 @@ impl InternetCheckerImpl {
     }
 }
 
+/// The network interfaces with a link, other than the loopback. Linux lists them in this directory,
+/// and nothing is found on other systems.
+fn linked_network_interfaces(sys_class_net: &Path) -> Vec<String> {
+    let Ok(interfaces) = std::fs::read_dir(sys_class_net) else {
+        return Vec::new();
+    };
+    let mut linked: Vec<_> = interfaces
+        .flatten()
+        .filter(|i| {
+            // It can't be read while the interface is disabled
+            std::fs::read_to_string(i.path().join("carrier")).is_ok_and(|c| c.trim() == "1")
+        })
+        .map(|i| i.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "lo")
+        .collect();
+    linked.sort();
+    linked
+}
+
 impl InternetChecker for InternetCheckerImpl {
     fn check(&mut self) -> anyhow::Result<()> {
         if let Some(h) = self.h.lock().expect("to lock").take() {
+            // The check below only finds a connection that can resolve names
+            let interfaces = linked_network_interfaces(Path::new("/sys/class/net"));
+            if !interfaces.is_empty() {
+                log::warn!(
+                    "This computer has a network connection: {}. Disconnect it before going on, even if internet seems unreachable",
+                    interfaces.join(", ")
+                );
+            }
             if !h.is_finished() {
                 log::info!("Making sure internet is disconnected...")
             }
@@ -1078,7 +1151,26 @@ fn handle_output_path<S: AsRef<std::ffi::OsStr> + ?Sized>(
         !output_file_path.exists(),
         "The output file {output_file_path:?} already exists, delete it or change the name"
     );
-    Ok(output_file_path.absolutize()?)
+    let output_file_path = output_file_path.absolutize()?;
+    // Before the user types anything and slow keys are derived
+    if let Some(directory) = output_file_path.parent() {
+        anyhow::ensure!(
+            directory.is_dir(),
+            "There is no directory {directory:?} to save {output_file_path:?}"
+        );
+    }
+    ensure_outside_picked_keyfiles(&output_file_path)?;
+    Ok(output_file_path)
+}
+
+/// Like [`handle_output_path`], but also refuses a file inside a directory of these keyfiles
+fn handle_output_path_outside<'a, S: AsRef<std::ffi::OsStr> + ?Sized>(
+    keyfiles: &[String],
+    output_file: &'a S,
+) -> anyhow::Result<Cow<'a, Path>> {
+    let output_file_path = handle_output_path(output_file)?;
+    ensure_outside_keyfiles(keyfiles, &output_file_path)?;
+    Ok(output_file_path)
 }
 
 fn ui_ask_manually_seed_input(
@@ -1113,7 +1205,8 @@ fn ui_ask_manually_seed_input(
         .report(show_seeds_history)
         .max_length(10);
     loop {
-        let mut words = Vec::with_capacity(total_words.into());
+        // Never grows, which would leave a copy of the words in memory
+        let mut words = Zeroizing::new(Vec::with_capacity(total_words.into()));
         for i in 1..=words_to_ask {
             let word_index = fuzzy_select
                 .clone()
@@ -1125,7 +1218,7 @@ fn ui_ask_manually_seed_input(
         if !will_fill_everything {
             words = mnemonic_utils::complete_words_with_checksum(rng, &words)?;
         }
-        match Mnemonic::from_str(&words.join(" ")) {
+        match Mnemonic::from_str(&Zeroizing::new(words.join(" "))) {
             Ok(mnemonic) => return Ok(Secret::from(Box::new(mnemonic))),
             Err(bip39::Error::InvalidChecksum) => {
                 if !dialoguer::Confirm::with_theme(theme)
@@ -1159,7 +1252,10 @@ fn ui_get_singlesig_wallet_description(
 mod tests {
     use std::fs::File;
 
+    use frozenkrill_core::serde_json;
+
     use super::*;
+    use crate::commands::common::multisig::parse_multisig_input;
 
     #[test]
     fn test_reset_terminal_survives_write_errors() -> anyhow::Result<()> {
@@ -1186,5 +1282,348 @@ mod tests {
                 .to_string();
             assert_eq!(help, REENCODE_USE_TESTNET_HELP);
         }
+    }
+
+    #[test]
+    fn help_never_shows_the_value_of_an_environment_variable() {
+        fn check(cmd: &clap::Command) -> usize {
+            let args = cmd.get_arguments().filter(|a| a.get_env().is_some());
+            let checked = args
+                .inspect(|a| {
+                    let (cmd, arg) = (cmd.get_name(), a.get_id());
+                    assert!(a.is_hide_env_values_set(), "{cmd} --help shows {arg}");
+                })
+                .count();
+            checked + cmd.get_subcommands().map(check).sum::<usize>()
+        }
+        assert!(check(&cli_command()) > 0);
+    }
+
+    const WALLETS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/frozenkrill-core/tests/fixtures/wallets"
+    );
+    const OPTIONS: [&str; 2] = [
+        "--difficulty=easy",
+        "--password=frozenkrill public test password",
+    ];
+
+    /// Runs a command line in this process.
+    fn run(connected: bool, args: &[&str]) -> anyhow::Result<()> {
+        let args = ["frozenkrill"].iter().chain(args);
+        let cli = Cli::from_arg_matches(&cli_command().try_get_matches_from(args)?)?;
+        fn checker(connected: bool) -> MockInternetChecker {
+            let mut ic = MockInternetChecker::new();
+            ic.expect_check().returning(move || {
+                anyhow::ensure!(!connected, "Internet is reachable");
+                Ok(())
+            });
+            ic.expect_clone().returning(move || checker(connected));
+            ic
+        }
+        let (term, theme) = get_term_theme(true);
+        process_command(cli.command, theme, &term, checker(connected))
+    }
+
+    fn error_of(args: &[&str]) -> String {
+        run(false, args).map_or_else(|e| format!("{e:#}"), |()| "accepted".into())
+    }
+
+    fn addresses(public_info: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
+        let info: serde_json::Value = serde_json::from_slice(&std::fs::read(public_info)?)?;
+        let branches = ["receiving_addresses", "change_addresses"].map(|i| info[i].as_array());
+        Ok(branches
+            .into_iter()
+            .flat_map(|b| b.expect("addresses").iter().map(|i| i["address"].clone()))
+            .collect())
+    }
+
+    #[test]
+    fn no_command_starts_while_internet_is_reachable() {
+        for args in [
+            "interactive",
+            "singlesig-generate new",
+            "singlesig-batch-generate-export new",
+            "multisig-generate 2-of-2 a b",
+            "singlesig-open wallet show-secrets",
+            "singlesig-open wallet sign-psbt a.psbt",
+            "multisig-open wallet show-secrets",
+            "multisig-open wallet export-public-info",
+        ] {
+            let error = run(true, &args.split(' ').collect::<Vec<_>>()).unwrap_err();
+            assert_eq!(error.to_string(), "Internet is reachable", "{args}");
+        }
+    }
+
+    #[test]
+    fn network_connections_are_found_without_internet() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (name, carrier) in [("lo", "1\n"), ("eth0", "0\n"), ("wlan0", "1\n")] {
+            std::fs::create_dir(dir.path().join(name))?;
+            std::fs::write(dir.path().join(name).join("carrier"), carrier)?;
+        }
+        std::fs::create_dir(dir.path().join("disabled"))?;
+        assert_eq!(linked_network_interfaces(dir.path()), ["wlan0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_saved_inside_a_keyfile_directory() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(keys.join("more"))?;
+        std::fs::write(keys.join("a"), "a keyfile")?;
+        let keyfile = &*format!("--keyfile={}", keys.display());
+        let [new, deep, keys] =
+            [keys.join("new"), keys.join("more/new"), keys].map(|p| p.display().to_string());
+        let other = format!("--keyfile={WALLETS}/keyfile.txt");
+        let wallet = format!("{WALLETS}/v0.1.0-singlesig");
+        let psbt = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/examples/unsigned.psbt");
+        let open = |keyfile, args: &[&str]| {
+            let open = [&["singlesig-open"], &OPTIONS[..], &[keyfile, &wallet]].concat();
+            error_of(&[&open, args].concat())
+        };
+        let create =
+            |command, args: &[&str]| error_of(&[&[command, keyfile], &OPTIONS[..], args].concat());
+        for error in [
+            create("singlesig-generate", &[&new]),
+            create("singlesig-generate", &[&deep]),
+            create("singlesig-batch-generate-export", &[&keys]),
+            create(
+                "multisig-generate",
+                &["--encrypted-wallet-output-file", &new, "2-of-2", "a", "b"],
+            ),
+            open(keyfile, &["export-public-info", &new]),
+            open(keyfile, &["sign-psbt", psbt, &new]),
+            // Either of the wallets would stop opening
+            open(keyfile, &["reencode", &new]),
+            open(&other, &["reencode", keyfile, &new]),
+        ] {
+            assert!(error.contains("is inside the keyfile directory"), "{error}");
+        }
+        // Picked at a prompt, after or before the output. The drive of the first ones was taken out
+        let removed = dir.path().join("removed").display().to_string();
+        commands::common::remember_picked_keyfiles(&[removed, keys.clone()]);
+        let multisig = format!("{WALLETS}/v0.1.0-multisig.json");
+        for error in [
+            format!("{:#}", handle_output_path(&new).unwrap_err()),
+            error_of(&["multisig-open", &multisig, "export-public-info", &new]),
+        ] {
+            assert!(error.contains("is inside the keyfile directory"), "{error}");
+        }
+        assert_eq!(std::fs::read_dir(&keys)?.count(), 2);
+        let outside = dir.path().join("public.json").display().to_string();
+        run(
+            false,
+            &["multisig-open", &multisig, "export-public-info", &outside],
+        )?;
+        assert!(Path::new(&outside).exists());
+        // Next to a keyfile that is given by its name, a wallet is safe
+        ensure_outside_keyfiles(&[format!("{keys}/a")], Path::new(&new))
+    }
+
+    #[test]
+    fn a_batch_is_saved_to_the_given_directory() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let path = dir.path().to_str().unwrap();
+        // The names of two directories can differ by a space only
+        let spaced = &format!("{path}/ vault ");
+        std::fs::create_dir(spaced)?;
+        std::fs::create_dir(spaced.trim_end())?;
+        let args = ["--wallets-quantity=1", &keyfile, spaced];
+        run(
+            false,
+            &[&["singlesig-batch-generate-export"], &OPTIONS[..], &args].concat(),
+        )?;
+        let files = std::fs::read_dir(spaced)?.collect::<Result<Vec<_>, _>>()?;
+        // The wallet and its public info
+        assert_eq!(files.len(), 2);
+        #[cfg(unix)]
+        for file in files {
+            use std::os::unix::fs::PermissionsExt;
+            let public = file.path().extension().is_some();
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(mode == 0o600, !public, "{file:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_is_private_and_its_public_info_isnt() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wallet = dir.path().join("2026.12").display().to_string();
+        let missing = dir.path().join("missing/wallet").display().to_string();
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let args = [&["singlesig-generate", &keyfile], &OPTIONS[..]].concat();
+        let error = error_of(&[&args[..], &[&missing]].concat());
+        assert!(error.contains("There is no directory"), "{error}");
+        let public_info = format!("{wallet}_pub.json");
+        std::fs::write(&public_info, "of another wallet")?;
+        let error = error_of(&[&args[..], &[&wallet]].concat());
+        assert!(error.contains("already exists"), "{error}");
+        assert!(!Path::new(&wallet).exists());
+        std::fs::remove_file(&public_info)?;
+        run(false, &[&args[..], &[&wallet]].concat())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let default = dir.path().join("default");
+            std::fs::write(&default, "")?;
+            let mode = |path: &Path| std::fs::metadata(path).map(|m| m.permissions().mode());
+            assert_eq!(mode(Path::new(&wallet))? & 0o777, 0o600);
+            assert_eq!(mode(Path::new(&public_info))?, mode(&default)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn files_of_earlier_versions_open_with_the_same_addresses() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let output = dir.path().join("public.json");
+        for (open, name, addresses_in) in [
+            ("singlesig-open", "v0.1.0-singlesig", "v0.1.0-singlesig"),
+            ("multisig-open", "v0.1.0-multisig", "v0.1.0-multisig"),
+            ("multisig-open", "v0.1.0-multisig.json", "v0.1.0-multisig"),
+            (
+                "singlesig-open",
+                "v0.2.0-rc9-compact-singlesig",
+                "v0.2.0-rc9-compact-singlesig",
+            ),
+            (
+                "multisig-open",
+                "v0.2.0-rc9-compact-multisig",
+                "v0.2.0-rc9-compact-multisig",
+            ),
+        ] {
+            let wallet = format!("{WALLETS}/{name}");
+            let export = [
+                "export-public-info",
+                "--quantity=3",
+                output.to_str().unwrap(),
+            ];
+            run(
+                false,
+                &[&[open, &keyfile], &OPTIONS[..], &[&wallet], &export].concat(),
+            )
+            .with_context(|| name)?;
+            let expected = addresses(Path::new(&format!("{WALLETS}/{addresses_in}.json")))?;
+            assert_eq!(addresses(&output)?, expected, "{name}");
+            std::fs::remove_file(&output)?;
+        }
+        // The public info of a v0.1.0 wallet can join a new multisig
+        let (term, theme) = get_term_theme(true);
+        let secp = get_secp(&mut rand::rng());
+        let public_info = PathBuf::from(format!("{WALLETS}/v0.1.0-singlesig.json"));
+        let segwit = Some(ScriptType::SegwitNative);
+        let inputs = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &public_info)?;
+        assert_eq!(inputs.receiving_descriptors.len(), 1);
+        Ok(())
+    }
+
+    /// Like a raw drive, the pipe goes on after the wallet, and can't be read twice.
+    #[cfg(unix)]
+    #[test]
+    fn wallets_open_from_an_endless_pipe() -> anyhow::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        for (open, name) in [
+            ("singlesig-open", "v0.2.0-rc9-compact-singlesig"),
+            ("multisig-open", "v0.2.0-rc9-compact-multisig"),
+        ] {
+            let [pipe, output] =
+                ["pipe", "public.json"].map(|n| dir.path().join(format!("{open}{n}")));
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+            assert!(made.success());
+            let wallet = std::fs::read(format!("{WALLETS}/{name}"))?;
+            let to = pipe.clone();
+            let writer = std::thread::spawn(move || -> std::io::Result<()> {
+                let mut to = std::fs::OpenOptions::new().write(true).open(to)?;
+                to.write_all(&wallet)?;
+                loop {
+                    to.write_all(&[7; 1 << 16])?;
+                }
+            });
+            let [pipe, export_to] = [&pipe, &output].map(|p| p.to_str().unwrap());
+            let export = ["export-public-info", "--quantity=3", export_to];
+            run(
+                false,
+                &[&[open, &keyfile], &OPTIONS[..], &[pipe], &export].concat(),
+            )?;
+            let error = writer.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            let expected = addresses(Path::new(&format!("{WALLETS}/{name}.json")))?;
+            assert_eq!(addresses(&output)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unusable_quantities_are_refused() {
+        for (args, says) in [
+            (
+                "singlesig-batch-generate-export --keyfile=Cargo.toml --wallets-quantity=0",
+                "no wallet to generate",
+            ),
+            (
+                "singlesig-generate --addresses-quantity=200001 new",
+                "200001",
+            ),
+            (
+                "singlesig-open wallet export-public-info --quantity=200001",
+                "200001",
+            ),
+        ] {
+            let error = error_of(&args.split(' ').collect::<Vec<_>>());
+            assert!(error.contains(says), "{args}: {error}");
+        }
+    }
+
+    /// Earlier versions accepted keys without /<0;1>/*, whose change goes to the receiving address.
+    #[test]
+    fn a_non_duress_file_is_never_silently_left_out() {
+        let args = ["wallet", "export-public-info", "public", "non_duress"];
+        let error = error_of(&[&["singlesig-open"], &args[..]].concat());
+        assert!(error.contains("needs --enable-duress-wallet"), "{error}");
+    }
+
+    #[test]
+    fn a_multisig_that_cant_be_created_anymore_still_opens() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keyfile = format!("--keyfile={WALLETS}/keyfile.txt");
+        let name = format!("{WALLETS}/v0.2.0-rc9-one-address-multisig");
+        let output = |name| dir.path().join(name).display().to_string();
+        let [new, public_info] = ["new", "public.json"].map(output);
+        let open = |wallet: &str, args: &[&str]| {
+            let open = [&["multisig-open", &keyfile], &OPTIONS[..], &[wallet]].concat();
+            run(false, &[&open, args].concat())
+        };
+        let compact = format!("{WALLETS}/v0.2.0-rc9-one-address-compact-multisig");
+        let reencode = [&["reencode", &keyfile], &OPTIONS[..], &[&new]].concat();
+        open(&compact, &reencode)?;
+        // Whoever has only the public info could sign with it, if another key has both paths
+        let json = format!("{name}.json");
+        for wallet in [&name, &new, &json] {
+            open(
+                wallet,
+                &["export-public-info", "--quantity=3", &public_info],
+            )?;
+            let expected = addresses(Path::new(&json))?;
+            assert_eq!(addresses(Path::new(&public_info))?, expected);
+            std::fs::remove_file(&public_info)?;
+        }
+        // The public info isn't authenticated, so someone may have changed the keys of the change
+        let read = |path: &str| -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        };
+        let mut changed = read(&format!("{WALLETS}/v0.1.0-multisig.json"))?;
+        let change = "change_output_descriptor";
+        changed[change] = read(&json)?[change].take();
+        std::fs::write(&public_info, changed.to_string())?;
+        let error = open(&public_info, &["show-secrets"]).unwrap_err();
+        assert!(error.to_string().contains("may have been tampered with"));
+        Ok(())
     }
 }

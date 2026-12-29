@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, bail, ensure};
 use bip39::Mnemonic;
@@ -46,7 +50,7 @@ pub mod wallet_export;
 
 pub use {
     anyhow, bip39, bitcoin, blake3, env_logger, hex, itertools, log, miniscript, rand, rand_core,
-    rayon, secrecy, serde, serde_json,
+    rayon, secrecy, serde, serde_json, zeroize,
 };
 
 pub struct PaddingParams {
@@ -93,12 +97,10 @@ pub struct CiphertextPadder {
 
 impl CiphertextPadder {
     pub fn pad(self, ciphertext: &mut Vec<u8>) -> anyhow::Result<()> {
-        if let Some(base_padding_bytes) = self.base_padding_bytes {
-            anyhow::ensure!(
-                ciphertext.len() <= MINIMUM_CIPHERTEXT_SIZE_BYTES,
-                "Pre padded ciphertext size {} is already greater than {MINIMUM_CIPHERTEXT_SIZE_BYTES}",
-                ciphertext.len()
-            );
+        // A multisig with many keys can already be larger
+        if let Some(base_padding_bytes) = self.base_padding_bytes
+            && ciphertext.len() < MINIMUM_CIPHERTEXT_SIZE_BYTES
+        {
             ciphertext.extend_from_slice(&base_padding_bytes);
             anyhow::ensure!(
                 ciphertext.len() >= MINIMUM_CIPHERTEXT_SIZE_BYTES,
@@ -300,9 +302,9 @@ pub fn ms_ddpk_to_dpks(
                     ensure!(n == total, "expected total keys to be {total} but got {n}");
                     Ok(dpks.pks().iter().cloned().collect())
                 }
-                _other => bail!("Expected sorted multi Wsh, got {descriptors:?}"),
+                _other => bail!("Expected sorted multi Wsh"),
             },
-            other => bail!("Expected Wsh script type, got {other:?}"),
+            _ => bail!("Expected Wsh script type"),
         },
     }
 }
@@ -322,7 +324,6 @@ pub fn generate_encrypted_encoded_multisig_wallet(
     encrypted_wallet_version: EncryptedWalletVersion,
     secp: &Secp256k1<All>,
 ) -> anyhow::Result<Vec<u8>> {
-    encrypted_wallet_version.ensure_matches(network, script_type)?;
     // Compact files drop the signers and network, so check them for both formats
     let wallet_description = MultiSigWalletDescriptionV0::generate_from_dpks(
         inputs,
@@ -331,6 +332,35 @@ pub fn generate_encrypted_encoded_multisig_wallet(
         script_type,
     )
     .context("failure generating wallet")?;
+    encrypt_encode_multisig_wallet(
+        wallet_description,
+        key,
+        header_key,
+        salt,
+        nonce,
+        header_nonce,
+        padder,
+        encrypted_wallet_version,
+        secp,
+    )
+}
+
+/// Writes a wallet that is already open, even one with a
+/// [cosigner problem](MultiSigWalletDescriptionV0::cosigner_problem).
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_encode_multisig_wallet(
+    wallet_description: MultiSigWalletDescriptionV0,
+    key: &SecretBox<[u8; KEY_SIZE]>,
+    header_key: SecretBox<[u8; KEY_SIZE]>,
+    salt: [u8; SALT_SIZE],
+    nonce: [u8; NONCE_SIZE],
+    header_nonce: [u8; NONCE_SIZE],
+    padder: CiphertextPadder,
+    encrypted_wallet_version: EncryptedWalletVersion,
+    secp: &Secp256k1<All>,
+) -> anyhow::Result<Vec<u8>> {
+    encrypted_wallet_version
+        .ensure_matches(wallet_description.network, wallet_description.script_type)?;
     wallet_description.ensure_derivable(secp)?;
     let serialized = match encrypted_wallet_version.compact_params() {
         None => {
@@ -349,7 +379,7 @@ pub fn generate_encrypted_encoded_multisig_wallet(
             debug!("Creating compact wallet");
             let inputs = wallet_description.inputs;
             let wallet = MultiSigCompactWalletDescriptionV0::new(
-                configuration,
+                wallet_description.configuration,
                 inputs.receiving_descriptors,
                 inputs.change_descriptors,
             )?;
@@ -418,6 +448,31 @@ pub fn parse_keyfiles_paths(keyfiles: &[String]) -> anyhow::Result<Vec<PathBuf>>
     }
 }
 
+/// Refuses to create a file inside a directory of keyfiles, because it would be taken for another
+/// keyfile the next time and the wallet wouldn't open.
+pub fn ensure_outside_keyfiles(keyfiles: &[String], output: &Path) -> anyhow::Result<()> {
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // Without its directory the file can't be created anyway
+    let Ok(parent) = parent.canonicalize() else {
+        return Ok(());
+    };
+    for keyfile in keyfiles {
+        for entry in walkdir::WalkDir::new(keyfile).follow_links(true) {
+            // A drive with keyfiles may be gone since the wallet was opened. That can't stop a save
+            let Ok(entry) = entry else { continue };
+            ensure!(
+                !entry.file_type().is_dir()
+                    || entry.path().canonicalize().ok().as_ref() != Some(&parent),
+                "{output:?} is inside the keyfile directory {keyfile:?}, so it would become a keyfile and the wallet wouldn't open anymore. Save it to another directory"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub const MAX_BASE_PADDING_BYTES: usize = 2000;
 pub const MINIMUM_CIPHERTEXT_SIZE_BYTES: usize = 1200;
 
@@ -471,25 +526,22 @@ impl MultisigInputs {
     }
 
     // return quantity of new descriptors added
+    // changes nothing if there are none, or in case of an error
     pub fn merge(&mut self, other: MultisigInputs) -> anyhow::Result<u32> {
-        let mut receiving_added = 0;
-        let mut change_added = 0;
-        for v in other.receiving_descriptors {
-            if self.receiving_descriptors.insert(v) {
-                receiving_added += 1;
-            }
-        }
-        for v in other.change_descriptors {
-            if self.change_descriptors.insert(v) {
-                change_added += 1;
-            }
-        }
-        self.signers.extend(other.signers);
+        let new = |ours: &HashSet<_>, theirs: &HashSet<_>| theirs.difference(ours).count();
+        let receiving_added = new(&self.receiving_descriptors, &other.receiving_descriptors);
+        let change_added = new(&self.change_descriptors, &other.change_descriptors);
         anyhow::ensure!(
             change_added == receiving_added,
             "Expected change descriptor added {change_added} to be the same as receiving descriptor added {receiving_added}"
         );
-        Ok(receiving_added)
+        if receiving_added > 0 {
+            self.receiving_descriptors
+                .extend(other.receiving_descriptors);
+            self.change_descriptors.extend(other.change_descriptors);
+            self.signers.extend(other.signers);
+        }
+        Ok(receiving_added.try_into()?)
     }
 }
 
@@ -507,7 +559,34 @@ mod tests {
         let input1_ = MultisigInputs { change_descriptors: [DescriptorPublicKey::from_str("[0367a450/48'/0'/0'/2']xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2/1/*")?].into(), receiving_descriptors: [DescriptorPublicKey::from_str("[0367a450/48'/0'/0'/2']xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2/0/*")?].into(), signers: vec![] };
         let mut i = MultisigInputs::default();
         assert_eq!(1, i.merge(input1)?);
-        assert_eq!(0, i.merge(input1_)?);
+        assert_eq!(0, i.merge(input1_.clone())?);
+        // Neither a wallet with nothing new nor a refused one leaves anything behind
+        let secp = random_generation_utils::get_secp(&mut rand::rng());
+        let mnemonic = bip39::Mnemonic::from_entropy(&[0; 16])?;
+        let signer = SingleSigWalletDescriptionV0::generate(
+            Arc::new(Secret::from(Box::new(mnemonic))),
+            &None,
+            Network::Bitcoin,
+            ScriptType::SegwitNative,
+            &secp,
+        )?;
+        let duplicate = MultisigInputs {
+            signers: vec![signer.clone()],
+            ..input1_.clone()
+        };
+        assert_eq!(0, i.merge(duplicate)?);
+        let half_new = MultisigInputs {
+            receiving_descriptors: [signer.receiving_multisig_public_descriptor()].into(),
+            signers: vec![signer],
+            ..input1_
+        };
+        assert!(i.merge(half_new).is_err());
+        let sizes = [
+            i.receiving_descriptors.len(),
+            i.change_descriptors.len(),
+            i.signers.len(),
+        ];
+        assert_eq!(sizes, [1, 1, 0]);
         Ok(())
     }
 }

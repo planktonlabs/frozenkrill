@@ -1,0 +1,44 @@
+{
+  "wallet": "frozenkrill",
+  "version": 0,
+  "sigtype": "singlesig",
+  "master_fingerprint": "e7178d73",
+  "singlesig_xpub": "vpub5ZJ1VoAi5RJrvXDqXEp4mGYudUPeAkZcXaPfWDtpTJYd2VNQyGD8xAmJr2UWuFEumi5qXHPXkPLSLccXfWBRoTe4hTpB3aXgPB2XyfbtmmN",
+  "singlesig_derivation_path": "84'/1'/0'",
+  "multisig_xpub": "Vpub5n7GrNF4FkGnKcVQzBzqKDWtnRfWKgTSC2Ju8ohn5hPaATAoNLmnLJeY6cERfPErTNEp6NuBtVqmH5DKxuq2a9uLKAyKuG29pRPcuToTFFd",
+  "multisig_derivation_path": "48'/1'/0'/2'",
+  "singlesig_receiving_output_descriptor": "wpkh([e7178d73/84'/1'/0']tpubDDLAdNLE64MGtunve9NQPN5HJXnC3P3fuS2QRZjjZE4GsyfaYoPMLjkR8UUURZVzNtrMdp6XCosaoNLGVkrhHNTZVjxKtvptWakEWsGm5a1/0/*)#0qwyed9u",
+  "singlesig_change_output_descriptor": "wpkh([e7178d73/84'/1'/0']tpubDDLAdNLE64MGtunve9NQPN5HJXnC3P3fuS2QRZjjZE4GsyfaYoPMLjkR8UUURZVzNtrMdp6XCosaoNLGVkrhHNTZVjxKtvptWakEWsGm5a1/1/*)#75t9yc4y",
+  "multisig_receiving_output_descriptor_key": "[e7178d73/48'/1'/0'/2']tpubDFFLrhg8hRkpsRu8AS6C7EhTjh1nyxFuFcHy8tH9or4pPku4BUZidkmiaMGudGH2q5wMLKc4ThzQcfKJVwMLuacAGz15MCrN46qSrkh6Tbj/0/*",
+  "multisig_change_output_descriptor_key": "[e7178d73/48'/1'/0'/2']tpubDFFLrhg8hRkpsRu8AS6C7EhTjh1nyxFuFcHy8tH9or4pPku4BUZidkmiaMGudGH2q5wMLKc4ThzQcfKJVwMLuacAGz15MCrN46qSrkh6Tbj/1/*",
+  "script_type": "segwit-native",
+  "network": "testnet",
+  "receiving_addresses": [
+    {
+      "address": "tb1qqk3nt00hpylq3z75484ns3yxtkyjg0y46e3y07",
+      "derivation_path": "84'/1'/0'/0/0"
+    },
+    {
+      "address": "tb1qfrpwp2p6079th6a584r7w6lh9rvmuvxv8red6e",
+      "derivation_path": "84'/1'/0'/0/1"
+    },
+    {
+      "address": "tb1q6mh5u8hjsjqqpzmv3sqs6gunm7yfdxrk0c0xl9",
+      "derivation_path": "84'/1'/0'/0/2"
+    }
+  ],
+  "change_addresses": [
+    {
+      "address": "tb1q2k4478j6wcraln76h807h4pcz5x9vs7xfszfys",
+      "derivation_path": "84'/1'/0'/1/0"
+    },
+    {
+      "address": "tb1qurkwys73cc0p9n0huj0mcmcr7q3ujegmdxz5en",
+      "derivation_path": "84'/1'/0'/1/1"
+    },
+    {
+      "address": "tb1qchsnn4wwtzv2n0jjgq03llr2crgnzmmz6pmyvd",
+      "derivation_path": "84'/1'/0'/1/2"
+    }
+  ]
+}

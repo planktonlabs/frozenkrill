@@ -4,7 +4,7 @@ use std::{collections::HashSet, str::FromStr, sync::Arc};
 use bitcoin::{
     Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, VarInt,
     absolute::LockTime,
-    bip32::{DerivationPath, Xpriv, Xpub},
+    bip32::{ChildNumber, DerivationPath, Xpriv, Xpub},
     consensus::{Decodable, Encodable, serialize},
     psbt::{
         Input,
@@ -614,14 +614,16 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
         input.tap_internal_key = other.tap_internal_key;
         input.tap_key_origins = other.tap_key_origins.clone();
     };
-    type Lie<'a> = (&'static str, Box<dyn Fn(&mut Input) + 'a>);
+    type Lie<'a> = (&'static str, &'static str, Box<dyn Fn(&mut Input) + 'a>);
     let lies: [Lie; 8] = [
         (
             "another of our keys",
+            "its Taproot internal key doesn't match the output",
             Box::new(|i| use_origins_of(i, &ours_at_0)),
         ),
         (
             "a foreign key claimed as ours",
+            "its Taproot internal key doesn't match the output",
             Box::new(|i| {
                 let origin = i.tap_key_origins.values().next().unwrap().clone();
                 use_origins_of(i, &theirs);
@@ -630,6 +632,7 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
         ),
         (
             "our key at another path",
+            "the wallet has another key than",
             Box::new(|i| {
                 let other = ours_at_0.tap_key_origins.values().next().unwrap().clone();
                 *i.tap_key_origins.values_mut().next().unwrap() = other;
@@ -637,28 +640,44 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
         ),
         (
             "a merkle root",
+            "its Taproot internal key doesn't match the output",
             Box::new(|i| i.tap_merkle_root = Some(TapNodeHash::all_zeros())),
         ),
         (
             "a script-path key",
+            "the PSBT doesn't include it as a BIP 342 script",
             Box::new(|i| {
                 let (leaves, _) = i.tap_key_origins.values_mut().next().unwrap();
                 leaves.push(TapLeafHash::all_zeros());
             }),
         ),
-        ("no internal key", Box::new(|i| i.tap_internal_key = None)),
-        ("no key origin", Box::new(|i| i.tap_key_origins.clear())),
+        (
+            "no internal key",
+            "isn't the Taproot internal key",
+            Box::new(|i| i.tap_internal_key = None),
+        ),
+        (
+            "no key origin",
+            "doesn't have the origin of its key",
+            Box::new(|i| i.tap_key_origins.clear()),
+        ),
         (
             "a path too deep to derive",
+            "at the path 0/0/0/0/0/0/0/0/0/0/...",
             Box::new(|i| {
                 let (_, (_, path)) = i.tap_key_origins.values_mut().next().unwrap();
-                *path = vec![bitcoin::bip32::ChildNumber::from(0); 256].into();
+                *path = vec![ChildNumber::from(0); 256].into();
             }),
         ),
     ];
-    for (name, lie) in lies {
+    for (name, says, lie) in lies {
         let mut psbt = honest.clone();
         lie(&mut psbt.inputs[1]);
+        let preview = SigningPsbt::from_bytes(&psbt.serialize())?.preview(&wallet, &secp)?;
+        assert_eq!((preview.signed, preview.notes.len()), (1, 1), "{name}");
+        let note = &preview.notes[0];
+        assert!(note.starts_with("Input 1 can't be signed: "), "{note}");
+        assert!(note.contains(says), "{name}: {note}");
         assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 1, "{name}");
         assert_eq!(signed_inputs(&psbt), [true, false], "{name}");
     }
@@ -681,6 +700,77 @@ fn taproot_signs_only_keys_proven_to_be_ours() -> anyhow::Result<()> {
         wallet.sign_psbt(&mut psbt, &secp)?;
         assert_eq!(signed_inputs(&psbt), [true, ours]);
     }
+    Ok(())
+}
+
+#[test]
+fn preview_tells_what_the_wallet_would_sign() -> anyhow::Result<()> {
+    let secp = get_secp(&mut rand::rng());
+    let ours = wallet(SEEDS[0], &secp)?;
+    let own = ours.receiving_singlesig_output_descriptor()?.into();
+    let stranger = wallet(SEEDS[1], &secp)?;
+    let theirs = stranger.receiving_singlesig_output_descriptor()?.into();
+    let multisig = multisig_of(ScriptType::SegwitNative, &[], &secp)?;
+    let coins = [
+        (&own, 0),
+        (&own, 1),
+        (&own, 2),
+        (&theirs, 0),
+        (&multisig.receiving_descriptor, 0),
+    ];
+    let mut psbt = spend_from(&coins, (foreign_script(1), 90_000_000))?;
+    psbt.inputs[1].bip32_derivation.clear();
+    let (_, path) = psbt.inputs[2].bip32_derivation.values_mut().next().unwrap();
+    *path = "84'/1'/0'/0/7".parse()?;
+    let mut request = SigningPsbt::from_bytes(&psbt.serialize())?;
+    let says = [
+        "Input 1 can't be signed: the PSBT doesn't have the origin".to_string(),
+        "Input 2 can't be signed: the wallet has another key than".into(),
+        format!(
+            "Input 3 can't be signed: it needs a key of {}",
+            stranger.master_fingerprint
+        ),
+        "Input 4 doesn't spend one of this wallet's own addresses".into(),
+    ];
+    for added in [2, 0] {
+        let preview = request.preview(&ours, &secp)?;
+        assert_eq!((preview.signed, preview.added), (2, added));
+        assert_eq!(preview.notes.len(), says.len());
+        for (note, says) in preview.notes.iter().zip(&says) {
+            assert!(note.starts_with(says), "{note}");
+        }
+        let signed = signed_inputs(request.as_psbt());
+        assert_eq!(signed, [added == 0, false, false, false, added == 0]);
+        request.sign(&ours, &secp)?;
+    }
+    // The multisig signs none but its own coins
+    let multisig = multisig_of(ScriptType::SegwitNative, &[0, 1], &secp)?;
+    let preview = request.preview(&multisig, &secp)?;
+    assert_eq!((preview.signed, preview.added), (2, 1));
+    assert_eq!(
+        preview.notes[0],
+        "Input 0 can't be signed: it doesn't belong to the opened wallet"
+    );
+    psbt.inputs[4].bip32_derivation.clear();
+    let preview = SigningPsbt::from_bytes(&psbt.serialize())?.preview(&multisig, &secp)?;
+    assert_eq!(
+        preview.notes[4],
+        "Input 4 can't be signed: the PSBT names no key of this wallet for it"
+    );
+    // Endless problems would push the outputs off the screen
+    let endless: DerivationPath = vec![ChildNumber::from(0); 10_000].into();
+    for i in 1..=9 {
+        let key = SecretKey::from_slice(&[i; 32])?.public_key(&secp);
+        let origin = (ours.master_fingerprint, endless.clone());
+        psbt.inputs[0].bip32_derivation.insert(key, origin);
+    }
+    let preview = SigningPsbt::from_bytes(&psbt.serialize())?.preview(&ours, &secp)?;
+    let note = &preview.notes[0];
+    assert!(note.starts_with("Input 0 lacks a signature: the path 0/0/"));
+    assert!(
+        note.ends_with("and 6 more problems") && note.len() < 600,
+        "{note}"
+    );
     Ok(())
 }
 
@@ -2122,6 +2212,153 @@ fn test_multisig_change_is_proven_by_derivation() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Someone replaced the key of the third signer, but only for the change.
+#[test]
+fn change_of_other_signers_is_refused_or_never_shown() -> anyhow::Result<()> {
+    type Wallet = MultiSigWalletDescriptionV0;
+    let secp = get_secp(&mut rand::rng());
+    let loaded = wallet(SEEDS[0], &secp)?;
+    let real = multisig_of(ScriptType::SegwitNative, &[], &secp)?;
+    let [replaced, theirs] = [
+        SEEDS[2],
+        "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+    ]
+    .map(|seed| wallet(seed, &secp).map(|w| w.change_multisig_public_descriptor()));
+    let (replaced, theirs) = (replaced?.to_string(), theirs?.to_string());
+    let change = real
+        .change_descriptor
+        .to_string()
+        .replace(&replaced, &theirs);
+    let change = OutputDescriptor::from_str(change.split('#').next().unwrap())?;
+    let psbt = change_candidates(&change, &real.receiving_descriptor)?;
+    let open = |open: fn(_, _, _, _, _, _) -> anyhow::Result<Wallet>| {
+        open(
+            vec![loaded.clone()],
+            real.receiving_descriptor.clone(),
+            change.clone(),
+            real.configuration,
+            real.network,
+            real.script_type,
+        )
+    };
+    let says = "don't have the same signers";
+    let refused = open(Wallet::generate_from_ddpks).err().unwrap();
+    assert!(refused.to_string().contains(says));
+    // An encrypted file of an earlier version still opens
+    let reopened = open(Wallet::reopen_from_ddpks)?;
+    assert!(reopened.cosigner_problem().unwrap().contains(says));
+    assert!(reopened.has_different_signers());
+    assert_eq!(reopened.find_change_indexes(&psbt, &secp)?, [None; 6]);
+    Ok(())
+}
+
+/// Earlier versions created SegWit multisigs with keys like these, and could sign with the others.
+/// The public info of any multisig can also have other paths, which hide the change.
+#[test]
+fn multisigs_with_refused_keys_still_open_and_sign() -> anyhow::Result<()> {
+    type Wallet = MultiSigWalletDescriptionV0;
+    let secp = get_secp(&mut rand::rng());
+    let (segwit, taproot) = (ScriptType::SegwitNative, ScriptType::Taproot);
+    // The paths of the keys of the other two signers, where C is the account of the last one
+    for (script_type, receiving, change, says, knows_its_change) in [
+        (
+            segwit,
+            ["B/0/*", "C"],
+            ["B/1/*", "C"],
+            "is the same for",
+            false,
+        ),
+        (
+            taproot,
+            ["B/0/*", "C"],
+            ["B/1/*", "C"],
+            "is the same for",
+            false,
+        ),
+        (
+            segwit,
+            ["B/0/*", "MAINNET/0/*"],
+            ["B/1/*", "MAINNET/1/*"],
+            "has the coin type 0'",
+            true,
+        ),
+        (
+            segwit,
+            ["B/0/*", "C/0/*"],
+            ["B/1/*", "C/7/*"],
+            "doesn't end with /1/*",
+            false,
+        ),
+        (
+            taproot,
+            ["B/0/*", "C/0/*"],
+            ["B/1/*", "C/7/*"],
+            "doesn't end with /1/*",
+            false,
+        ),
+        (
+            segwit,
+            ["B/0/*", "C/5/0/*"],
+            ["B/1/*", "C/6/1/*"],
+            "differ in more than the last step",
+            false,
+        ),
+        // One signer with two branches of the same key
+        (
+            segwit,
+            ["C/0/0/*", "C/1/0/*"],
+            ["C/0/1/*", "C/1/1/*"],
+            "doesn't end with",
+            true,
+        ),
+    ] {
+        let real = multisig_of(script_type, &[], &secp)?;
+        let signer = wallet_of(SEEDS[0], script_type, &secp)?;
+        let [second, account] = [SEEDS[1], SEEDS[2]].map(|seed| {
+            let signer = wallet_of(seed, script_type, &secp).unwrap();
+            let key = signer.receiving_multisig_public_descriptor().to_string();
+            key.strip_suffix("/0/*").unwrap().to_owned()
+        });
+        let mainnet = account.replace("/48'/1'/", "/48'/0'/");
+        let edited = |descriptor: &OutputDescriptor, branch, to: [&str; 2]| {
+            let [to_second, to_last] = to.map(|key| match key.split_at(1) {
+                ("B", path) => format!("{second}{path}"),
+                ("C", path) => format!("{account}{path}"),
+                _ => key.replace("MAINNET", &mainnet),
+            });
+            let text = descriptor.to_string();
+            let text = text.replace(&format!("{account}/{branch}/*"), &to_last);
+            let text = text.replace(&format!("{second}/{branch}/*"), &to_second);
+            OutputDescriptor::from_str(text.split('#').next().unwrap())
+        };
+        let receiving = edited(&real.receiving_descriptor, 0, receiving)?;
+        let change = edited(&real.change_descriptor, 1, change)?;
+        let open = |open: fn(_, _, _, _, _, _) -> anyhow::Result<Wallet>| {
+            open(
+                vec![signer.clone()],
+                receiving.clone(),
+                change.clone(),
+                real.configuration,
+                real.network,
+                real.script_type,
+            )
+        };
+        let refused = open(Wallet::generate_from_ddpks).err().unwrap();
+        assert!(refused.to_string().contains(says), "{says}: {refused}");
+        let wallet = open(Wallet::reopen_from_ddpks)?;
+        assert!(!wallet.has_different_signers(), "{says}");
+        assert_eq!(wallet.cosigner_problem().is_none(), knows_its_change);
+        let mut psbt = spend_from(
+            &[(&receiving, 0)],
+            (change.at_derivation_index(0)?.script_pubkey(), 1000),
+        )?;
+        let found = wallet.find_change_indexes(&psbt, &secp)?;
+        assert_eq!(found, [knows_its_change.then_some(0)], "{says}");
+        assert_eq!(wallet.sign_psbt(&mut psbt, &secp)?, 1, "{says}");
+    }
+    Ok(())
+}
+
 #[test]
 fn bip370_vectors() -> anyhow::Result<()> {
     for line in include_str!("fixtures/bip370.tsv")
@@ -2269,6 +2506,37 @@ fn v2_rejects_malformed_maps() -> anyhow::Result<()> {
         error.to_string().contains("depth does not match"),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn v0_refuses_what_other_readers_would_take_differently() -> anyhow::Result<()> {
+    let base = spend(
+        vec![(foreign_script(1), 1000)],
+        vec![(foreign_script(2), 900)],
+    )?;
+    let error = |bytes: &[u8]| match SigningPsbt::from_bytes(bytes) {
+        Ok(_) => "accepted".into(),
+        Err(e) => format!("{e:#}"),
+    };
+    assert_eq!(error(&base.serialize()), "accepted");
+    let longer = error(&[&base.serialize()[..], &[0]].concat());
+    assert!(longer.contains("extra data"), "{longer}");
+    let field = |type_value| {
+        let key = Key {
+            type_value,
+            key: vec![],
+        };
+        (key, vec![1])
+    };
+    let [mut global, mut input, mut output] = [base.clone(), base.clone(), base];
+    global.unknown.extend([field(0x04)]);
+    input.inputs[0].unknown.extend([field(0x12)]);
+    output.outputs[0].unknown.extend([field(0x03)]);
+    for psbt in [global, input, output] {
+        let mixed = error(&psbt.serialize());
+        assert!(mixed.contains("is only for version 2"), "{mixed}");
+    }
     Ok(())
 }
 

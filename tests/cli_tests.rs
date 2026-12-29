@@ -130,7 +130,13 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         s.expect(Eof)?;
         assert!(wallet_path.exists());
         assert!(public_info_path.exists());
-        assert!(nonduress_public_info_path.exists());
+        // It reveals the hidden wallet
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&nonduress_public_info_path)?.permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
         let info = SinglesigJsonWalletPublicExportV0::from_path(&public_info_path)?;
         let non_duress_info =
             SinglesigJsonWalletPublicExportV0::from_path(&nonduress_public_info_path)?;
@@ -181,10 +187,12 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         let wallet_reencoded_path = temp.path().join("mywallet_reencoded");
         let mypassword_reencoded = "Super11Ultra&SAASD*()reencoded";
         let public_info_path_reencoded = temp.path().join("public_info_reencoded.json");
+        let non_duress_path_reencoded = temp.path().join("non_duress_reencoded.json");
         let mut s = run_cli(&[
             "--disable-internet-check",
             "--use-simple-theme",
             "singlesig-open",
+            "--enable-duress-wallet",
             "--difficulty",
             "easy",
             "--keyfile",
@@ -204,20 +212,28 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         send_password(&mut s, mypassword)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword)?;
+        s.expect("Enter a non duress seed password")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, mynonduresspassword)?;
 
         s.expect("Enter a new password to encrypt the wallet")?;
         s.expect("Password:")?;
         send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword_reencoded)?;
-        s.expect("Wallet saved to")?;
-        s.expect(Eof)?;
+        // Nothing tells that there is a non duress password
+        let saved = s.expect("Wallet saved to")?;
+        let end = s.expect(Eof)?;
+        let log = [saved.before(), end.before()].concat();
+        assert!(!String::from_utf8_lossy(&log).contains("duress"));
         assert!(wallet_reencoded_path.exists());
 
         let mut s = run_cli(&[
             "--disable-internet-check",
             "--use-simple-theme",
             "singlesig-open",
+            "--enable-duress-wallet",
             "--difficulty",
             "easy",
             "--keyfile",
@@ -225,11 +241,18 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
             wallet_reencoded_path.display().to_string().as_str(),
             "export-public-info",
             public_info_path_reencoded.display().to_string().as_str(),
+            non_duress_path_reencoded.display().to_string().as_str(),
         ])?;
         s.expect("Password:")?;
         send_password(&mut s, mypassword_reencoded)?;
         s.expect("Confirm password:")?;
         send_password(&mut s, mypassword_reencoded)?;
+        s.expect("Enter a non duress seed password")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Confirm password:")?;
+        send_password(&mut s, mynonduresspassword)?;
+        s.expect("Enter the non duress seed password again")?;
+        send_password(&mut s, mynonduresspassword)?;
         s.expect(Eof)?;
         assert!(public_info_path_reencoded.exists());
         let public_info_reencoded =
@@ -237,6 +260,12 @@ fn test_generate_open_singlesig() -> anyhow::Result<()> {
         assert_eq!(
             public_info_reencoded.to_string_pretty()?,
             info2.to_string_pretty()?
+        );
+        let non_duress_reencoded =
+            SinglesigJsonWalletPublicExportV0::from_path(&non_duress_path_reencoded)?;
+        assert_eq!(
+            non_duress_reencoded.to_string_pretty()?,
+            non_duress_info2.to_string_pretty()?
         );
     }
     Ok(())
@@ -329,7 +358,7 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
         send_password(&mut s, wrongpassword)?;
         s.expect("Enable duress feature for this wallet?")?;
         send(&mut s, "n")?;
-        s.expect("Got an error, try to open another file?")?;
+        s.expect("Got an error, try to open this file again?")?;
         send(&mut s, "y")?;
         for i in 0..3 {
             println!("---> Opening singlesig wallet {i} for multisig generation");
@@ -754,6 +783,9 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     fs::copy("docs/examples/wallet.fk", temp.path().join("wallet.fk"))?;
     let reencoded_path = temp.path().join("wallet_reencoded");
     let new_password = "Super11Ultra&ReencodeTest!";
+    let keys = temp.path().join("keys");
+    fs::create_dir(&keys)?;
+    fs::write(keys.join("a"), "a keyfile")?;
 
     let mut s = run_cli_in(
         Some(temp.path()),
@@ -780,9 +812,9 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     s.expect("Pick an option")?;
     send_line(&mut s, "jjjj")?;
     s.expect("Do you want to pick one or more keyfiles?")?;
-    send(&mut s, "n")?;
-    s.expect("Continue without a keyfile?")?;
     send(&mut s, "y")?;
+    s.expect("Select the keyfiles")?;
+    send_line(&mut s, " ")?;
     s.expect("What's the type of the encrypted file?")?;
     send_line(&mut s, "")?;
     s.expect("Where to save the reencoded wallet?")?;
@@ -803,8 +835,14 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
     send_password(&mut s, new_password)?;
     s.expect("Wallet saved to")?;
     s.expect("Select another action?")?;
-    send(&mut s, "n")?;
-    s.expect(Eof)?;
+    send(&mut s, "y")?;
+    s.expect("Pick an option")?;
+    send_line(&mut s, "j")?;
+    s.expect("Where to save the public info json?")?;
+    // Among the keyfiles of the new wallet, which wouldn't open anymore
+    send_line(&mut s, &("\x7f".repeat(300) + "keys/public.json"))?;
+    s.expect("is inside the keyfile directory")?;
+    drop(s);
     assert!(reencoded_path.exists());
 
     let exported_path = temp.path().join("public.json");
@@ -814,6 +852,8 @@ fn test_interactive_reencode_keeps_network_without_prompt() -> anyhow::Result<()
         "singlesig-open",
         "--difficulty",
         "easy",
+        "--keyfile",
+        keys.display().to_string().as_str(),
         reencoded_path.display().to_string().as_str(),
         "export-public-info",
         "--quantity",
@@ -984,7 +1024,12 @@ fn open_taproot_multisig(
     action: &[&str],
 ) -> anyhow::Result<Session> {
     println!("---> Opening {wallet} with signers {signers:?} for {action:?}");
-    let wallet = ["--keyfile", "a.json", wallet];
+    // Only the content of a keyfile matters
+    let keyfile = match dir.join("keys").is_dir() {
+        true => "keys",
+        false => "a.json",
+    };
+    let wallet = ["--keyfile", keyfile, wallet];
     let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
     let mut s = run_taproot(
         dir,
@@ -1278,29 +1323,62 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     b.expect(Eof)?;
     assert_eq!(witness_size(&dir.join("a1_signed.psbt"), 0)?, 1);
 
-    // Without the confirmation there are no nonces
+    // Without the confirmation there are no nonces. A coin that may be ours isn't called foreign
+    let mut unnamed = unsigned.clone();
+    let coin = OutputDescriptor::from_str(info["receiving_output_descriptor"].as_str().unwrap())?;
+    let mut utxo = unnamed.inputs[0].witness_utxo.clone().unwrap();
+    utxo.script_pubkey = coin.at_derivation_index(150)?.script_pubkey();
+    unnamed.inputs.push(Default::default());
+    unnamed.inputs[1].witness_utxo = Some(utxo);
+    unnamed.unsigned_tx.input.push(TxIn::default());
+    unnamed.unsigned_tx.input[1].previous_output.vout = 1;
+    save_psbt_file(&unnamed, &dir.join("unnamed.psbt"))?;
     let sign = ["sign-psbt", "--round1-psbt-output-file", "n1.psbt"];
     let mut s = open(
         "small",
         &["a"],
-        &[&sign[..], &["v0.psbt", "n2.psbt"]].concat(),
+        &[&sign[..], &["unnamed.psbt", "n2.psbt"]].concat(),
     )?;
+    s.expect("Not signing input 1: the PSBT names no key of this wallet for it")?;
     answer(
         &mut s,
         &[("Sign the transaction with the above outputs?", "n")],
     )?;
     s.expect(Eof)?;
+    unnamed.inputs.remove(0);
+    unnamed.unsigned_tx.input.remove(0);
+    save_psbt_file(&unnamed, &dir.join("unnamed1.psbt"))?;
+    let only = [&sign[..], &["unnamed1.psbt", "n2.psbt"]].concat();
+    let mut s = open("small", &["a"], &only)?;
+    s.expect("the PSBT names no key of this wallet for it")?;
+    s.expect("No input of this PSBT file could be matched to this wallet")?;
+    s.expect(Eof)?;
     assert!(!dir.join("n1.psbt").exists() && !dir.join("n2.psbt").exists());
 
     // The same with version 2, where one of the signers gets something else to sign
+    fs::create_dir(dir.join("keys"))?;
+    fs::copy(dir.join("a.json"), dir.join("keys/a"))?;
     let mut a = first_round("small", "a", "v2.psbt", "c1.psbt", "c2.psbt")?;
     let mut b = first_round(&public, "b", "c1.psbt", "d1.psbt", "d2.psbt")?;
     let mut cancelled = first_round(&public, "b", "c1.psbt", "e1.psbt", "e2.psbt")?;
     // The signature isn't lost if it can't be saved where it should be
     fs::write(dir.join("c2.psbt"), "something else")?;
     answer(&mut a, &[(NONCES, "d1.psbt\n")])?;
+    answer(&mut a, &[("Another place to save", "keys/c3.psbt\n")])?;
+    a.expect("is inside the keyfile directory")?;
+    // Like a drive with the keyfiles that was taken out
+    fs::remove_dir_all(dir.join("keys"))?;
     answer(&mut a, &[("Another place to save", "c3.psbt\n")])?;
     a.expect(Eof)?;
+    let signer = fs::read_to_string(dir.join("a.json"))?;
+    let signer: serde_json::Value = serde_json::from_str(&signer)?;
+    let signer = Xpub::from_str(signer["multisig_xpub"].as_str().unwrap())?.public_key;
+    let saved = SigningPsbt::open(&dir.join("c3.psbt"))?;
+    let fields = saved.as_psbt().inputs[0].unknown.keys();
+    // Of type PSBT_IN_MUSIG2_PARTIAL_SIG
+    let mut signatures = fields.filter(|field| field.type_value == 0x1c);
+    let signature = signatures.next().context("no partial signature")?;
+    assert!(signature.key.starts_with(&signer.serialize()) && signatures.next().is_none());
     let mut changed = SigningPsbt::open(&dir.join("d1.psbt"))?.as_psbt().clone();
     changed.unsigned_tx.output[0].value -= Amount::ONE_SAT;
     save_psbt_file(&changed, &dir.join("changed.psbt"))?;
@@ -1310,7 +1388,6 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
     answer(&mut cancelled, &[(NONCES, "\n")])?;
     cancelled.expect("The secret nonces were erased")?;
     cancelled.expect(Eof)?;
-    assert!(dir.join("c3.psbt").exists());
     assert!(!dir.join("d2.psbt").exists() && !dir.join("e2.psbt").exists());
 
     // Both signers in the same session need a single round
@@ -1637,6 +1714,101 @@ fn test_multisig_keys_are_checked_before_the_password() -> anyhow::Result<()> {
     s.expect("Can't derive the addresses of this multisig")?;
     s.expect(Eof)?;
     assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    Ok(())
+}
+
+// Runs the program itself, which the emulated ARM tests of the CI can't do
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn test_new_wallets_refuse_an_empty_password() -> frozenkrill_core::anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    for (name, key) in [
+        (
+            "1.txt",
+            "xpub6DkFAXWQ2dHxr7LX1ByDVebj6u3C5KSKTVXWkiVKb3tdYfh9t7FhXzvUVSxNSikoVTRb2bGjvYoW8PqYBReMeswi3megtqDwRCeVs3vxMeH",
+        ),
+        (
+            "2.txt",
+            "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2",
+        ),
+    ] {
+        std::fs::write(temp.path().join(name), format!("{key}/<0;1>/*"))?;
+    }
+    std::fs::write(temp.path().join("key"), "keyfile")?;
+    let run = |password: &str, args: &str| -> std::io::Result<(bool, String)> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_frozenkrill"))
+            .current_dir(temp.path())
+            .env("PASSWORD", password)
+            .arg("--disable-internet-check")
+            .args(args.split(' '))
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok((output.status.success(), log))
+    };
+
+    // A weak password only warns
+    let mut logs = String::new();
+    for args in [
+        "singlesig-generate --difficulty easy --keyfile key singlesig",
+        "multisig-generate --difficulty easy --keyfile key --encrypted-wallet-output-file multisig 2-of-2 1.txt 2.txt",
+    ] {
+        let (created, log) = run("wéak", args)?;
+        assert!(created, "{args}: {log}");
+        logs += &log;
+    }
+    let files = std::fs::read_dir(temp.path())?.count();
+    let mut accepted = Vec::new();
+    for args in [
+        "singlesig-generate --difficulty easy --keyfile key new1",
+        "multisig-generate --difficulty easy --keyfile key --encrypted-wallet-output-file new2 2-of-2 1.txt 2.txt",
+        "singlesig-batch-generate-export --difficulty easy --keyfile key --wallets-quantity 1 new3",
+        "singlesig-open --difficulty easy --keyfile key --password wéak singlesig reencode --password= --difficulty easy --keyfile key new4",
+        "multisig-open --difficulty easy --keyfile key --password wéak multisig reencode --password= --difficulty easy --keyfile key new5",
+    ] {
+        let (created, log) = run("", args)?;
+        if created {
+            accepted.push(args);
+        } else {
+            assert!(log.contains("empty password"), "{args}: {log}");
+        }
+    }
+    assert!(accepted.is_empty(), "accepted by {accepted:#?}");
+    // PASSWORD opens the wallet, but the password of the new file has to be asked for
+    for args in [
+        "singlesig-open --difficulty easy --keyfile key singlesig reencode --difficulty easy --keyfile key new6",
+        "multisig-open --difficulty easy --keyfile key multisig reencode --difficulty easy --keyfile key new7",
+    ] {
+        let (created, log) = run("wéak", args)?;
+        assert!(
+            !created && log.contains("failure reading password"),
+            "{args}: {log}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(temp.path())?.count(), files);
+    assert_eq!(logs.matches("password is very weak").count(), 2, "{logs}");
+    assert_eq!(logs.matches("PASSWORD environment").count(), 2, "{logs}");
+    assert_eq!(logs.matches("outside ASCII").count(), 2, "{logs}");
+    Ok(())
+}
+
+// Runs the program itself, which the emulated ARM tests of the CI can't do
+#[test]
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn test_failed_write_leaves_no_wallet() -> frozenkrill_core::anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("key"), "keyfile")?;
+    // A file size limit makes the write fail halfway, like a full disk
+    let output = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_frozenkrill"))
+        .args("--disable-internet-check singlesig-generate --difficulty easy --keyfile key --password weak --min-additional-padding-bytes 5000 --max-additional-padding-bytes 6000 wallet".split(' '))
+        .current_dir(temp.path())
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{log}");
+    assert!(log.contains("failure saving encrypted wallet"), "{log}");
+    assert!(!temp.path().join("wallet").exists(), "partial wallet left");
     Ok(())
 }
 

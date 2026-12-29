@@ -9,7 +9,6 @@ use frozenkrill_core::{
     parse_keyfiles_paths,
     rand_core::CryptoRng,
     secrecy::{SecretBox, SecretString},
-    wallet_description::read_decode_wallet,
 };
 
 use crate::{
@@ -17,7 +16,7 @@ use crate::{
     commands::{
         common::{
             ParsedWalletInputFile, PublicInfoInput, multisig::MultisigCoreOpenWalletParam,
-            try_open_as_json_input,
+            read_wallet_input, remember_picked_keyfiles,
         },
         interactive::get_ask_difficulty,
     },
@@ -100,9 +99,7 @@ pub(super) fn singlesig_interactive_open(
     password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     let (input_file_path, wallet_input) = ask_wallet_input_file(theme, term)?;
-    let ParsedWalletInputFile::Encrypted(encrypted_wallet) = wallet_input else {
-        bail!("Expected an encrypted wallet but got a different format: {wallet_input:?}")
-    };
+    let encrypted_wallet = wallet_input.into_encrypted()?;
     let keyfiles = if keyfiles.is_empty() {
         ask_for_keyfiles_open(theme, term)?
     } else {
@@ -168,6 +165,7 @@ pub(super) fn singlesig_interactive_open(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn multisig_interactive_open(
     theme: &dyn Theme,
     term: &Term,
@@ -176,6 +174,7 @@ pub(super) fn multisig_interactive_open(
     mut ic: impl InternetChecker,
     keyfiles: Vec<PathBuf>,
     difficulty: Option<KeyDerivationDifficulty>,
+    password: Option<Arc<SecretString>>,
 ) -> anyhow::Result<()> {
     ic.check()?;
     let (input_file_path, wallet_input) = ask_wallet_input_file(theme, term)?;
@@ -189,7 +188,7 @@ pub(super) fn multisig_interactive_open(
             let difficulty = get_ask_difficulty(theme, term, difficulty)?;
             MultisigCoreOpenWalletParam::Encrypted {
                 input_wallet: encrypted_wallet,
-                password: None,
+                password,
                 keyfiles,
                 difficulty,
             }
@@ -291,8 +290,8 @@ pub(crate) fn ask_for_keyfiles_open(
                     return Ok(Vec::new());
                 }
             } else {
-                let keyfiles = parse_keyfiles_paths(&chosen_files)?;
-                return Ok(keyfiles);
+                remember_picked_keyfiles(&chosen_files);
+                return parse_keyfiles_paths(&chosen_files);
             }
         }
     } else {
@@ -324,24 +323,18 @@ pub(crate) fn ask_wallet_input_file(
             .interact_on(term)?;
         let file = handle_input_path(&files[file])?.into_owned();
         debug!("Will try to open {file:?}");
-        let json_result = try_open_as_json_input(&file);
-        match json_result {
-            Ok(result) => return Ok((file, ParsedWalletInputFile::PublicInfo(result))),
-            Err(json_error) => match read_decode_wallet(&file) {
-                Ok(w) => return Ok((file, ParsedWalletInputFile::Encrypted(w))),
-                Err(e) => {
-                    eprintln!("Error reading wallet as encrypted: {e} and as json: {json_error}");
-                    if !dialoguer::Confirm::with_theme(theme)
-                        .with_prompt(
-                            "The selected file is invalid, do you want to pick another file?",
-                        )
-                        .default(true)
-                        .interact_on(term)?
-                    {
-                        bail!("No valid wallet file selected");
-                    }
+        match read_wallet_input(&file) {
+            Ok(input) => return Ok((file, input)),
+            Err(e) => {
+                eprintln!("{e:#}");
+                if !dialoguer::Confirm::with_theme(theme)
+                    .with_prompt("The selected file is invalid, do you want to pick another file?")
+                    .default(true)
+                    .interact_on(term)?
+                {
+                    bail!("No valid wallet file selected");
                 }
-            },
+            }
         }
     }
 }

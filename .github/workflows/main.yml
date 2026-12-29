@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Bump explicitly when updating the GNU CI compiler and Clippy.
+  # Bump explicitly when updating the compiler and Clippy, together with the release workflow.
   RUST_VERSION: "1.100.1"
   GNU_TARGET: x86_64-unknown-linux-gnu
   # Bump when the cache layout or runner-side build settings change.
@@ -26,6 +26,7 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -48,6 +49,7 @@ jobs:
 
   unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +67,7 @@ jobs:
 
   core:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +85,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     needs: [lint, unit, core]
     if: ${{ always() }}
@@ -98,6 +102,7 @@ jobs:
   gnu:
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,6 +119,7 @@ jobs:
   musl:
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,6 +139,7 @@ jobs:
   arm:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -141,8 +148,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Update stable Rust
-        run: rustup update stable
+      - name: Install Rust
+        # As the default toolchain, which cross takes into its images. See also Cross.toml.
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - name: Install cross
         run: cargo install cross --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b --locked
       - name: Fetch dependencies

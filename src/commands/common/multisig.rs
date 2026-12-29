@@ -1,8 +1,8 @@
 use std::{
     collections::HashSet,
-    io::Read,
+    io::BufReader,
     path::{Path, PathBuf},
-    str::{FromStr, from_utf8},
+    str::{FromStr, Utf8Error, from_utf8},
     sync::Arc,
 };
 
@@ -21,12 +21,11 @@ use frozenkrill_core::{
     output_descriptor::OutputDescriptor,
     parse_keyfiles_paths,
     secrecy::{ExposeSecret, SecretBox, SecretString},
-    serde_json,
-    utils::{self, buf_open_file},
+    utils,
     wallet_description::{
         self, EncryptedWalletDescription, MultiSigWalletDescriptionV0,
         MultisigJsonWalletDescriptionV0, MultisigType, ScriptType, SigType,
-        SingleSigWalletDescriptionV0, read_decode_wallet,
+        SingleSigWalletDescriptionV0,
     },
     wallet_export::{
         GenericOutputExportJson, MultisigJsonWalletPublicExportV0,
@@ -39,8 +38,8 @@ use crate::{
     commands::{
         common::{
             ParsedWalletInputFile, PublicInfoInput,
-            ask_try_open_again_multisig_parse_multisig_input, singlesig::singlesig_core_open,
-            try_open_as_json_input,
+            ask_try_open_again_multisig_parse_multisig_input, read_wallet_input,
+            remember_picked_keyfiles, singlesig::singlesig_core_open,
         },
         interactive::{
             get_ask_difficulty,
@@ -50,7 +49,7 @@ use crate::{
     handle_input_path, ui_derive_key,
 };
 
-use super::ask_try_decrypt;
+use super::{ask_try_decrypt, wrong_key_help};
 
 type Secret<T> = SecretBox<T>;
 
@@ -64,27 +63,22 @@ pub(crate) fn open_multisig_wallet_non_interactive(
     let wallet_input_file = &args.common.wallet_input_file;
     log::info!("Trying to open multisig wallet {wallet_input_file:?}",);
     let input_file_path = handle_input_path(wallet_input_file)?;
-    let input_wallet = match try_open_as_json_input(&input_file_path) {
-        Ok(PublicInfoInput::MultisigJson(json)) => {
+    let input_wallet = match read_wallet_input(&input_file_path)? {
+        ParsedWalletInputFile::PublicInfo(PublicInfoInput::MultisigJson(json)) => {
             MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(json)))
         }
-        Err(json_error) => {
-            let password = args
-                .common
-                .password
-                .clone()
-                .map(|s| SecretString::new(s.into()))
-                .map(Arc::new);
-            match read_decode_wallet(&input_file_path) {
-                Ok(encrypted_wallet) => MultisigCoreOpenWalletParam::Encrypted {
-                    input_wallet: encrypted_wallet,
-                    password,
-                    keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
-                    difficulty: args.common.difficulty,
-                },
-                Err(encrypted_error) => bail!(
-                    "Got {encrypted_error} while opening as encrypted wallet and {json_error} while opening as pub json"
-                ),
+        ParsedWalletInputFile::Encrypted(input_wallet) => {
+            remember_picked_keyfiles(&args.common.keyfile);
+            MultisigCoreOpenWalletParam::Encrypted {
+                input_wallet,
+                password: args
+                    .common
+                    .password
+                    .clone()
+                    .map(|s| SecretString::new(s.into()))
+                    .map(Arc::new),
+                keyfiles: parse_keyfiles_paths(&args.common.keyfile)?,
+                difficulty: args.common.difficulty,
             }
         }
     };
@@ -137,7 +131,9 @@ pub(crate) fn multisig_core_open(
                 .map(Result::Ok)
                 .unwrap_or_else(|| ask_password(theme, term).map(Arc::new))?;
             let key = ui_derive_key(&password, &keyfiles, &input_wallet.salt, &difficulty)?;
-            let json_wallet = input_wallet.decrypt_multisig(&key, secp)?;
+            let json_wallet = input_wallet
+                .decrypt_multisig(&key, secp)
+                .with_context(|| wrong_key_help(&keyfiles))?;
             let params = GetMultisigWalletDescriptionParams {
                 signers,
                 receiving_descriptor: json_wallet.expose_secret().receiving_output_descriptor()?,
@@ -147,6 +143,7 @@ pub(crate) fn multisig_core_open(
                 script_type: json_wallet.expose_secret().script_type()?,
             };
             let wallet = ui_get_multisig_wallet_description(theme, term, params, secp)?;
+            warn_about_keys(&wallet);
             Ok(wallet)
         }
         MultisigCoreOpenWalletParam::Json(json_wallet) => {
@@ -169,16 +166,41 @@ pub(crate) fn multisig_core_open(
                 )?,
             };
             let wallet = ui_get_multisig_wallet_description(theme, term, params, secp)?;
+            if wallet.has_different_signers() {
+                bail!(
+                    "{}. This public file may have been tampered with, open the encrypted wallet instead",
+                    wallet.cosigner_problem().unwrap_or_default()
+                );
+            }
+            warn_about_keys(&wallet);
             Ok(wallet)
         }
     }
+}
+
+/// Warns about keys that a new multisig can't have anymore
+fn warn_about_keys(wallet: &MultiSigWalletDescriptionV0) {
+    if let Some(problem) = wallet.cosigner_problem() {
+        log::warn!("{problem}");
+        log::warn!(
+            "So the change of this wallet may belong to someone else or be hard to find, and no output of a PSBT will be shown as Change"
+        );
+    } else if let Some(problem) = wallet.path_problem() {
+        log::warn!("{problem}");
+        log::warn!("So its signer or other wallets may not find the coins of this wallet");
+    } else {
+        return;
+    }
+    log::warn!(
+        "Compare its keys with those of each signer before using it, and consider moving the coins to a new wallet"
+    );
 }
 
 /// Refuses a key whose origin belongs to another script type, because other wallets would look for
 /// the coins of this multisig at another path. A key without an origin can't be checked.
 ///
 /// SegWit refuses the paths of Taproot: a BIP 86 account, or script type 3' after BIP 48. Taproot
-/// accepts only the latter, with the coin type, depth and child number of the key.
+/// accepts only the latter. Both need the coin type, depth and child number of the key.
 fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> anyhow::Result<()> {
     use ChildNumber::Hardened;
     let fits = match script_type {
@@ -212,10 +234,10 @@ fn ensure_origin_fits(key: &DescriptorPublicKey, script_type: ScriptType) -> any
         fits,
         "The path of the key {key} isn't one for a {script_type} multisig"
     );
-    if let (ScriptType::Taproot, Some(network)) = (script_type.of_signers(), key.xkey_network()) {
-        wallet_description::ensure_origin_matches(key, network)?;
+    match key.xkey_network() {
+        Some(network) => wallet_description::ensure_origin_matches(key, network),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Reads the keys of one signer. Unless the script type of the multisig isn't known yet, refuses
@@ -230,10 +252,12 @@ pub(crate) fn parse_multisig_input(
     let mut receiving_descriptors = HashSet::new();
     let mut change_descriptors = HashSet::new();
     let mut signers = Vec::new();
-    match GenericOutputExportJson::deserialize(utils::buf_open_file(i)?) {
+    // Opened only once, because it can be a pipe
+    let data = utils::read_wallet_file(i)?;
+    match GenericOutputExportJson::deserialize(BufReader::new(&data[..])) {
         Ok(g) => match g.version_sigtype()? {
             (Some(wallet_description::ZERO_SINGLESIG_WALLET_VERSION), Some(SigType::Singlesig)) => {
-                let v = SinglesigJsonWalletPublicExportV0::from_path(i)?;
+                let v = SinglesigJsonWalletPublicExportV0::deserialize(BufReader::new(&data[..]))?;
                 let signer = v.script_type()?;
                 ensure!(
                     script_type.is_none_or(|multisig| multisig.of_signers() == signer),
@@ -249,14 +273,14 @@ pub(crate) fn parse_multisig_input(
         },
         Err(e) => {
             debug!("Failed to parse {i:?} as public info export json: {e:?}");
-            match try_parse_input_as_simple_descriptor(i) {
+            match try_parse_input_as_simple_descriptor(&data) {
                 Ok((receiving, change)) => {
                     receiving_descriptors.extend(receiving);
                     change_descriptors.extend(change);
                 }
-                Err(e) => {
-                    debug!("Failed to parse {i:?} as a simple multisig descriptor: {e:?}");
-                    match try_parse_input_as_coldcard_json(i) {
+                Err(key_error) => {
+                    debug!("Failed to parse {i:?} as a simple multisig descriptor: {key_error:?}");
+                    match try_parse_input_as_coldcard_json(&data) {
                         Ok((receiving, change)) => {
                             ensure!(
                                 script_type.map(ScriptType::of_signers)
@@ -268,14 +292,22 @@ pub(crate) fn parse_multisig_input(
                         }
                         Err(e) => {
                             debug!("Failed to parse {i:?} as a coldcard json export: {e:?}");
-                            let e = EncryptedWalletDescription::from_path(i)?;
+                            // An encrypted wallet is random bytes, never text
+                            ensure!(
+                                key_error.is::<Utf8Error>(),
+                                "{i:?} isn't a key ({key_error:#}), a Coldcard export ({e:#}) or a wallet"
+                            );
+                            let e =
+                                EncryptedWalletDescription::deserialize(BufReader::new(&data[..]))?;
                             let v = loop {
                                 match ask_try_decrypt(i, &e, theme, term, secp) {
                                     Ok(r) => break r,
                                     Err(e) => {
                                         info!("{e:?}");
                                         if !ask_try_open_again_multisig_parse_multisig_input(
-                                            theme, term,
+                                            theme,
+                                            term,
+                                            "this file again",
                                         )? {
                                             bail!(
                                                 "Aborting because we couldn't open all desired signers"
@@ -308,18 +340,37 @@ pub(crate) fn parse_multisig_input(
     })
 }
 
+const MAX_SIMPLE_DESCRIPTOR_BYTES: usize = 4096;
+
+/// Reads a key like `[origin]xpub/<0;1>/*`, or with `/0/*`, whose change path is then `/1/*`.
+///
+/// Any other ending is refused, because receiving and change would share the same addresses.
+/// The error is an [`Utf8Error`] if the file isn't text. It never quotes the file, which can be a
+/// seed phrase that was picked by mistake.
 fn try_parse_input_as_simple_descriptor(
-    input: &Path,
+    input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let mut input = buf_open_file(input)?;
-    let mut buffer = [0u8; 256]; // a valid descriptor is certainly less than 200 bytes
-    let n = input.read(&mut buffer)?;
-    let s = from_utf8(&buffer[0..n])?.trim();
-    let receiving = DescriptorPublicKey::from_str(&s.replace("/<0;1>/*", "/0/*"))?;
-    let change =
-        DescriptorPublicKey::from_str(&s.replace("/<0;1>/*", "/1/*").replace("/0/*", "/1/*"))?;
+    let s = from_utf8(&input[..input.len().min(MAX_SIMPLE_DESCRIPTOR_BYTES + 1)])?.trim();
+    ensure!(
+        input.len() <= MAX_SIMPLE_DESCRIPTOR_BYTES,
+        "it has more than {MAX_SIMPLE_DESCRIPTOR_BYTES} bytes"
+    );
+    let base = s
+        .strip_suffix("/<0;1>/*")
+        .or_else(|| s.strip_suffix("/0/*"))
+        .context("it must end with /<0;1>/* or /0/*")?;
+    let [receiving, change] = parse_branches(base)?;
 
     Ok((HashSet::from([receiving]), HashSet::from([change])))
+}
+
+/// The keys of the receiving and change branches, with an error that doesn't quote them
+fn parse_branches(base: &str) -> anyhow::Result<[DescriptorPublicKey; 2]> {
+    let parse = |branch| DescriptorPublicKey::from_str(&format!("{base}/{branch}/*"));
+    match (parse(0), parse(1)) {
+        (Ok(receiving), Ok(change)) => Ok([receiving, change]),
+        _ => bail!("its extended public key or the origin before it is invalid"),
+    }
 }
 
 // Coldcard generic/sparrow json export, only the relevant parts
@@ -337,23 +388,17 @@ struct ColdcardBipDetails {
 }
 
 fn try_parse_input_as_coldcard_json(
-    input: &Path,
+    input: &[u8],
 ) -> anyhow::Result<(HashSet<DescriptorPublicKey>, HashSet<DescriptorPublicKey>)> {
-    let json = serde_json::from_reader::<_, ColdcardJsonExport>(buf_open_file(input)?)?;
+    let json: ColdcardJsonExport = utils::parse_json(input)?;
 
     ensure!(
         json.bip48_2.name == "p2wsh",
-        format!(
-            "expected bip48_2 to contain a p2wsh, but found: {}",
-            json.bip48_2.name
-        )
+        "expected bip48_2 to contain a p2wsh"
     );
     let derivation_path = json.bip48_2.deriv.replace("m/", &format!("{}/", json.xfp));
     let base_descriptor = format!("[{derivation_path}]{}", json.bip48_2.xpub);
-    let receiving = DescriptorPublicKey::from_str(&format!("{base_descriptor}/0/*"))
-        .with_context(|| format!("while building receiving from {base_descriptor}"))?;
-    let change = DescriptorPublicKey::from_str(&format!("{base_descriptor}/1/*"))
-        .with_context(|| format!("while building change from {base_descriptor}"))?;
+    let [receiving, change] = parse_branches(&base_descriptor)?;
 
     Ok((HashSet::from([receiving]), HashSet::from([change])))
 }
@@ -405,7 +450,7 @@ fn ui_get_multisig_wallet_description(
     let signers = params.signers.map(Result::Ok).unwrap_or_else(|| {
         ask_open_signers(theme, term, &params.configuration, params.script_type, secp)
     })?;
-    let w = MultiSigWalletDescriptionV0::generate_from_ddpks(
+    let w = MultiSigWalletDescriptionV0::reopen_from_ddpks(
         signers,
         params.receiving_descriptor,
         params.change_descriptor,
@@ -449,10 +494,7 @@ fn ask_open_signers(
     for _ in 0..n {
         let (wallet, non_duress_password) = loop {
             let (_, wallet_input) = ask_wallet_input_file(theme, term)?;
-
-            let ParsedWalletInputFile::Encrypted(encrypted_wallet) = wallet_input else {
-                bail!("Expected encrypted wallet but got: {wallet_input:?}")
-            };
+            let encrypted_wallet = wallet_input.into_encrypted()?;
 
             let keyfiles = ask_for_keyfiles_open(theme, term)?;
             let difficulty = get_ask_difficulty(theme, term, None)?;
@@ -474,7 +516,11 @@ fn ask_open_signers(
                 Ok(r) => break r,
                 Err(e) => {
                     eprintln!("{e:?}");
-                    if !ask_try_open_again_multisig_parse_multisig_input(theme, term)? {
+                    if !ask_try_open_again_multisig_parse_multisig_input(
+                        theme,
+                        term,
+                        "another file",
+                    )? {
                         bail!("Aborting because we couldn't open all desired signers")
                     }
                 }
@@ -535,14 +581,12 @@ mod tests {
                     (Some(ScriptType::TaprootMusig2), taproot),
                     (None, true),
                 ] {
-                    let label = format!("{origin} for {script_type:?}");
-                    match parse_multisig_input(theme.as_ref(), &term, &secp, script_type, &file) {
-                        Ok(_) => assert!(accepted, "{label} accepted"),
-                        Err(e) => {
-                            assert!(!accepted, "{label} refused: {e:#}");
-                            assert!(e.to_string().starts_with("The path of the key"), "{e}");
-                        }
-                    }
+                    let error =
+                        parse_multisig_input(theme.as_ref(), &term, &secp, script_type, &file)
+                            .map_or_else(|e| e.to_string(), |_| String::new());
+                    // An accepted path can still be a wrong one for the key
+                    let refused = error.starts_with("The path of the key");
+                    assert_eq!(refused, !accepted, "{origin} for {script_type:?}: {error}");
                 }
             }
         }
@@ -550,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn taproot_key_origins_match_the_key() -> anyhow::Result<()> {
+    fn key_origins_match_the_key() -> anyhow::Result<()> {
         // Keys at 48'/0'/0'/2' and 48'/1'/0'/2'
         const SEGWIT_XPUB: &str = "xpub6DoVLmGBDv79Cf4zbmBejc3iUfGfBEq4hDkvTeLkK2nBCCJ72WpTfDamDziVwaa7YXRSxbJiiR88NMyjchdE7UD9Gj9oGRPE4mQVumkWZD2";
         const SEGWIT_TPUB: &str = "tpubDFHGoJYXaCkKaEDP9Tt5mQA9uCuXdLeXqbJGagwKsffJJbfMGoBfzgrJtAu4oWLsxJFSytQhzpBE74jQ77eJZPwtags3yEqZ7DEp7VGfSvz";
@@ -558,41 +602,73 @@ mod tests {
         let secp = get_secp(&mut rand::rng());
         let (term, theme) = get_term_theme(true);
         let tempdir = tempfile::tempdir()?;
-        let coin_type = "but its network uses";
-        let child = "ends with 3', but the key is the child 2'";
-        for (index, (coin, key, says)) in [
-            (0, XPUB, None),
-            (1, TPUB, None),
-            (1, XPUB, Some(coin_type)),
-            (0, TPUB, Some(coin_type)),
-            (2, XPUB, Some(coin_type)),
-            (0, MASTER, Some("but the key is at depth 0")),
-            (0, SEGWIT_XPUB, Some(child)),
-            (1, SEGWIT_TPUB, Some(child)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let file = tempdir.path().join(index.to_string());
-            let origin = |script| format!("[73c5da0a/48'/{coin}'/0'/{script}']");
-            create_file(format!("{}{key}/<0;1>/*", origin(3)).as_bytes(), &file)?;
-            for taproot in [ScriptType::Taproot, ScriptType::TaprootMusig2] {
-                let error =
-                    parse_multisig_input(theme.as_ref(), &term, &secp, Some(taproot), &file)
-                        .err()
-                        .map(|e| e.to_string());
+        let taproot = [XPUB, TPUB];
+        let segwit = [SEGWIT_XPUB, SEGWIT_TPUB];
+        let file = tempdir.path().join("key");
+        for (script_type, step, [xpub, tpub], [other_xpub, other_tpub]) in [
+            (ScriptType::Taproot, 3, taproot, segwit),
+            (ScriptType::TaprootMusig2, 3, taproot, segwit),
+            (ScriptType::SegwitNative, 2, segwit, taproot),
+        ] {
+            let coin_type = "but its network uses";
+            let child = format!("ends with {step}', but the key is the child");
+            for (coin, key, says) in [
+                (0, xpub, None),
+                (1, tpub, None),
+                (1, xpub, Some(coin_type)),
+                (0, tpub, Some(coin_type)),
+                (2, xpub, Some(coin_type)),
+                (0, MASTER, Some("but the key is at depth 0")),
+                (0, other_xpub, Some(&child)),
+                (1, other_tpub, Some(&child)),
+            ] {
+                let origin = format!("[73c5da0a/48'/{coin}'/0'/{step}']");
+                std::fs::write(&file, format!("{origin}{key}/<0;1>/*"))?;
+                let input =
+                    parse_multisig_input(theme.as_ref(), &term, &secp, Some(script_type), &file);
+                let error = input.err().map(|e| e.to_string());
                 match (&error, says) {
                     (None, None) => {}
                     (Some(error), Some(says)) if error.contains(says) => {}
-                    _ => panic!("{taproot} {coin} {key}: expected {says:?}, got {error:?}"),
+                    _ => panic!("{script_type} {coin} {key}: expected {says:?}, got {error:?}"),
                 }
             }
-            // SegWit keys like these were always accepted, and wallets with them must still open
-            let file = tempdir.path().join(format!("segwit{index}"));
-            create_file(format!("{}{key}/<0;1>/*", origin(2)).as_bytes(), &file)?;
-            let segwit = Some(ScriptType::SegwitNative);
-            parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &file)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn keys_need_separate_receiving_and_change_paths() -> anyhow::Result<()> {
+        let secp = get_secp(&mut rand::rng());
+        let (term, theme) = get_term_theme(true);
+        let tempdir = tempfile::tempdir()?;
+        let file = tempdir.path().join("key");
+        let padding = " ".repeat(4096);
+        let mut wrong = Vec::new();
+        for (key, refused) in [
+            (XPUB.to_owned(), Some("must end with")),
+            (format!("{XPUB}/*"), Some("must end with")),
+            (format!("{XPUB}/1/*"), Some("must end with")),
+            (format!("{XPUB}/<1;0>/*"), Some("must end with")),
+            (format!("{XPUB}/0/*{padding}"), Some("4096 bytes")),
+            (format!("{}{XPUB}/0/*", &padding[..256]), None),
+            (format!("{}{XPUB}/<0;1>/*", &padding[..256]), None),
+        ] {
+            std::fs::write(&file, &key)?;
+            let input = parse_multisig_input(theme.as_ref(), &term, &secp, None, &file);
+            let ok = match (&input, refused) {
+                (Err(e), Some(reason)) => format!("{e:#}").contains(reason),
+                (Ok(input), None) => {
+                    let keys = |branch| [format!("{XPUB}/{branch}/*").parse().unwrap()].into();
+                    input.receiving_descriptors == keys(0) && input.change_descriptors == keys(1)
+                }
+                _ => false,
+            };
+            if !ok {
+                wrong.push((key.trim().to_owned(), input.err()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 
@@ -669,6 +745,80 @@ mod tests {
             )?])
         );
         assert!(input.signers.is_empty());
+
+        // Something else that was picked by mistake may be secret
+        let secret = "zoo wrong";
+        let export = r#"{"wallet": "frozenkrill", "version": "zoo wrong"}"#;
+        let coldcard = |name, deriv| {
+            format!(
+                r#"{{"xfp": "", "bip48_2": {{"name": "{name}", "deriv": "{deriv}", "xpub": ""}}}}"#
+            )
+        };
+        for text in [
+            secret.to_owned(),
+            format!("\"{secret}\""),
+            format!("[\"{secret}\"]"),
+            format!("{secret}/<0;1>/*"),
+            format!("[73c5da0a/{secret}]tpub/0/*"),
+            export.into(),
+            export.replace("frozenkrill", secret),
+            export.replace("\"zoo wrong\"", r#"0, "sigtype": "zoo wrong""#),
+            export.replace("\"zoo wrong\"", r#"0, "sigtype": "zoo of wrong""#),
+            coldcard(secret, ""),
+            coldcard("p2wsh", secret),
+        ] {
+            let file = tempdir.path().join("secret");
+            std::fs::write(&file, &text)?;
+            let parsed = parse_multisig_input(theme.as_ref(), &term, &secp, segwit, &file);
+            for error in [
+                parsed.err().unwrap(),
+                read_wallet_input(&file).err().unwrap(),
+            ] {
+                let error = format!("{error:?}");
+                assert!(
+                    !error.contains("zoo") && !error.contains("wrong"),
+                    "{error}"
+                );
+            }
+        }
+        // The public info of a multisig, with something else as its descriptors
+        for descriptor in [
+            secret.to_owned(),
+            format!("wsh({secret})"),
+            "wpkh(zoo)#zoowrong".into(),
+            format!("wpkh({XPUB}/0/*)"),
+            format!("tr({secret},sortedmulti_a(1,{secret}))"),
+            "tr(zoo,sortedmulti_a(1,zoo))#zoowrong".into(),
+            format!("tr(musig({secret},zoo)/0/*)"),
+            format!("tr(musig({XPUB}/0,zoo)/0/*)"),
+            "tr(musig(zoo,zoo)/0/*)#zoowrong".into(),
+        ] {
+            let file = tempdir.path().join("public.json");
+            let public_info = MultisigJsonWalletPublicExportV0 {
+                wallet: "frozenkrill".into(),
+                version: wallet_description::ZERO_MULTISIG_WALLET_VERSION,
+                sigtype: "1-of-2".into(),
+                script_type: "segwit-native".into(),
+                network: "bitcoin".into(),
+                receiving_output_descriptor: descriptor.clone(),
+                change_output_descriptor: descriptor,
+                receiving_addresses: vec![],
+                change_addresses: vec![],
+            };
+            std::fs::write(&file, public_info.to_vec_pretty()?)?;
+            let public_info =
+                MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(public_info)));
+            let opened =
+                multisig_core_open(theme.as_ref(), &term, &secp, public_info, Some(vec![]));
+            for error in [
+                opened.err().unwrap(),
+                read_wallet_input(&file)?.into_encrypted().err().unwrap(),
+            ] {
+                let error = format!("{error:?}");
+                let quoted = ["zoo", "wrong ", "#", &XPUB[..20]];
+                assert!(!quoted.iter().any(|q| error.contains(q)), "{error}");
+            }
+        }
         Ok(())
     }
 }

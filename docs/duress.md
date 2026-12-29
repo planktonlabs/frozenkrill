@@ -14,7 +14,7 @@ Most people will eventually yield under violence and hand over keys and password
 
 So one idea is leave the default wallet with an empty seed password and avoiding putting the _bulk_ of one's money here, but instead put higher values on non-empty seed password wallets. In `frozenkrill`'s nomenclature these are called respectively _the duress wallet (a decoy)_ and the _non duress wallet (a "real" one)_.
 
-But these are just conventions. In fact you can create many non duress wallets for the same seed and even a wallet with a password may not contain most of the funds. 
+But these are just conventions. In fact you can create many non duress wallets for the same seed and even a wallet with a password may not contain most of the funds.
 
 Ideally there are multiple passwords creating multiple wallets each one with a fraction of the funds but in practice remembering too many uncorrelated good passwords is unfeasible.
 

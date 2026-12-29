@@ -11,6 +11,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.1"
 
 permissions:
   contents: read
@@ -19,7 +20,8 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 45
+
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,7 +31,7 @@ jobs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
-        toolchain: stable
+        toolchain: ${{ env.RUST_VERSION }}
         targets: x86_64-unknown-linux-musl
 
     - name: Install musl tools
@@ -44,7 +46,7 @@ jobs:
         key: audit-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Install cargo-audit
-      run: cargo install cargo-audit
+      run: cargo install cargo-audit --version 0.23.0 --locked
 
     - name: Run cargo audit
       run: cargo audit
@@ -63,7 +65,8 @@ jobs:
   supply-chain-security:
     name: Supply Chain Security
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 45
+
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +76,7 @@ jobs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
-        toolchain: stable
+        toolchain: ${{ env.RUST_VERSION }}
         targets: x86_64-unknown-linux-musl
 
     - name: Install musl tools
@@ -88,8 +91,7 @@ jobs:
         key: supply-chain-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Install cargo-deny
-      run: cargo install cargo-deny
+      run: cargo install cargo-deny --version 0.22.3 --locked
 
     - name: Run cargo deny
       run: cargo deny check
-

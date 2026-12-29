@@ -1,0 +1,7 @@
+# The images of the ARM builds, by digest because their tags change. They are those of the `main` tag
+# on 2026-12-28, which the version of cross in the workflows uses by default. Update them together.
+[target.armv7-unknown-linux-musleabihf]
+image = "ghcr.io/cross-rs/armv7-unknown-linux-musleabihf@sha256:56895ccdbc473efcc78a2ac984bcd57c9c4cd298a3d2f34b391b89b791daeb6e"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl@sha256:77f8bf8e49f0280a0a7779d2af7654b3507678b9038b564b9a47ebdb0c7c5805"

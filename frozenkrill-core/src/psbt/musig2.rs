@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    ErasedKeypair, SigningPsbt, check_script, sealed::SignatureCounts, sign_verified,
+    ErasedKeypair, SigningPsbt, check_script, not_ours, sealed::SignatureCounts, sign_verified,
     spent_outputs, validate_for_signing,
 };
 
@@ -692,10 +692,10 @@ impl SigningPsbt {
         path: SpendPath,
         secp: &Secp256k1<All>,
     ) -> anyhow::Result<usize> {
-        let (prevouts, owned) = owned_inputs(&self.psbt, wallet, path, secp)?;
-        for index in 0..prevouts.len() {
+        let (_, owned) = owned_inputs(&self.psbt, wallet, path, secp)?;
+        for (index, input) in self.psbt.inputs.iter().enumerate() {
             if owned.binary_search_by_key(&index, |i| i.index).is_err() {
-                warn!("Not signing input {index}: it doesn't belong to the opened wallet");
+                warn!("Not signing input {index}: {}", not_ours(input));
             }
         }
         Ok(owned.len())

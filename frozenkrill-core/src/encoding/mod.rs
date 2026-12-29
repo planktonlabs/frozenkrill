@@ -143,7 +143,7 @@ impl TryFrom<usize> for VarInt {
 }
 
 /// Compact wallet fields are drawn from a payload of at most this many bytes.
-pub const MAX_DECODED_LENGTH: usize = crate::compression::MAX_UNCOMPRESSED_LENGTH;
+pub const MAX_DECODED_LENGTH: usize = crate::compression::MAX_READ_UNCOMPRESSED_LENGTH;
 
 pub(crate) fn deserialize_length<R: BufRead + ?Sized>(r: &mut R) -> anyhow::Result<usize> {
     let len = VarInt::deserialize(r)?.0;

@@ -18,7 +18,9 @@ use frozenkrill_core::{
     wallet_description::{ScriptType, WordCount},
 };
 
-use crate::{InteractiveArgs, InternetChecker, WalletFileType, handle_output_path};
+use crate::{
+    InteractiveArgs, InternetChecker, MAX_ADDRESSES_QUANTITY, WalletFileType, handle_output_path,
+};
 
 use self::{
     generate_batch::interactive_generate_batch,
@@ -28,7 +30,7 @@ use self::{
 
 use super::common::{
     from_public_info_json_path_to_non_duress, from_wallet_to_public_info_json_path,
-    keyfiles_elevator_pitch,
+    keyfiles_elevator_pitch, remember_picked_keyfiles,
 };
 
 mod generate_batch;
@@ -65,6 +67,8 @@ pub(crate) fn interactive(
     args: &InteractiveArgs,
 ) -> anyhow::Result<()> {
     let keyfiles = parse_keyfiles_paths(&args.keyfile)?;
+    let given_keyfiles = &args.keyfile;
+    remember_picked_keyfiles(given_keyfiles);
     let actions = [
         MainActions::SinglesigCreateNewSingle,
         MainActions::MultisigCreateNewSingle,
@@ -95,7 +99,7 @@ pub(crate) fn interactive(
             secp,
             rng,
             ic,
-            keyfiles,
+            given_keyfiles,
             args.difficulty.to_owned(),
             args.enable_duress_wallet,
             password,
@@ -106,7 +110,7 @@ pub(crate) fn interactive(
             secp,
             rng,
             ic,
-            keyfiles,
+            given_keyfiles,
             args.difficulty.to_owned(),
             password,
         )?,
@@ -117,7 +121,7 @@ pub(crate) fn interactive(
                 secp,
                 rng,
                 ic,
-                keyfiles,
+                given_keyfiles,
                 args.difficulty.to_owned(),
                 args.enable_duress_wallet,
                 password,
@@ -142,6 +146,7 @@ pub(crate) fn interactive(
             ic,
             keyfiles,
             args.difficulty.to_owned(),
+            password,
         )?,
     };
     Ok(())
@@ -199,7 +204,7 @@ fn ask_continue_without_a_keyfile(theme: &dyn Theme, term: &Term) -> anyhow::Res
 pub(crate) fn ask_for_keyfiles_generate(
     theme: &dyn Theme,
     term: &Term,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<Vec<String>> {
     let mut files = fs::read_dir(".")?
         .map(|i| i.map(|i| i.path().display().to_string()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -231,8 +236,9 @@ pub(crate) fn ask_for_keyfiles_generate(
                     return Ok(Vec::new());
                 }
             } else {
-                let keyfiles = parse_keyfiles_paths(&chosen_files)?;
-                return Ok(keyfiles);
+                // The new wallet needs them, too, whatever is saved after it
+                remember_picked_keyfiles(&chosen_files);
+                return Ok(chosen_files);
             }
         }
     }
@@ -418,6 +424,10 @@ fn ask_addresses_quantity(theme: &dyn Theme, term: &Term) -> anyhow::Result<u32>
         .allow_empty(false)
         .with_initial_text("100")
         .with_prompt("How many receiving addresses to include in the public info json?")
+        .validate_with(|n: &u32| match i64::from(*n) <= MAX_ADDRESSES_QUANTITY {
+            true => Ok(()),
+            false => Err(format!("The maximum is {MAX_ADDRESSES_QUANTITY}")),
+        })
         .interact_text_on(term)?;
     Ok(n)
 }

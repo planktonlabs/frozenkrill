@@ -4,6 +4,7 @@ use std::{
 };
 
 use dialoguer::{console::Term, theme::Theme};
+use frozenkrill_core::random_generation_utils::*;
 use frozenkrill_core::{
     PaddingParams,
     anyhow::{self, Context, bail, ensure},
@@ -15,28 +16,27 @@ use frozenkrill_core::{
     key_derivation::KeyDerivationDifficulty,
     log, parse_keyfiles_paths,
     rand_core::CryptoRng,
-    secrecy::{ExposeSecret, SecretBox, SecretString},
-    utils::create_file,
+    secrecy::{ExposeSecret, SecretString},
     wallet_description::{
         MultiSigWalletDescriptionV0, MultisigJsonWalletDescriptionV0, SingleSigWalletDescriptionV0,
         SinglesigJsonWalletDescriptionV0, read_decode_wallet,
     },
 };
-use frozenkrill_core::{key_derivation::default_derive_key, random_generation_utils::*};
 
 use crate::{
     InternetChecker, MultisigOpenArgs, MultisigReencodeArgs, SinglesigOpenArgs,
     SinglesigReencodeArgs, WalletFileType,
     commands::{
-        common::CONTEXT_CORRUPTION_WARNING,
-        generate::{core::generate_ask_password, inform_custom_generate_params},
+        common::{CONTEXT_CORRUPTION_WARNING, ensure_outside_picked_keyfiles, save_checked},
+        generate::{
+            core::{derive_again, new_wallet_password},
+            inform_custom_generate_params,
+        },
     },
-    get_derivation_key_spinner, handle_output_path, ui_derive_key, warn_difficulty_level,
+    handle_output_path_outside, ui_derive_key, warn_difficulty_level,
 };
 
 use super::common::from_input_to_reencoded;
-
-type Secret<T> = SecretBox<T>;
 
 /// Reencoding keeps the wallet's network, script type and addresses
 fn reencode_network(requested: Option<Network>, wallet: Network) -> anyhow::Result<Network> {
@@ -56,10 +56,13 @@ pub(crate) fn singlesig_reencode_parse_args(
     args: &SinglesigReencodeArgs,
 ) -> anyhow::Result<SinglesigCoreReencodeArgs> {
     let output_file_path = match &args.wallet_output_file {
-        Some(p) => handle_output_path(p)?.into_owned(),
+        Some(p) => p.into(),
         None => from_input_to_reencoded(Path::new(&open_args.common.wallet_input_file))?,
     };
-    let output_file_path = handle_output_path(&output_file_path)?.into_owned();
+    // The original has to open afterwards, too
+    let all_keyfiles = [&open_args.common.keyfile[..], &args.common.keyfile].concat();
+    let output_file_path =
+        handle_output_path_outside(&all_keyfiles, &output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
     let password = args
@@ -74,10 +77,10 @@ pub(crate) fn singlesig_reencode_parse_args(
         keyfiles,
         network,
         difficulty: args.common.difficulty,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         wallet_file_type: args.common.wallet_file_type,
     })
@@ -110,15 +113,12 @@ pub(crate) fn singlesig_core_reencode(
     warn_difficulty_level(&args.difficulty);
     let output_file_path = &args.output_file_path;
     log::info!("Will generate a new wallet saving to {output_file_path:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password)?;
     let salt = get_random_salt(&mut rng)?;
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
     let mnemonic = Arc::clone(&wallet.mnemonic);
     let seed_password = &None;
@@ -136,40 +136,38 @@ pub(crate) fn singlesig_core_reencode(
         encrypted_wallet_version,
         secp,
     )?;
-    // Write file
-    create_file(&encrypted_wallet, output_file_path)
-        .with_context(|| format!("failure saving encrypted wallet to {output_file_path:?}"))?;
-    log::info!("Wallet saved to {output_file_path:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-    let encrypted_wallet = read_decode_wallet(output_file_path)?;
-    log::info!("Will derive the key again to double check against bit flips...");
-    let pb = get_derivation_key_spinner();
-    let key = default_derive_key(
-        &password,
-        &args.keyfiles,
-        &encrypted_wallet.salt,
-        &args.difficulty,
-    )
-    .context("failure trying to derive the same key again")?;
-    pb.finish_using_style();
-    let read_json_wallet_description = encrypted_wallet
-        .decrypt_singlesig(&key, seed_password, secp)
-        .context(CONTEXT_CORRUPTION_WARNING)?;
-    let wallet_description = read_json_wallet_description
-        .expose_secret()
-        .to(seed_password, secp)
-        .context("failure parsing generated wallet")?;
-    // Sanity check
-    SinglesigJsonWalletDescriptionV0::validate_same(
-        &read_json_wallet_description,
-        &wallet_description,
-        secp,
-    )?
-    .context("failure checking generated wallet")?;
-    SinglesigJsonWalletDescriptionV0::validate_same(&read_json_wallet_description, wallet, secp)?
-        .context("the reencoded wallet differs from the original")?;
+    save_checked(&encrypted_wallet, output_file_path, || {
+        let encrypted_wallet = read_decode_wallet(output_file_path)?;
+        let key = derive_again(
+            &password,
+            &args.keyfiles,
+            &encrypted_wallet.salt,
+            &args.difficulty,
+        )?;
+        let read_json_wallet_description = encrypted_wallet
+            .decrypt_singlesig(&key, seed_password, secp)
+            .context(CONTEXT_CORRUPTION_WARNING)?;
+        let wallet_description = read_json_wallet_description
+            .expose_secret()
+            .to(seed_password, secp)
+            .context("failure parsing generated wallet")?;
+        // Sanity check
+        SinglesigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            &wallet_description,
+            secp,
+        )?
+        .context("failure checking generated wallet")?;
+        SinglesigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            wallet,
+            secp,
+        )?
+        .context("the reencoded wallet differs from the original")
+    })?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
@@ -191,10 +189,13 @@ pub(crate) fn multisig_reencode_parse_args(
     args: &MultisigReencodeArgs,
 ) -> anyhow::Result<MultisigCoreReencodeArgs> {
     let output_file_path = match &args.wallet_output_file {
-        Some(p) => handle_output_path(p)?.into_owned(),
+        Some(p) => p.into(),
         None => from_input_to_reencoded(Path::new(&open_args.common.wallet_input_file))?,
     };
-    let output_file_path = handle_output_path(&output_file_path)?.into_owned();
+    // The original has to open afterwards, too
+    let all_keyfiles = [&open_args.common.keyfile[..], &args.common.keyfile].concat();
+    let output_file_path =
+        handle_output_path_outside(&all_keyfiles, &output_file_path)?.into_owned();
     let keyfiles = parse_keyfiles_paths(&args.common.keyfile)?;
     let network = args.common.use_testnet.then_some(Network::Testnet);
     let password = args
@@ -209,10 +210,10 @@ pub(crate) fn multisig_reencode_parse_args(
         keyfiles,
         network,
         difficulty: args.common.difficulty,
-        padding_params: PaddingParams::new(
+        padding_params: args.common.wallet_file_type.padding_params(
             args.common.disable_all_padding,
-            Some(args.common.min_additional_padding_bytes),
-            Some(args.common.max_additional_padding_bytes),
+            args.common.min_additional_padding_bytes,
+            args.common.max_additional_padding_bytes,
         )?,
         wallet_file_type: args.common.wallet_file_type,
     })
@@ -233,79 +234,66 @@ pub(crate) fn multisig_core_reencode(
         .to_encrypted_wallet_version(network, wallet.script_type)?;
     warn_difficulty_level(&args.difficulty);
     let output_file_path_encrypted = &args.output_file_path;
+    ensure_outside_picked_keyfiles(output_file_path_encrypted)?;
     log::info!("Will generate a multisig wallet saving to {output_file_path_encrypted:?}");
-    let password = args
-        .password
-        .map(Result::Ok)
-        .unwrap_or_else(|| generate_ask_password(theme, term, Some(ic)))?;
+    let password = new_wallet_password(theme, term, Some(ic), args.password)?;
     let salt = get_random_salt(&mut rng)?;
     let key = ui_derive_key(&password, &args.keyfiles, &salt, &args.difficulty)?;
     let nonce = get_random_nonce(&mut rng)?;
     let header_nonce = get_random_nonce(&mut rng)?;
-    let header_key = Secret::from(Box::new(get_random_key(&mut rng)?));
+    let header_key = get_random_key(&mut rng);
     let padder = get_padder(&mut rng, &args.padding_params)?;
-    let encrypted_wallet = frozenkrill_core::generate_encrypted_encoded_multisig_wallet(
-        wallet.configuration,
+    let copy = MultiSigWalletDescriptionV0::reopen_from_dpks(
         wallet.inputs.clone(),
+        wallet.configuration,
+        network,
+        wallet.script_type,
+    )?;
+    let encrypted_wallet = frozenkrill_core::encrypt_encode_multisig_wallet(
+        copy,
         &key,
         header_key,
         salt,
         nonce,
         header_nonce,
         padder,
-        wallet.script_type,
-        network,
         encrypted_wallet_version,
         secp,
     )?;
-
-    // Write file
-    create_file(&encrypted_wallet, output_file_path_encrypted).with_context(|| {
-        format!("failure saving encrypted wallet to {output_file_path_encrypted:?}")
-    })?;
-    log::info!("Wallet saved to {output_file_path_encrypted:?}");
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     secp.seeded_randomize(&seed);
-
-    let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
-    log::info!("Will derive the key again to double check against bit flips...");
-    let pb = get_derivation_key_spinner();
-    let key = default_derive_key(
-        &password,
-        &args.keyfiles,
-        &read_encrypted_wallet.salt,
-        &args.difficulty,
-    )
-    .context("failure trying to derive the same key again")?;
-    pb.finish_using_style();
-    let read_json_wallet_description = read_encrypted_wallet
-        .decrypt_multisig(&key, secp)
-        .context(CONTEXT_CORRUPTION_WARNING)?;
-    let read_wallet_description = MultiSigWalletDescriptionV0::generate_from_ddpks(
-        vec![],
-        read_json_wallet_description
-            .expose_secret()
-            .receiving_output_descriptor()?,
-        read_json_wallet_description
-            .expose_secret()
-            .change_output_descriptor()?,
-        read_json_wallet_description
-            .expose_secret()
-            .configuration()?,
-        read_json_wallet_description.expose_secret().network()?,
-        read_json_wallet_description.expose_secret().script_type()?,
-    )
-    .context("failure parsing generated wallet")?;
-    // Sanity check
-    MultisigJsonWalletDescriptionV0::validate_same(
-        &read_json_wallet_description,
-        &read_wallet_description,
-        secp,
-    )?
-    .context("failure checking generated wallet")?;
-    ensure_same_multisig(wallet, &read_wallet_description, secp)
-        .context("the reencoded wallet differs from the original")?;
+    save_checked(&encrypted_wallet, output_file_path_encrypted, || {
+        let read_encrypted_wallet = read_decode_wallet(output_file_path_encrypted)?;
+        let key = derive_again(
+            &password,
+            &args.keyfiles,
+            &read_encrypted_wallet.salt,
+            &args.difficulty,
+        )?;
+        let read_json_wallet_description = read_encrypted_wallet
+            .decrypt_multisig(&key, secp)
+            .context(CONTEXT_CORRUPTION_WARNING)?;
+        let json = read_json_wallet_description.expose_secret();
+        let read_wallet_description = MultiSigWalletDescriptionV0::reopen_from_ddpks(
+            vec![],
+            json.receiving_output_descriptor()?,
+            json.change_output_descriptor()?,
+            json.configuration()?,
+            json.network()?,
+            json.script_type()?,
+        )
+        .context("failure parsing generated wallet")?;
+        // Sanity check
+        MultisigJsonWalletDescriptionV0::validate_same(
+            &read_json_wallet_description,
+            &read_wallet_description,
+            secp,
+        )?
+        .context("failure checking generated wallet")?;
+        ensure_same_multisig(wallet, &read_wallet_description, secp)
+            .context("the reencoded wallet differs from the original")
+    })?;
     inform_custom_generate_params(&args.keyfiles, &args.difficulty, false);
     log::info!("Finished successfully!");
     Ok(())
@@ -377,7 +365,7 @@ mod tests {
                     }
                 })
             };
-            MultiSigWalletDescriptionV0::generate_from_ddpks(
+            MultiSigWalletDescriptionV0::reopen_from_ddpks(
                 vec![],
                 descriptor(0)?,
                 descriptor(change)?,

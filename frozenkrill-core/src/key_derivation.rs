@@ -217,7 +217,7 @@ fn generate_password_with_keyfiles(
     let mut sorted: Vec<_> = hashes.iter().map(|h| h.as_bytes()).collect();
     sorted.sort();
     let password = password.expose_secret().as_bytes();
-    // Exact capacity: the buffer never reallocates, which would leave an unwiped copy
+    // Everything fits, so the buffer never reallocates, which would leave an unwiped copy
     let mut concatenated = Secret::from(Box::new(Vec::with_capacity(
         sorted.len() * blake3::OUT_LEN + password.len(),
     )));
