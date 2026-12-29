@@ -435,6 +435,7 @@ fn test_batch_generate_open_multisig() -> anyhow::Result<()> {
             "--disable-internet-check",
             "--use-simple-theme",
             "multisig-open",
+            "--public-info",
             multisig_pub_path.display().to_string().as_str(),
             "-i",
             wallets[0].display().to_string().as_str(),
@@ -665,6 +666,7 @@ fn test_batch_generate_open_multisig_pub_json_descriptors() -> anyhow::Result<()
         "--disable-internet-check",
         "--use-simple-theme",
         "multisig-open",
+        "--public-info",
         multisig_pub_path.display().to_string().as_str(),
         "-i",
         wallets[0].display().to_string().as_str(),
@@ -1031,11 +1033,9 @@ fn open_taproot_multisig(
     };
     let wallet = ["--keyfile", keyfile, wallet];
     let inputs: Vec<_> = signers.iter().flat_map(|signer| ["-i", signer]).collect();
-    let mut s = run_taproot(
-        dir,
-        "multisig-open",
-        &[&wallet, &inputs[..], action].concat(),
-    )?;
+    let public_info = &["--public-info"][..wallet[2].ends_with(".json").into()];
+    let args = [&wallet, public_info, &inputs[..], action].concat();
+    let mut s = run_taproot(dir, "multisig-open", &args)?;
     for signer in signers {
         let password = match *signer {
             "segwit" => "Public-Frozenkrill-Example-42!",
@@ -1086,6 +1086,7 @@ fn spend_to_change(info: &serde_json::Value) -> anyhow::Result<Psbt> {
 fn confirm_spend_to_change(s: &mut Session) -> anyhow::Result<()> {
     s.expect("Change (index 2) bc1p")?;
     s.expect("Fee: 0.00001000 BTC (1000 sats)")?;
+    s.expect("In total you sign for 0.00010000 BTC (1 of 1 inputs). 0.00009000 BTC comes back")?;
     s.expect("Sign the transaction with the above outputs?")?;
     send(s, "y")
 }
@@ -1287,6 +1288,7 @@ fn test_musig2_multisig_from_creation_to_spending() -> anyhow::Result<()> {
         &[
             ("Pick an option", "jjj\n"),
             ("Select", &pick(&public, "")?),
+            ("Open it as the public info of a multisig?", "y"),
             ("How many signers", "1\n"),
             ("Select", &pick("b", "")?),
             ("Have you used a keyfile when generating this wallet?", "n"),
@@ -1540,6 +1542,7 @@ fn test_hybrid_multisig_spends_by_either_path() -> anyhow::Result<()> {
     let mut answers = vec![
         ("Pick an option", "jjj\n"),
         ("Select", "jjjjjjjjjjj\n"),
+        ("Open it as the public info of a multisig?", "y"),
         ("How many signers", "4\n"),
         ("This wallet takes at most 3 signers", ""),
         ("How many signers", "3\n"),
@@ -1667,9 +1670,14 @@ fn test_interactive_taproot_multisig_refuses_segwit_signers() -> anyhow::Result<
     );
 
     // The files are now 0.txt to 2.txt, 3.json, 4, the wallet and its public info
+    // Someone may have put the public info in the place of the encrypted wallet
+    let public = [("Pick an option", "jjj\n"), ("Select", "jjjjjjj\n")];
+    let ask = "Open it as the public info of a multisig?";
+    run(&[&public[..], &[(ask, "\n")]].concat())?.expect("wasn't opened")?;
     let mut s = run(&[
-        ("Pick an option", "jjj\n"),
-        ("Select", "jjjjjjj\n"),
+        public[0],
+        public[1],
+        (ask, "y"),
         ("How many signers", "1\n"),
         ("Select", "jjjjj\n"),
         ("Have you used a keyfile when generating this wallet?", "n"),

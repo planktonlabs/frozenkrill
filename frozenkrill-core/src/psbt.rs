@@ -76,8 +76,18 @@ pub struct Preview {
     pub signed: usize,
     /// How many of them the PSBT doesn't have yet
     pub added: usize,
+    /// The coin that each input spends
+    pub coins: Vec<SpentCoin>,
     /// What the user should know about each input before signing, like why it stays unsigned
     pub notes: Vec<String>,
+}
+
+/// A coin that an input spends.
+#[derive(Debug)]
+pub struct SpentCoin {
+    pub output: TxOut,
+    /// Whether the wallet signs for it
+    pub signed: bool,
 }
 
 /// A built-in wallet whose signer only adds or updates partial and Taproot signatures.
@@ -1007,7 +1017,7 @@ impl PsbtExt for Psbt {
 
         let mut result = Preview::default();
 
-        for (i, coin) in (0..self.inputs.len()).zip(coins) {
+        for (i, (coin, spent)) in coins.iter().zip(prevouts).enumerate() {
             let mut problems = Vec::new();
             let counts = match self.signing_algorithm(i) {
                 _ if *coin == Coin::NotOurs => Err(anyhow::anyhow!(not_ours(&self.inputs[i]))),
@@ -1031,6 +1041,10 @@ impl PsbtExt for Psbt {
             });
             result.signed += counts.signed;
             result.added += counts.added;
+            result.coins.push(SpentCoin {
+                output: spent.clone(),
+                signed: counts.signed > 0,
+            });
             let problems = first_problems(problems);
             if counts.signed == 0 {
                 result

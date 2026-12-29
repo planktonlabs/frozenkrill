@@ -63,12 +63,23 @@ pub(crate) fn open_multisig_wallet_non_interactive(
     let wallet_input_file = &args.common.wallet_input_file;
     log::info!("Trying to open multisig wallet {wallet_input_file:?}",);
     let input_file_path = handle_input_path(wallet_input_file)?;
+    // Also with public info, or something could be saved among the keyfiles of another wallet
+    remember_picked_keyfiles(&args.common.keyfile);
     let input_wallet = match read_wallet_input(&input_file_path)? {
         ParsedWalletInputFile::PublicInfo(PublicInfoInput::MultisigJson(json)) => {
+            // Anyone who can write to the place of an encrypted wallet can put their own keys there
+            // instead, so this must never pass for the wallet that the user meant
+            ensure!(
+                args.public_info,
+                "{input_file_path:?} isn't encrypted. If it should be your encrypted wallet, someone may have replaced it: don't use its addresses. To open the public info of a multisig, add --public-info after multisig-open"
+            );
             MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(json)))
         }
         ParsedWalletInputFile::Encrypted(input_wallet) => {
-            remember_picked_keyfiles(&args.common.keyfile);
+            ensure!(
+                !args.public_info,
+                "{input_file_path:?} is encrypted, so open it without --public-info"
+            );
             MultisigCoreOpenWalletParam::Encrypted {
                 input_wallet,
                 password: args
@@ -331,6 +342,14 @@ pub(crate) fn parse_multisig_input(
     if let Some(script_type) = script_type {
         for key in receiving_descriptors.iter().chain(&change_descriptors) {
             ensure_origin_fits(key, script_type)?;
+        }
+    }
+    // A file that isn't encrypted opens without a question, also in the place of an encrypted wallet
+    if signers.is_empty() {
+        for key in &receiving_descriptors {
+            eprintln!(
+                "{i:?} isn't encrypted, so make sure that its key is the one of that signer: {key}"
+            );
         }
     }
     Ok(MultisigInputs {

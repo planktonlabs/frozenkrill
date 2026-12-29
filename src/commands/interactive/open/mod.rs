@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use dialoguer::{console::Term, theme::Theme};
 use frozenkrill_core::{
-    anyhow::{self, bail},
+    anyhow::{self, bail, ensure},
     bitcoin::secp256k1::{All, Secp256k1},
     key_derivation::KeyDerivationDifficulty,
     log::{self, debug},
@@ -195,6 +195,16 @@ pub(super) fn multisig_interactive_open(
         }
         ParsedWalletInputFile::PublicInfo(public_info) => match public_info {
             PublicInfoInput::MultisigJson(json) => {
+                eprintln!(
+                    "{input_file_path:?} isn't encrypted. If it should be your encrypted wallet, someone may have replaced it: don't use its addresses"
+                );
+                ensure!(
+                    dialoguer::Confirm::with_theme(theme)
+                        .with_prompt("Open it as the public info of a multisig?")
+                        .default(false)
+                        .interact_on(term)?,
+                    "{input_file_path:?} wasn't opened"
+                );
                 MultisigCoreOpenWalletParam::Json(Secret::from(Box::new(json)))
             }
         },

@@ -1512,6 +1512,8 @@ impl Sealed for MultiSigWalletDescriptionV0 {
             return Ok(Preview {
                 signed: counts.signed,
                 added: counts.added,
+                // `check_musig2` gave them before
+                coins: Vec::new(),
                 notes: Vec::new(),
             });
         }
