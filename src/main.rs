@@ -507,6 +507,12 @@ struct MultisigOpenArgs {
     common: CommonOpenArgs,
     #[clap(short, long, help = "Input wallets to use as signers")]
     input_files: Vec<String>,
+    #[clap(
+        long,
+        action,
+        help = "Open the public info of a multisig instead of its encrypted wallet. Nothing protects that file, so make sure that it has the right keys"
+    )]
+    public_info: bool,
     #[clap(subcommand)]
     command: MultisigOpenCommands,
 }
@@ -1407,7 +1413,13 @@ mod tests {
         let multisig = format!("{WALLETS}/v0.1.0-multisig.json");
         for error in [
             format!("{:#}", handle_output_path(&new).unwrap_err()),
-            error_of(&["multisig-open", &multisig, "export-public-info", &new]),
+            error_of(&[
+                "multisig-open",
+                "--public-info",
+                &multisig,
+                "export-public-info",
+                &new,
+            ]),
         ] {
             assert!(error.contains("is inside the keyfile directory"), "{error}");
         }
@@ -1415,7 +1427,13 @@ mod tests {
         let outside = dir.path().join("public.json").display().to_string();
         run(
             false,
-            &["multisig-open", &multisig, "export-public-info", &outside],
+            &[
+                "multisig-open",
+                "--public-info",
+                &multisig,
+                "export-public-info",
+                &outside,
+            ],
         )?;
         assert!(Path::new(&outside).exists());
         // Next to a keyfile that is given by its name, a wallet is safe
@@ -1503,11 +1521,26 @@ mod tests {
                 "--quantity=3",
                 output.to_str().unwrap(),
             ];
-            run(
-                false,
-                &[&[open, &keyfile], &OPTIONS[..], &[&wallet], &export].concat(),
-            )
-            .with_context(|| name)?;
+            let options = [&[open, &keyfile], &OPTIONS[..]].concat();
+            let run =
+                |more: &[&str]| run(false, &[&options[..], more, &[&wallet], &export].concat());
+            let public_info = &["--public-info"][..];
+            // One must never pass for the other. Someone may have replaced an encrypted wallet
+            let (right, wrong, says) = match name.ends_with(".json") {
+                true => (public_info, &[][..], "isn't encrypted"),
+                false => (&[][..], public_info, "is encrypted"),
+            };
+            if open == "multisig-open" {
+                let error = format!("{:#}", run(wrong).unwrap_err());
+                assert!(error.contains(says), "{name}: {error}");
+                // Nor without the options of an encrypted wallet
+                if name.ends_with(".json") {
+                    let error = error_of(&[&[open, &wallet], &export[..]].concat());
+                    assert!(error.contains(says), "{name}: {error}");
+                }
+                assert!(!output.exists());
+            }
+            run(right).with_context(|| name)?;
             let expected = addresses(Path::new(&format!("{WALLETS}/{addresses_in}.json")))?;
             assert_eq!(addresses(&output)?, expected, "{name}");
             std::fs::remove_file(&output)?;
@@ -1597,8 +1630,9 @@ mod tests {
         let output = |name| dir.path().join(name).display().to_string();
         let [new, public_info] = ["new", "public.json"].map(output);
         let open = |wallet: &str, args: &[&str]| {
-            let open = [&["multisig-open", &keyfile], &OPTIONS[..], &[wallet]].concat();
-            run(false, &[&open, args].concat())
+            let public_info = &["--public-info"][..wallet.ends_with(".json").into()];
+            let open = [&["multisig-open", &keyfile], &OPTIONS[..], public_info].concat();
+            run(false, &[&open[..], &[wallet], args].concat())
         };
         let compact = format!("{WALLETS}/v0.2.0-rc9-one-address-compact-multisig");
         let reencode = [&["reencode", &keyfile], &OPTIONS[..], &[&new]].concat();
