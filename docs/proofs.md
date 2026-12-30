@@ -42,7 +42,7 @@ passphrase was never entered. See [duress](duress.md).
 
 ## Reproduce
 
-From the repository root with Lean 4.35.0 and Rust available, run
+From the repository root with Lean 4.37.1 and Rust available, run
 
 ```sh
 (cd proofs && lake build)
