@@ -5,6 +5,8 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # The main nixpkgs pin has dropped Intel macOS support.
     nixpkgs-intel-macos.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+    # Lean for the proofs, apart from the pin that the release builds use.
+    nixpkgs-lean.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -12,7 +14,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-intel-macos, flake-utils, rust-overlay }:
+  outputs = { self, nixpkgs, nixpkgs-intel-macos, flake-utils, rust-overlay, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         useMusl = system == "x86_64-linux";
